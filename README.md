@@ -38,17 +38,16 @@ network layer.
   entry-point group, such as `pdtgct/vllm-nemotron-asr-streaming-plugin`.
 - A Python version vLLM supports (below).
 
-Unreleased: the session-factory obligations of the session design (a `release` that returns once the
-generation task has ended, at most one cancellation request per generation task, and the
-`retirement_failed` refusal after an unestablished retirement) need a new paired release of the
-frontend and its development distribution. v0.4.0b3 does not contain them. A factory qualifies only
-once its own seam conformance run against that release passes.
+The seam conformance suite checks the session-factory obligations of the session design: a
+`release` that returns once the generation task has ended, at most one cancellation request per
+generation task, and the `retirement_failed` refusal after an unestablished retirement. A factory
+qualifies only once its own seam conformance run against the same release passes.
 
 This repository is a development preview and is not published to PyPI. Install a tagged release
 from git:
 
 ```bash
-pip install "git+https://github.com/pdtgct/vllm-riva-frontend.git@v0.4.0b3"
+pip install "git+https://github.com/pdtgct/vllm-riva-frontend.git@v0.4.0b4"
 ```
 
 A model plugin's tests install the seam conformance suite, the separate distribution
