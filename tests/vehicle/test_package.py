@@ -1786,11 +1786,6 @@ def test_the_vllm_import_check_reports_each_misplaced_import() -> None:
 # ------------------------------------------------- which tests need RFC 1
 
 TESTS_ROOT = PROJECT_ROOT / "tests"
-#: The one test that needs RFC 1 (ING-EP-071).
-DEADLINE_PIN = (
-    "vehicle/test_deadlines_capacity.py",
-    "test_copied_defaults_are_pinned_against_the_core_build",
-)
 
 
 def _marker_names(node: ast.AST) -> set[str]:
@@ -1859,22 +1854,18 @@ def _engine_marked(source: str) -> list[tuple[str, bool]]:
 
 
 # @spec ING-EP-072
-def test_only_the_deadline_pin_needs_rfc1() -> None:
+def test_no_cpu_test_needs_rfc1() -> None:
     """Every CPU test runs on an RFC 2 build without RFC 1.
 
-    ``engine`` (RFC 1 + RFC 2) may mark only the stream-deadline pin of
-    ING-EP-071; a test also marked ``gpu`` is not a CPU test.
+    ``engine`` (RFC 1 + RFC 2) marks no CPU test; a test also marked
+    ``gpu`` is not a CPU test.
     """
     offenders: list[str] = []
-    pinned = False
     for path in sorted(TESTS_ROOT.rglob("*.py")):
         relative = path.relative_to(TESTS_ROOT).as_posix()
         for owner, gpu in _engine_marked(path.read_text(encoding="utf-8")):
-            if (relative, owner) == DEADLINE_PIN:
-                pinned = True
-            elif not gpu:
+            if not gpu:
                 offenders.append(f"{relative}: {owner} is marked engine")
-    assert pinned, "the stream-deadline pin runs only on RFC 1 + RFC 2"
     assert not offenders, "\n".join(offenders)
 
 

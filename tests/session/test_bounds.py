@@ -412,11 +412,13 @@ async def test_expiry_cancels_release_or_abort_then_runs_and_cancels_release_tas
 
     call, lease = await _opened(riva, fake_factory)
     engine_abort = Block()
-    if outstanding == "abort":
-        # ``abort`` waits for the generation task's engine abort.
-        lease.script("engine_abort", engine_abort)
     release = Block()
-    lease.script("release", release)
+    if outstanding == "abort":
+        # ``abort`` waits for the generation task's engine abort, and so
+        # does the ``release`` after it (Factory obligation 9).
+        lease.script("engine_abort", engine_abort)
+    else:
+        lease.script("release", release)
     stopper = None
     if where == "serving":
         call.audio(PIECE)  # starts the idle bound
@@ -438,7 +440,12 @@ async def test_expiry_cancels_release_or_abort_then_runs_and_cancels_release_tas
         # first suspension and was cancelled there and awaited: the session
         # is with the factory's cleanup before the owner counts as ended.
         assert lease.names()[-2:] == ["abort", "release"]
-        assert release.entered.is_set(), "release was cancelled unstarted"
+        if outstanding == "abort":
+            # ``release`` suspended in its wait for the generation task; a
+            # call cancelled unstarted hands nothing over.
+            assert not lease.generation.done()
+        else:
+            assert release.entered.is_set(), "release was cancelled unstarted"
         assert fake_factory.handed_over == [lease]
         assert lease.state == "aborted", "release completed instead"
         assert "teardown" not in lease.names()

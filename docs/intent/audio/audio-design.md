@@ -113,7 +113,7 @@ normalized samples handed to `feed` and not yet acknowledged, together with read
 
 - Credit for one `feed` call's samples is released exactly once, from that call's `on_accepted(n)`
   callback. `on_accepted` fires once per `feed`, before any unit is sent, and acknowledges that the
-  samples reached the session's packer; the session has no accepted-audio queue to overflow.
+  session took the samples; the session has no accepted-audio queue to overflow.
 - When a `feed` call is awaiting the engine and the owner cannot hand over more audio, the handler
   stops reading that transport (gRPC request iterator; WebSocket receive) until `feed` returns;
   samples the handler holds stay within the bound.

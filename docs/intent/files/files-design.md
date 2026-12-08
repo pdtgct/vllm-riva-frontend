@@ -528,8 +528,8 @@ failure.
 
 - Core serving: `vllm/entrypoints/speech_to_text/transcription/api_router.py`,
   `.../transcription/protocol.py`, `.../base/serving.py`, `.../base/utils.py`,
-  `vllm/entrypoints/serve/utils/api_utils.py`, `vllm/envs.py` on `pdtgct/vllm`
-  (`endpoint-plugin-lifecycle` and `persistent-state-primitive-v2` merged).
+  `vllm/entrypoints/serve/utils/api_utils.py`, `vllm/envs.py` on `pdtgct/vllm` at
+  `9503e3b878` (the target core, carrying RFC 1 and RFC 2).
 - RFC 2 endpoint plugins: `docs/design/endpoint_plugins.md`; namespaced plugin routes:
   `docs/usage/security.md`.
 - Model plugin: `docs/intent/transcription/` (`FILE-*`), `docs/intent/registration/`.

@@ -8,9 +8,6 @@ paths are in the RFC 1 + RFC 2 tree):
   (``:61``, ``:69``); ``abort(request_id)`` (``:133``); ``check_health()``
   (``:164``);
 * ``vllm_config.additional_config`` (the ``riva_frontend`` mapping);
-* ``vllm_config.scheduler_config.stream_admission_timeouts``
-  (``vllm/config/scheduler.py:283``, set by ``--stream-admission-timeouts``;
-  core's default is an empty mapping);
 * ``vllm_config.cache_config.num_gpu_blocks`` (``vllm/config/cache.py:338``;
   the state-slot count is this minus one);
 * ``vllm_config.scheduler_config.max_num_seqs`` and ``max_num_active_seqs``
@@ -22,9 +19,8 @@ paths are in the RFC 1 + RFC 2 tree):
 * ``model_config.served_model_name`` and ``model_config.max_model_len``
   (``vllm/config/model.py:336``, ``:256``).
 
-The engine's stream deadlines default to
-``SchedulerConfig.DEFAULT_STREAM_ADMISSION_TIMEOUTS``
-(``vllm/config/scheduler.py:44-48``): 15, 60 and 40 seconds.
+The scheduler configuration carries no stream deadline: the target core has
+none, and the frontend reads none (ING-EP-116).
 """
 
 from __future__ import annotations
@@ -55,7 +51,6 @@ class FakeEngineClient:
         shutdown_timeout: float = 60.0,
         max_model_len: int = 76_800,
         riva_frontend: dict[str, Any] | None = None,
-        stream_admission_timeouts: dict[str, Any] | None = None,
         additional_config: dict[str, Any] | None = None,
     ) -> None:
         self.tasks = tuple(tasks)
@@ -75,7 +70,6 @@ class FakeEngineClient:
             scheduler_config=SimpleNamespace(
                 max_num_seqs=max_num_seqs,
                 max_num_active_seqs=max_num_active_seqs,
-                stream_admission_timeouts=dict(stream_admission_timeouts or {}),
             ),
             parallel_config=SimpleNamespace(
                 data_parallel_size=data_parallel_size

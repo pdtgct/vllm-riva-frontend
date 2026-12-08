@@ -329,6 +329,11 @@ def _refused(reason: str) -> FrontendError:
         )
     if reason == "engine_paused":
         return FrontendError("service_unavailable", "the engine is paused")
+    if reason == "retirement_failed":
+        return FrontendError(
+            "service_unavailable",
+            "the session factory admits no stream until the server restarts",
+        )
     if reason == "request_id_in_use":
         return FrontendError("internal", "the session id is already in use")
     return FrontendError(

@@ -1,14 +1,12 @@
 """Checks of the repository's deployment guide, ``docs/deployment.md``.
 
-The guide is parsed as text: the ``VLLM_PLUGINS`` assignment, the JSON
-objects passed to ``--additional-config`` and ``--stream-admission-timeouts``,
-``--shutdown-timeout`` and ``--endpoint-plugin-drain-timeout``, the
-reference serve command (the first ``bash`` block that runs ``vllm serve``),
-its ``--max-model-len`` and core's decode-duration limit. A required
-statement is checked
-as a paragraph or list item of the guide that carries every term the
-statement needs, so a term scattered over unrelated paragraphs does not
-count.
+The guide is parsed as text: the ``VLLM_PLUGINS`` assignment, the JSON objects
+passed to ``--additional-config``, ``--shutdown-timeout`` and
+``--endpoint-plugin-drain-timeout``, the reference serve command (the first
+``bash`` block that runs ``vllm serve``), its ``--max-model-len`` and core's
+decode-duration limit. A required statement is checked as a paragraph or list
+item of the guide that carries every term the statement needs, so a term
+scattered over unrelated paragraphs does not count.
 """
 
 from __future__ import annotations
@@ -22,7 +20,6 @@ import pytest
 
 GUIDE = Path(__file__).parents[2] / "docs" / "deployment.md"
 RATE = 16_000
-DEFAULT_DRAINING_TIMEOUT = 40
 #: Core's decode-duration limit and its default, in seconds.
 DECODE_LIMIT_VARIABLE = "VLLM_MAX_AUDIO_DECODE_DURATION_S"
 DEFAULT_DECODE_LIMIT = 600
@@ -65,21 +62,6 @@ def additional_config(text: str) -> dict[str, Any]:
     merged: dict[str, Any] = {}
     for item in objects:
         merged.update(item)
-    return merged
-
-
-def stream_admission_timeouts(text: str) -> dict[str, Any]:
-    """The ``--stream-admission-timeouts`` object the guide's commands pass.
-
-    Only fenced code is read, and only an object that directly follows the
-    flag, so prose that names the flag or shows an example sets nothing.
-    """
-    code = "\n".join(re.findall(r"```.*?```", text, flags=re.S))
-    merged: dict[str, Any] = {}
-    for match in re.finditer(
-        r"--stream-admission-timeouts[\s=]+['\"]?(?=\{)", code
-    ):
-        merged.update(json_objects_after(code[match.start() :], match[0])[0])
     return merged
 
 
@@ -229,21 +211,22 @@ def test_guide_passes_frontend_options_that_validate() -> None:
 
 
 # @spec ING-EP-113
-def test_guide_drain_target_exceeds_the_engine_draining_timeout() -> None:
-    """The drain's graceful-work target ``D`` lies past ``draining_timeout``.
+def test_guide_drain_target_exceeds_the_finalization_bound() -> None:
+    """``D`` lies past the guide's ``session_finalization_timeout``.
 
     Core gives plugin drains ``--endpoint-plugin-drain-timeout`` seconds of
     ``--shutdown-timeout`` (half of it when the flag is omitted) and the
     frontend keeps ``engine_reserve`` of that budget, so ``D`` falls
     ``T - engine_reserve(T)`` after the drain begins.
     """
+    from vllm_riva_frontend.config import parse_config
     from vllm_riva_frontend.lifecycle import engine_reserve
 
     text = guide_text()
     command = reference_command(text)
-    draining = stream_admission_timeouts(text).get(
-        "draining_timeout", DEFAULT_DRAINING_TIMEOUT
-    )
+    finalization = parse_config(
+        additional_config(text)
+    ).session_finalization_timeout
     shutdown = flag_number(command, "--shutdown-timeout")
     drain_budget = optional_flag_number(
         command, "--endpoint-plugin-drain-timeout"
@@ -255,52 +238,19 @@ def test_guide_drain_target_exceeds_the_engine_draining_timeout() -> None:
         "--shutdown-timeout"
     )
     target = drain_budget - engine_reserve(drain_budget)
-    assert target > draining, (
-        f"the drain target {target:g} s is not above draining_timeout "
-        f"{draining:g} s (drain budget {drain_budget:g} s of "
+    assert target > finalization, (
+        f"the drain target {target:g} s is not above "
+        f"session_finalization_timeout {finalization:g} s "
+        f"(drain budget {drain_budget:g} s of "
         f"--shutdown-timeout {shutdown:g} s)"
     )
 
 
 # @spec ING-EP-113
-def test_guide_passes_no_stream_admission_key_in_additional_config() -> None:
-    assert "stream_admission" not in additional_config(guide_text()), (
-        "core does not read additional_config['stream_admission']"
-    )
-
-
-# @spec ING-EP-113
-def test_guide_sets_changed_deadlines_with_the_scheduler_flag() -> None:
-    assert states(
-        guide_text(),
-        r"--stream-admission-timeouts",
-        r"never_fed_timeout",
-        r"parked_idle_timeout",
-        r"draining_timeout",
-    ), "the guide says changed deadlines go to --stream-admission-timeouts"
-
-
-# @spec ING-EP-113
-def test_guide_stream_admission_timeouts_are_readable() -> None:
-    """Whatever the guide passes, the frontend reads as core would."""
-    from types import SimpleNamespace
-
-    from vllm_riva_frontend.config import (
-        DEFAULT_STREAM_DEADLINES,
-        read_stream_deadlines,
-    )
-
-    timeouts = stream_admission_timeouts(guide_text())
-    assert set(timeouts) <= {
-        "never_fed_timeout",
-        "parked_idle_timeout",
-        "draining_timeout",
-    }
-    scheduler = SimpleNamespace(stream_admission_timeouts=timeouts)
-    read = read_stream_deadlines(SimpleNamespace(scheduler_config=scheduler))
-    assert read.draining_timeout == timeouts.get(
-        "draining_timeout", DEFAULT_STREAM_DEADLINES.draining_timeout
-    )
+def test_guide_passes_no_stream_deadline_flag() -> None:
+    """Core takes no stream deadline flag; a command passing one fails."""
+    code = "\n".join(re.findall(r"```.*?```", guide_text(), flags=re.S))
+    assert "--stream-admission-timeouts" not in code
 
 
 # @spec ING-EP-078

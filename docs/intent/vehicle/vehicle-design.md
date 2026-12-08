@@ -11,8 +11,7 @@ facets: [EP, VEH, ADM]
 The vehicle is the part of the frontend that vLLM core sees: one `EndpointPlugin`
 (`RivaFrontendPlugin`) and the lifecycle methods core calls on it. It owns the package and its
 declaration, its HTTP namespace and the authentication applied to it, the order of startup checks,
-the registry of owner tasks, the ingress cap, the relation between the frontend's time bounds and
-the engine's stream deadlines, shutdown and its settlement, fault escalation, and the frontend's
+the registry of owner tasks, the ingress cap, the frontend's stream bounds, shutdown and its settlement, fault escalation, and the frontend's
 configuration. Everything a surface does with a stream, a file or a
 wire format belongs to another leaf; this leaf decides when those parts exist and when they stop.
 
@@ -150,7 +149,7 @@ the operations leaf owns the route set they apply to.
   later route, so registration order would otherwise decide which handler serves.
 - *Override, in `init_state`.* The check in `attach_router` cannot see routes added after it, and
   core attaches plugins in entry-point discovery order (`VLLM_PLUGINS` filters membership only), so
-  step 8 of the startup checks verifies the final table.
+  step 7 of the startup checks verifies the final table.
 - *Core's table unchanged, in CPU tests.* With the plugin loaded, core's route table is core's table
   without the plugin plus exactly the frontend's routes: every core route keeps its path, methods,
   endpoint and relative order, and every added route is under `/plugins/riva/v1/`. The same tests
@@ -214,13 +213,11 @@ middleware's registration, and the 401 body).
    identity: the canonical checkpoint identifier (when different) and every secondary alias are not
    additional selectors there. The file route's `model` field is validated by core against every
    served name, as core's own route does.
-3. **Engine stream deadlines**: the three deadlines of core's `--stream-admission-timeouts` (below)
-   are read, and each frontend bound is checked against its engine deadline.
-4. **Capacity**: data parallel size must be 1 (the model requires parallel sizes of 1, and slot
+3. **Capacity**: data parallel size must be 1 (the model requires parallel sizes of 1, and slot
    count and active limit are read per engine), otherwise startup fails. The state-slot count and
    the active-request limit are then read (below).
-5. **Complete-file service**: if `state.openai_serving_transcription` is present, the file gate and
-   file-owner sub-cap are sized against the capacity of step 4, the multipart body bound is checked
+4. **Complete-file service**: if `state.openai_serving_transcription` is present, the file gate and
+   file-owner sub-cap are sized against the capacity of step 3, the multipart body bound is checked
    against core's upload limit, and `unary_max_decoded_duration_seconds` is checked against core's
    decode-duration limit (files leaf). If it is absent, complete files are not served: `Recognize`
    answers `UNIMPLEMENTED` and the frontend has no file route (core attached none, so
@@ -230,11 +227,11 @@ middleware's registration, and the 401 body).
    listed, and the frontend's route (already registered by `attach_router`) refuses with
    `unsupported_capability`, HTTP 501. An explicitly configured `max_concurrent_files` that fails
    the sizing check fails startup.
-6. **API server processes**: `args.api_server_count` must count one process. Core leaves it `None`
+5. **API server processes**: `args.api_server_count` must count one process. Core leaves it `None`
    when it runs the single API server in this process, and `None` (or an absent attribute) counts as
    one; 1 is one; any larger value fails startup, naming the option, because every process would
    bind the gRPC port.
-7. **Authentication**: two signals decide whether the namespace is authenticated and with which
+6. **Authentication**: two signals decide whether the namespace is authenticated and with which
    tokens. *Key configured* applies core's own selection rule (`register.py`): the candidate list
    is `args.api_key` when that list is non-empty, and otherwise the single value of
    `VLLM_API_KEY`; empty strings are then discarded, and a key is configured when the result is
@@ -253,12 +250,12 @@ middleware's registration, and the 401 body).
    | either | more than one, or one that is not readable | startup fails |
 
    Each failure names the signals it compared. The resolved tokens are never logged.
-8. **Build** (everything except the factory): registry, ingress cap, file sub-cap, gate, error
+7. **Build** (everything except the factory): registry, ingress cap, file sub-cap, gate, error
    catalog, and the verifier the authentication middleware calls. Then the override check (Route
    checks): the `app` kept from `attach_router` is searched, and `init_state` fails startup unless,
    in core's final table (after every plugin attached), the first route that matches each path the
    frontend added (and its method, for an HTTP route) is the frontend's own.
-9. **Session factory, last**: discovery and the single-accept rule
+8. **Session factory, last**: discovery and the single-accept rule
    (session leaf), then the servicer, which needs the factory. The vehicle owns every factory a
    constructor returned: a factory that discovery discards (not the named one, or one of several
    accepting) is settled when it is discarded, the selected one in `drain`, `stop` or a
@@ -275,66 +272,43 @@ provides no hook between a completed `init_state` and `start` (it calls `stop` o
 whose `start` completed), and this invariant is what makes a startup failure in that interval,
 for instance another plugin's `init_state` raising, leave nothing of this plugin's running.
 
-If `--shutdown-timeout` is 0, or `--endpoint-plugin-drain-timeout` is 0, `init_state` logs a
-warning that names the setting, says that no `drain` will run and that shutdown is `stop` alone.
-It reads `--shutdown-timeout` from `engine_client.vllm_config` and
-`--endpoint-plugin-drain-timeout` from `state.args`, where core's launcher reads them; an unset
-drain timeout means half of `--shutdown-timeout`, which is 0 only when `--shutdown-timeout` is.
-The warning names the setting because the two causes have different remedies. With a zero drain
-budget core stops the engine before it calls `stop` (`stop(state)`), so `stop`'s settlement ends
-only when the lease calls and the retirement wait end on a stopped engine. Core waits for `stop`
-no longer than `--endpoint-plugin-stop-timeout`, then cancels it and stops waiting (Deployment).
+If `--shutdown-timeout` is 0, or `--endpoint-plugin-drain-timeout` is 0, `init_state` logs a warning
+that names the setting, says that no `drain` will run and that shutdown is `stop` alone. It reads
+`--shutdown-timeout` from `engine_client.vllm_config` and `--endpoint-plugin-drain-timeout` from
+`state.args`, where core's launcher reads them; an unset drain timeout means half of
+`--shutdown-timeout`, which is 0 only when `--shutdown-timeout` is. The warning names the setting
+because the two causes have different remedies. With a zero drain budget core stops the engine
+before it calls `stop` (`stop(state)`), so `stop`'s settlement ends only when the lease calls and
+the engine abort of each cancelled generation task end on a stopped engine. Core waits for `stop` no
+longer than `--endpoint-plugin-stop-timeout`, then cancels it and stops waiting (Deployment).
 
-#### Engine deadlines and the frontend's bounds
+#### The frontend's stream bounds
 
-The engine ends an admitted stream that is never fed, parked idle or draining past its deadlines
-(`never_fed_timeout`, `parked_idle_timeout`, `draining_timeout`). The frontend wants its own
-timeouts to be below the engine's, so that the engine's abort (reported by the model plugin as the
-lease failure `expired`) is a backstop and not the normal idle path. The frontend cannot guarantee
-that its bound fires first: sub-unit traffic (including accepted audio shorter than one unit before
-the engine's never-fed deadline) and client clocks suspended during lease calls can let the engine
-end a stream first, and the engine's `expired` then projects as an idle timeout.
+Core sets no deadline for an admitted stream. A stream that is never fed or parked idle stays
+admitted, and counts against core's active limit, until its owner flushes or aborts it (session
+leaf, Engine idle abort). The frontend's bounds are therefore the only deadlines on a stream, and
+they end every idle stream:
 
-`init_state` reads the deadlines from `vllm_config.scheduler_config.stream_admission_timeouts`, the
-mapping core's `--stream-admission-timeouts` sets and core's stream admission reads. An absent key
-means the documented default (`never_fed_timeout` 15 s, `parked_idle_timeout` 60 s,
-`draining_timeout` 40 s); a present value that is not a finite positive number, or a setting that
-is not a mapping, fails startup, because it means the frontend cannot know the deadline the engine
-enforces. Core validates the same values when it builds its configuration, so this check is
-defence in depth. On a core without the attribute (an RFC 2 build without RFC 1's stream
-admission) all three defaults apply. Such a build cannot serve streams, and startup fails
-elsewhere: the model plugin refuses to load on a build without RFC 1's stream-admission engine
-calls, and the frontend's session-factory discovery fails when no constructor accepts or one
-raises on a missing engine call (step 9, ING-EP-021).
-The engine-client protocol does not declare these settings, so this public configuration field is
-the contract, read by attribute access without importing a core class; the frontend's copy of the
-defaults is pinned by a test against the core build. That test needs RFC 1's stream-admission
-settings and runs only in the RFC 1 + RFC 2 build; the frontend's other CPU tests need nothing from
-RFC 1 and run against an RFC 2 build without it.
+| Frontend bound | Starts at | Default |
+| --- | --- | --- |
+| `first_audio_timeout` | successful `open` | 10 s |
+| `session_idle_timeout` | successful `open`, reset by accepted audio | 45 s |
+| `session_finalization_timeout` | accepted finalization | 30 s |
+| `lease_call_timeout` | a `feed` or `update_locale` call starts | 45 s |
 
-A `stream_admission` key in `--additional-config` fails startup with an error naming
-`--stream-admission-timeouts`. Core never read that key, so a deadline set there would change
-nothing in the engine; refusing it turns a silently ignored setting into a startup error that
-names the flag that works.
+The engine still ends a stream on its own when core pauses the engine in abort mode, when core
+shuts down, or when an operator aborts the request. When such an end arrives while the lease is
+open, with no unit outstanding, no `flush` in progress and no cancellation requested by the
+session, the model plugin reports it as the lease failure `expired` (`SESS-EXP-001`), and the
+surface projects it as an idle timeout. These ends have no deadline and can come at any time,
+including while client-idle timing is suspended during a lease call, so the frontend orders none
+of its bounds against them.
 
-Each frontend bound is checked against the matching engine deadline and must be strictly below it:
-
-| Frontend bound | Starts at | Matching engine deadline | Default | Engine default |
-| --- | --- | --- | --- | --- |
-| `first_audio_timeout` | successful `open` | `never_fed_timeout` | 10 s | 15 s |
-| `session_idle_timeout` | successful `open`, reset by accepted audio | `parked_idle_timeout` | 45 s | 60 s |
-| `session_finalization_timeout` | accepted finalization | `draining_timeout` | 30 s | 40 s |
-| `lease_call_timeout` | a `feed` or `update_locale` call starts | `parked_idle_timeout` | 45 s | 60 s |
-
-The configuration, cleanup and duration bounds have no engine counterpart. The defaults are chosen
-so that the default deployment passes these checks.
-
-The engine is the authority for sub-unit traffic. The frontend's idle bound resets on any accepted
-audio, but the engine's parked-idle clock resets only when a complete unit is sent. A client that
-delivers less than one unit of audio (one cadence chunk, 320 ms in the reference deployment) per engine idle window can
-therefore be ended by the engine (`expired`, projected as an idle timeout) even though the
-frontend's bound would not have fired. The startup check compares the bounds as above and does not
-close this gap; the seam is unchanged.
+`init_state` compares none of the four stream time bounds with an engine stream deadline and reads
+no engine stream setting, so a `stream_admission_timeouts` field or a `stream_admission` key in
+`--additional-config` changes no startup result. Its other checks against core settings stay: the
+decode-duration and upload-size checks of the complete-file service (files leaf, `ING-FILE-046`),
+capacity, the API server process count and authentication.
 
 #### Capacity
 
@@ -601,22 +575,21 @@ settlement ends every engine-facing task without cancelling any of them while it
 client's abort.
 
 **Cancellation ownership.** A session's generation task is cancelled by the party that ends the
-session: `abort` (`SESS-ABORT-001`) or a cancelled pending `open` (`SESS-OPEN-006`). The factory's
-`open`, `abort`, `release` and its own cleanup and holding tasks deliver no cancellation to a
-generation task whose cancellation handler has begun (session leaf, Factory obligation 5);
-`teardown_all` and the lease's `teardown()` cancel unconditionally by contract and are excepted. The
-system-level property, which the settlement order provides, is that a generation task receives no
-cancellation after its cancellation handler has begun, that is, none while it awaits the engine
-client's abort of its request: a cancelled `generate()` task awaits that abort, and a cancellation
-delivered then would interrupt it and could leave the request un-aborted in the engine. A cancelled
-`open` requests the task's cancellation twice, once when its wait is cancelled and again when it
-hands the session over, with no suspension between the two requests; the task's handler has not
-begun when the second request is made, so both requests are delivered as one cancellation and the
-property holds. The vehicle cancels no factory task in any settlement (`drain`, `stop` or a
-rollback), except in the last-resort case of factory settlement step 3. The factory's own tasks
-never cancel a generation task: a cleanup task awaits the session's retirement and then the end of
-its generation task, and the task that holds a session after a failed retirement wait awaits the end
-of the generation task.
+session: `abort` (`SESS-ABORT-001`), a cancelled pending `open` (`SESS-OPEN-006`) or the lease's
+failure (`SESS-LEASE-008`), at most once. The factory's `open`, `abort`, `release` and its own
+cleanup tasks deliver no cancellation to a generation task whose cancellation handler has begun
+(session leaf, Factory obligation 5); `teardown_all` and the lease's `teardown()` cancel
+unconditionally by contract and are excepted. The system-level property, which the settlement order
+provides, is that a generation task receives no cancellation after its cancellation handler has
+begun, that is, none while it awaits the engine client's abort of its request: a cancelled
+`generate()` task awaits that abort, and a cancellation delivered then would interrupt it and could
+leave the request un-aborted in the engine. The factory requests a generation task's cancellation
+at most once, whether `abort`, a cancelled `open` or a lease failure asks for it (session leaf,
+Factory obligation 5). The vehicle cancels no factory
+task in any settlement (`drain`, `stop` or a rollback), except in the last-resort case of factory
+settlement step 3. The factory's own tasks never cancel a generation task: a cleanup task awaits the
+end of its session's generation task, and `release` awaits that end itself (session leaf, Factory
+obligation 9).
 
 **Factory settlement.** `drain`'s settlement, `stop`, a rolled-back `start` and a failed
 `init_state` end the factory the same way, after the owners, continuations and unsettled sends
@@ -624,8 +597,9 @@ have ended and the fault collector has ended:
 
 1. Call `factory.drain(math.inf)`. It awaits every factory cleanup task without cancelling it
    (`SESS-OWN-004`; the infinite deadline is Factory obligation 1 of the session leaf): the cleanup
-   tasks of sessions handed over by a cancelled `release` or a cancelled `open`, and the tasks that
-   hold a session until its generation task ends. Each of these ends only after its session's
+   tasks of sessions handed over by a cancelled `release` or a cancelled `open`. A session whose
+   `release` returned has no task left, because `release` returns only once its generation task has
+   ended (Factory obligation 9). Each cleanup task ends only after its session's
    generation task has ended (Factory obligation 2), so every generation task the owners handed
    over finishes its cancellation, including the engine client's abort. The owners have ended, and
    each awaited its cancelled `release` before it counted as ended, so every hand-over has
@@ -645,7 +619,7 @@ have ended and the fault collector has ended:
    and 3.
 5. Report faults: the faults `factory.drain` returned in steps 1 and 4, as returned, and the
    last-resort faults of step 3. The factory is the sole reporter of its tasks' faults and returns
-   each exactly once (Factory obligations 3 and 4): a cleanup or holding task leaves the factory's
+   each exactly once (Factory obligations 3 and 4): a cleanup task leaves the factory's
    table when it ends and drops its session, so only the factory still knows of its faults and of
    its generation task's. The vehicle therefore reads no exception from the tasks `teardown_all`
    returns, and the only faults it originates are last-resort cancellations. A later factory
@@ -654,23 +628,21 @@ have ended and the fault collector has ended:
    and `stop` the faults are logged and not escalated, because shutdown is already under way; in a
    failed startup they are logged and the startup error propagates.
 
-These steps rely on the factory obligations the session leaf lists (Factory obligations 1 to 8),
+These steps rely on the factory obligations the session leaf lists (Factory obligations 1 to 11),
 which the frontend imposes on every factory and checks in its seam conformance suite. The model
 plugin's session specification already states that `drain` awaits cleanup tasks and returns the
 recorded cleanup faults once (`SESS-OWN-004`), that `teardown_all` closes the factory and cancels
 and returns every task it owns (`SESS-OWN-005`), that a closed factory refuses `open` and lease
 calls (`SESS-OWN-006`), that a cancelled `release` hands the session to the factory's cleanup
-(`SESS-REL-003`), and that a `release` after a cancelled `abort` keeps a tracked task until the
-generation task ends (`SESS-ABORT-002`); the suite tests these as well, including that
-`teardown_all` returns the generation task of a session whose `abort` was cancelled. Obligations 3
-and 4 need a change to the model plugin's code; obligations 1, 2 and 5 to 8 are true of its code and
-owe statements in its specification, with the suite's run against its real factory as the acceptance
-gate (Open Questions, Dependencies).
+(`SESS-REL-003`), and that `release` awaits the end of the generation task, also after a cancelled
+`abort` (`SESS-REL-001`, `SESS-ABORT-002`); the suite tests these as well, including that
+`teardown_all` returns the generation task of a session whose `abort` was cancelled. The suite's run
+against the model plugin's real factory is the acceptance gate (Open Questions, Dependencies).
 
 This order settles the case where an owner's `abort` outlives its cleanup bound. The cancelled
 `abort` leaves the lease `aborted` with its generation task cancelled and possibly still running
 (the engine client awaiting its own abort). The owner's `release` hand-over gives the session to a
-factory cleanup task, which waits for the retirement and then for that generation task; step 1
+factory cleanup task, which waits for that generation task; step 1
 awaits the cleanup task, and the generation task completes its abort before `teardown_all` runs.
 
 The awaits have no fixed time limit; they are cooperative, as core's own shutdown is. Core waits
@@ -714,22 +686,21 @@ settlement ends at once (session leaf, Factory obligation 8).
 With a zero shutdown budget (core's default `--shutdown-timeout`), core calls no `drain` and stops
 the engine before it calls `stop`, so `stop` settles on a stopped engine the owners `drain` never
 saw. Their `abort` and `release` end under `session_cleanup_timeout` like any other cleanup call,
-but the factory settlement has no bound: it ends only when every handed-over retirement wait and
-every generation task's engine abort end on the stopped engine. The design therefore requires that
-the model plugin's `abort` and `release`, the retirement wait and the abort of a cancelled
-`generate()` task end on an engine that core has stopped, and a required test establishes it against
-the real factory on a stopped engine. That test runs in the model plugin repository's conformance
-suite on the RFC 1 + RFC 2 build with a real engine client (its GPU lane); the frontend's RFC 2-only
-CPU lane covers the same settlement order with the fake factory. Core bounds all `stop` hooks
-together with `--endpoint-plugin-stop-timeout` (5 s by default, counted from the end of the drains
-and engine shutdown): at that limit it cancels the running `stop` and abandons it. `stop` runs its
-steps to the end through a cancellation, so the abandoned settlement continues until the process
-exits, and owner cleanup still in progress then may be cut short. On a stopped engine `stop` can
-need up to `session_cleanup_timeout` for its owners' cleanup plus the factory settlement, so a
-deployment with a zero drain budget sets `--endpoint-plugin-stop-timeout` above
-`session_cleanup_timeout` (Deployment). The same limit applies on a live engine to a `generate()`
-task or engine-client call that never ends after its cancellation, or a retirement wait that never
-returns.
+but the factory settlement has no bound: it ends only when every generation task's engine abort ends
+on the stopped engine. The design therefore requires that the model plugin's `abort` and `release`
+and the abort of a cancelled `generate()` task end on an engine that core has stopped, and a
+required test establishes it against the real factory on a stopped engine. That test runs in the
+model plugin repository's conformance suite on the RFC 1 + RFC 2 build with a real engine client
+(its GPU lane); the frontend's RFC 2-only CPU lane covers the same settlement order with the fake
+factory. Core bounds all `stop` hooks together with `--endpoint-plugin-stop-timeout` (5 s by
+default, counted from the end of the drains and engine shutdown): at that limit it cancels the
+running `stop` and abandons it. `stop` runs its steps to the end through a cancellation, so the
+abandoned settlement continues until the process exits, and owner cleanup still in progress then may
+be cut short. On a stopped engine `stop` can need up to `session_cleanup_timeout` for its owners'
+cleanup plus the factory settlement, so a deployment with a zero drain budget sets
+`--endpoint-plugin-stop-timeout` above `session_cleanup_timeout` (Deployment). The same limit
+applies on a live engine to a `generate()` task or engine-client call that never ends after its
+cancellation.
 
 `stop` starts no engine work of its own: the lease calls of its owners are the cleanup the
 session leaf prescribes, and a cancelled `generate()` task completes the engine client's abort of
@@ -742,23 +713,28 @@ Two supervision tasks run while the plugin serves.
 
 - **Fault collector.** It calls `factory.drain(now)` (an immediate deadline) every second and
   records the retained faults the factory returns. The call is serialized with the shutdown
-  `drain`'s own call so that two callers never take the same faults. The factory retains exactly
-  the faults of work no caller can still see (session leaf, Factory obligation 3), each an
-  exception other than `CancelledError`: a cleanup task's retirement wait that reports a dead
-  engine or is unexpected; a generation task's exception that no `open` or lease call surfaced to
-  its caller, because the task ended after its session was handed over to a cleanup or holding
-  task or because its cancellation handler raised while an uncancelled `abort` awaited it; and an
-  exception of a cleanup or holding task itself. A refusal or failure surfaced to its caller is not
-  retained and therefore causes no collector-driven escalation: a capacity refusal reaches the
-  owner with `session_error` `"refused"`, and a generation failure as a lease `reason` or with
-  `session_error` `"failed"`; `engine_dead` remains a direct escalation trigger. A cleanup or
-  holding task that `teardown_all` cancels as a last resort is reported only by the vehicle, as a
-  last-resort cancellation fault (Settlement, step 3), never through `drain`. The factory returns
-  retained faults only through `drain`, so without the collector a fault during normal service
-  would stay invisible until shutdown. `drain` and `stop` end it by a signal (graceful step 5 or
-  the settlement) and await its end; it is never cancelled there, so a call in progress is not
-  lost. A rolled-back `start` cancels and awaits it, which loses nothing because no fault can exist
-  before admission opens (Startup rollback).
+  `drain`'s own call so that two callers never take the same faults. The factory retains exactly the
+  faults of work no caller can still see (session leaf, Factory obligation 3): a generation task's
+  exception, other than `CancelledError`, that no `open` or lease call surfaced to its caller, for
+  example because the task ended after its session was handed over to a cleanup task or because its
+  cancellation handler raised while an uncancelled `abort` awaited it; for a generation task whose end does not establish
+  retirement, its unreceived exception or otherwise an error stating that the stream's abort may
+  not have been sent; and an exception of a cleanup task itself. After an end that does not establish
+  retirement the factory also refuses every later `open` with `retirement_failed` (Factory
+  obligation 11), which a stream owner answers as it answers `engine_paused`; the retained fault is
+  what ends the service. A refusal or failure surfaced to its caller is not itself retained: a
+  capacity refusal reaches the owner with `session_error` `"refused"`, and a generation failure as a
+  lease `reason` or with `session_error` `"failed"`. When the end behind a surfaced failure leaves
+  retirement unestablished and the task left no unreceived exception other than a `CancelledError`,
+  the factory retains the separate error that the stream's abort may not have been sent, and the
+  collector escalates it to shutdown like any retained fault; `engine_dead` remains a direct
+  escalation trigger. A cleanup task that `teardown_all` cancels as a last resort is reported only
+  by the vehicle, as a last-resort cancellation fault (Settlement, step 3), never through `drain`.
+  The factory returns retained faults only through `drain`, so without the collector a fault during
+  normal service would stay invisible until shutdown. `drain` and `stop` end it by a signal
+  (graceful step 5 or the settlement) and await its end; it is never cancelled there, so a call in
+  progress is not lost. A rolled-back `start` cancels and awaits it, which loses nothing because no
+  fault can exist before admission opens (Startup rollback).
 - **Listener monitor.** It waits for the gRPC server's termination. An exit that is not caused by
   `drain` (including its settlement), `stop` or `start`'s own rollback is a fault. It runs until
   `stop` or a rolled-back `start` cancels and awaits it.
@@ -814,10 +790,10 @@ The set is deliberately the set of options with an operator-visible effect; prot
 | `file_gate_wait_timeout` | 30 s | bound on a gate wait |
 | `pre_submit_max_samples` | 65,536 | samples handed to `feed` and not yet accepted, per stream |
 | `preconfiguration_timeout` | 30 s | first message plus `open` |
-| `first_audio_timeout` | 10 s | below `never_fed_timeout` |
-| `session_idle_timeout` | 45 s | below `parked_idle_timeout` |
-| `lease_call_timeout` | 45 s | bound on one `feed` or `update_locale` call; below `parked_idle_timeout` |
-| `session_finalization_timeout` | 30 s | below `draining_timeout` |
+| `first_audio_timeout` | 10 s | bound from `open` to the first accepted audio |
+| `session_idle_timeout` | 45 s | bound on a stream with no accepted audio |
+| `lease_call_timeout` | 45 s | bound on one `feed` or `update_locale` call |
+| `session_finalization_timeout` | 30 s | bound from accepted finalization to the final result |
 | `session_cleanup_timeout` | 30 s | abnormal-path `abort` and `release` bound outside drain and in the settlement after the drain deadline |
 | `max_session_duration` | off | cap on a streaming session from `open`; no limit unless set |
 | `ws_receive_max_bytes` | 16,777,216 | one received WebSocket message; at least `ws_event_envelope_max_bytes` |
@@ -854,12 +830,12 @@ The repository's deployment guide, `docs/deployment.md`, sets:
 - `VLLM_PLUGINS=riva_frontend,nemotron_asr_streaming`: core loads no endpoint plugin when the
   variable is unset, and allowlists by entry-point name in every plugin group, so the model plugin
   must be named too;
-- `--additional-config` carrying `riva_frontend` options, and, when the engine's stream deadlines
-  change, `--stream-admission-timeouts` with the changed keys;
+- `--additional-config` carrying `riva_frontend` options;
 - `--shutdown-timeout` and `--endpoint-plugin-drain-timeout` such that the drain budget `T` (the
   latter, or half of `--shutdown-timeout` when it is omitted) is at most `--shutdown-timeout` and
-  its graceful-work target `T - engine_reserve(T)` is above the engine's `draining_timeout` (40 s
-  by default); the documented values are 60 s and 50 s, which put `D` 45 s after the drain begins
+  its graceful-work target `T - engine_reserve(T)` is above the `session_finalization_timeout` the
+  command passes (30 s by default), so that a finalization accepted as the drain begins ends under
+  its own bound before `D`; the documented values are 60 s and 50 s, which put `D` 45 s after the drain begins
   and nominally leave engine shutdown 10 s. That allocation holds when the drains settle by their
   deadline: core cancels a drain still running at its deadline and then awaits its settlement with
   no limit, and engine shutdown gets `max(0, --shutdown-timeout - elapsed)`, so a settlement that
@@ -935,10 +911,10 @@ The guide also sets:
 | --- | --- | --- | --- |
 | Vehicle | RFC 2 endpoint plugin, one class | A fork-only application plugin; patches to core | The lifecycle (`start`, `drain`, `stop`, `request_shutdown`) is what a long-lived listener needs and has an upstream path; patching core would merge Riva-shaped code into vLLM |
 | vLLM version gate in packaging | None; `init_state` checks capabilities (session factory constructor raising on a missing engine call, the `realtime` task) | A lower bound on `vllm`; a version check at startup | No release carries RFC 1 and RFC 2 yet, so a bound would name a version that does not exist; a capability failure names the missing call, which is what the operator needs. A version gate is deferred until releases carry both |
-| Engine deadlines | Read `scheduler_config.stream_admission_timeouts` (core's `--stream-admission-timeouts`) by attribute access and apply the documented defaults for absent keys, or for all three when core has no such attribute; fail on an unreadable value | Read the `stream_admission` mapping from `additional_config`; import core's `SchedulerConfig` defaults; read nothing and use fixed bounds | The scheduler field is the public setting core's stream admission reads; `additional_config["stream_admission"]` is read by nothing in core, so the frontend's check would not see the deadlines the engine enforces. Importing a core class couples the package to core internals; a public configuration field read by attribute access does not. Fixed bounds cannot be checked against what the engine enforces. A test pins the copied defaults against core in the RFC 1 + RFC 2 build |
-| `stream_admission` in `--additional-config` | Fail startup, naming `--stream-admission-timeouts` | Ignore it; warn and continue; read it as a fallback | Core does not read it, so a deadline set there is silently ignored by the engine, which is the defect this decision removes; a warning still starts a server whose deadlines differ from what the operator wrote; a fallback would make the frontend's bound check disagree with the engine |
-| CPU test build | RFC 2 without RFC 1, except the deadline-default pin, which runs in the RFC 1 + RFC 2 build | Every CPU test on the RFC 1 + RFC 2 build | The frontend needs nothing from RFC 1 beyond what the factory provides, so an RFC 2-only build tests the plugin against the lifecycle it targets; only the pin reads RFC 1's settings |
-| Frontend bounds below engine deadlines | Strictly below each, checked at startup, with defaults that pass | Equal bounds; engine deadlines as the only idle mechanism | A frontend timeout can name its cause and release its own resources first; the engine abort is then a backstop whose lease failure `expired` is projected as an idle timeout |
+| Stream time bounds against core | Compare none of the four stream time bounds with an engine stream deadline; read no engine stream setting; keep every other startup check against core settings | Read `scheduler_config.stream_admission_timeouts` with fixed defaults when absent; read it only when present | The target core has no stream deadlines and no such field. With fixed defaults, deadlines that no engine enforces would cap the frontend's bounds. Reading the field only when present adds a startup check whose only use is a core outside the support boundary (HLD Constraints). Deferred 6 states the trigger for a comparison |
+| `stream_admission` in `--additional-config` | Ignore it, like any other key outside `riva_frontend` | Fail startup naming `--stream-admission-timeouts` | The key changes nothing in core or in the frontend; a refusal would name a flag the target core does not have |
+| CPU test build | Every CPU test on RFC 2 without RFC 1 | Every CPU test on the RFC 1 + RFC 2 build | The frontend needs nothing from RFC 1 beyond what the factory provides, so an RFC 2-only build tests the plugin against the lifecycle it targets |
+| Stream deadlines | The frontend's bounds are the only deadlines on a stream; `expired` is an engine end that has no deadline | Bounds checked below engine deadlines; engine deadlines as the only idle mechanism | Core ends no idle stream by time, so a stream with no frontend bound would hold a state slot until its owner ends it; a frontend timeout names its cause and releases its own resources |
 | Slot count and active limit | `num_gpu_blocks - 1` and `max_num_active_seqs or max_num_seqs`, read from `vllm_config` in `init_state` | A new `EngineClient` method; probing the scheduler | These values are already in the configuration the plugin is handed after the engine reports its cache; a new protocol method would be a core change outside RFC 1 and RFC 2 |
 | Derived `max_concurrent_files` default | A quarter of the smaller of slots and active limit, between 1 and 4; files disabled when capacity is below 2 and the cap is not configured | A fixed default | A fixed number would fail small deployments and over-admit files on large ones; the HLD's startup check is kept as the guard |
 | Cleanup bound expiry | Hand the session to the factory's cleanup; not an escalation trigger | Escalate to `request_shutdown()` | The factory already owns a session whose owner is gone and retains a fault only for work no caller can still see (session leaf, Factory obligation 3); restarting the process because one release was slow turns a slow engine call into an outage |
@@ -956,7 +932,6 @@ The guide also sets:
 | Configuration channel | `--additional-config` key `riva_frontend`, strict validator, errors listed together | A separate flag; a file path option | One flag surface already exists and core's own settings use it; strictness names the failing option. Core hashes `additional_config` into the compile cache key, which costs nothing under eager execution |
 | Plugin shutdown budget | No separate plugin shutdown budget; `drain` uses the time core passes it | A `plugin_shutdown_grace` option as the drain budget | Core passes `drain` the time left to its drain deadline, which `--shutdown-timeout` and `--endpoint-plugin-drain-timeout` set; two budgets would disagree |
 | File backlog and streams | File owners count against a sub-cap `max_file_owners` inside the ingress cap | One shared cap | A backlog of waiting files would fill a shared cap and refuse streams with `busy`; the sub-cap leaves streams the remaining headroom |
-| Sub-unit traffic | The engine is the authority; document the limit | A frontend check on units delivered; a seam change | The engine's clock resets on units sent, which the frontend cannot observe without a seam change; the engine's expiry is already a safe backstop |
 | Startup order | Factory built last; any later failure runs the factory settlement; admission opens last in `start`; a failed or cancelled `start` tears the factory down and awaits what it cancels before re-raising | Build it first; re-raise without awaiting | A factory owns engine-facing tasks, so a failed startup must not leave any, and core calls `stop` only for a plugin whose `start` completed; admitting before `start` completes would admit owners into a failing plugin |
 | Live streams at drain | The frontend finalizes them at the settle point (tail, `flush`, final, then gRPC `OK` or WebSocket 1001); failures abort with `UNAVAILABLE` or 1012 | Cancel everything at the settle point; wait for clients | Clients that sent audio get a complete transcript; an aborted stream is told to retry elsewhere |
 | Drain with no owner left | Step 2 ends when the last owner ends, and at once when none is open | Hold `NOT_SERVING` on a serving listener until the settle point, owners or not | Holding keeps an idle server in its drain for most of its budget (40 s of the documented 50 s drain budget) and delays engine shutdown and exit by as much; health and core's `/ready` already report `NOT_SERVING` and 503 from the start of the drain, and a client that reaches a closed listener retries elsewhere just as it does on `NOT_SERVING` |
@@ -964,14 +939,14 @@ The guide also sets:
 | Drain deadline | A graceful-work target `D = deadline - max(5 s, 10% of timeout)`; settlement may run past it | The full core deadline | The target aims to leave core time to shut the engine down after plugins drain; core's engine allocation, the rest of `--shutdown-timeout` after `--endpoint-plugin-drain-timeout`, is nominal because a late settlement consumes it, so the target is not a guarantee, and settlement takes precedence |
 | Shutdown settlement | Graceful work within `D`, then abort and await every owner, continuation, unsettled send and the fault collector, then the factory settlement, before `drain` returns, raises or re-raises a cancellation | Return at the deadline with work still cancelling; leave the remainder to `stop` | RFC 2 requires owned work to be settled so that it cannot submit engine requests after the hook returns; core shuts the engine down once `drain` returns |
 | Factory settlement | Owners, continuations and unsettled sends settle and the fault collector ends; then `factory.drain(math.inf)`, then `teardown_all()`, await every task it returns, then `factory.drain(now)` once more, and report the faults both `drain` calls return plus last-resort cancellations | `teardown_all()` first and await what it returns; `factory.drain` with a large finite deadline, then `teardown_all()`; the lease's `teardown()` on bound expiry | `teardown_all` cancels unconditionally, so calling it while a generation task is still completing the engine client's abort (after `abort` or a cancelled `open`) interrupts that abort. `factory.drain(math.inf)` lets every handed-over generation task finish its cancellation, so the later `teardown_all` cancels only ended tasks. A finite bound reintroduces a deadline after which `teardown_all` would cancel a task still awaiting the abort. `teardown()` also cancels again and starts no factory task that the settlement could await |
-| Cancellation of a generation task | Owned by the party that ends the session: `abort` or a cancelled `open`; no cancellation reaches a generation task after its cancellation handler has begun; the vehicle cancels a factory task only as a last resort, when `teardown_all` returns one still running, and records it as a fault | `teardown_all` alone, as the single cancellation; re-cancel still-running tasks periodically; a change to `teardown_all` so that it skips tasks already cancelled; a literal limit of one `cancel()` request per task | The session leaf's cleanup cancels the generation task through `abort` before the factory closes, so `teardown_all` can never be the only cancellation; a cancellation delivered while the task awaits the engine client's abort interrupts that abort. A cancelled `open` requests cancellation twice with no suspension between the requests, which is harmless, so a request count is the wrong property to test. Skipping cancelled tasks in `teardown_all` would alter its terminal contract (it cancels every task it owns, `SESS-OWN-005`) for a case the settlement order already makes safe; the model-plugin code change the frontend does require is confined to fault retention (Open Questions, Dependencies). Core's `--endpoint-plugin-stop-timeout` bounds how long it waits in `stop` for a task that never ends, and the orchestrator's kill grace bounds a drain's wait |
-| Factory seam obligation | The frontend imposes the numbered obligations of the session leaf (Factory obligations 1 to 8) on every factory, checks them in its seam conformance suite, and is owed them as statements in the model plugin's session specification; obligations 3 and 4 (retained faults, sole reporter) also need a change to the model plugin's code. The suite also tests what `SESS-OWN-004`, `SESS-OWN-005`, `SESS-OWN-006`, `SESS-REL-003` and `SESS-ABORT-002` state | Settle through a new factory method that also awaits; collect faults from the tasks `teardown_all` returns; leave the coverage untested | After `drain(math.inf)` an ended cleanup task has left the factory's table and dropped its session, so `teardown_all` no longer returns it or its generation task, and the done-callback that retrieves a generation task's exception consumes it without recording it: an exception raised while the task awaits the engine abort would never be reported. Only the factory sees every task it owns, so it must keep their faults. The model plugin's factory already accepts an infinite deadline (its wait timeout is the non-negative time to the deadline), its cleanup tasks already await the generation task, and its `release` first suspends inside the covered retirement wait, but its specification states none of these; a gap in another factory would break `drain`'s guarantee silently, so the suite that every factory runs checks every obligation |
+| Cancellation of a generation task | Owned by the party that ends the session: `abort`, a cancelled `open` or a lease failure, and requested by the factory at most once per task; no cancellation reaches a generation task after its cancellation handler has begun; the vehicle cancels a factory task only as a last resort, when `teardown_all` returns one still running, and records it as a fault | `teardown_all` alone, as the single cancellation; re-cancel still-running tasks periodically; a change to `teardown_all` so that it skips tasks already cancelled | The session leaf's cleanup cancels the generation task through `abort` before the factory closes, so `teardown_all` can never be the only cancellation; a cancellation delivered while the task awaits the engine client's abort interrupts that abort, so the factory guards its request to one per task. Skipping cancelled tasks in `teardown_all` would alter its terminal contract (it cancels every task it owns, `SESS-OWN-005`) for a case the settlement order already makes safe. Core's `--endpoint-plugin-stop-timeout` bounds how long it waits in `stop` for a task that never ends, and the orchestrator's kill grace bounds a drain's wait |
+| Factory seam obligation | The frontend imposes the numbered obligations of the session leaf (Factory obligations 1 to 11) on every factory, checks them in its seam conformance suite, and is owed them as statements in the model plugin's session specification. The suite also tests what `SESS-OWN-003` to `SESS-OWN-006`, `SESS-OWN-012`, `SESS-REL-001`, `SESS-REL-003`, `SESS-ABORT-002`, `SESS-LEASE-008` and `SESS-LEASE-009` state | Settle through a new factory method that also awaits; collect faults from the tasks `teardown_all` returns; leave the coverage untested | After `drain(math.inf)` an ended cleanup task has left the factory's table and dropped its session, so `teardown_all` no longer returns it or its generation task, and a generation task's exception raised while the task awaits the engine abort would reach no caller. Only the factory sees every task it owns, so it must keep their faults. A gap in one factory's ownership would break `drain`'s guarantee silently, so the suite that every factory runs checks every obligation |
 | Cleanup after the drain deadline | `session_cleanup_timeout`, then the same cancelled-`release` hand-over as before the deadline; the factory settlement ends whatever the hand-over leaves | The time remaining to `D`; unbounded `abort` and `release`; the lease's `teardown()` on expiry | After `D` the remaining time is zero, which would skip `abort` and `release`; an unbounded call can hang on a stuck engine; one expiry rule in and out of shutdown keeps the owner's sequence identical; the hand-over's cleanup task, which the factory settlement awaits, covers the generation task, which `teardown()` would cancel again while it awaits the engine client's abort, and leave unawaited |
 | Rollback ownership of factories | The vehicle settles every constructed factory: a discarded candidate when discarded, the selected one on any later failure or at shutdown; the constructor and `init_state` start no task | Settle only the selected factory; allow constructors that start tasks | A discarded candidate is still a factory whose tasks nobody else would end; core has no hook between `init_state` and `start`, so only an inert factory makes a failure in that interval safe |
 | `stop` order | `drain`'s settlement order: owners take the shutdown abort row, then the factory settlement | Close the factory first and have owners call the lease's `teardown()` | Core does not guarantee a stopped engine when `stop` runs, so a further cancellation of an aborted generation task could still interrupt the engine client's abort; one settlement order serves `drain`, `stop` and rollback |
 | `stop` wait | Await every owner, continuation, send and factory task, with no fixed time limit | A fixed 1 s wait that returns whether or not tasks finished | RFC 2 makes `stop` cooperative and requires it to settle background work; a task left running could still call the engine client while core deletes app state. Core's `--endpoint-plugin-stop-timeout` bounds how long it waits for `stop` |
 | Refusal sends during settlement | Each admission or query refusal send is awaited inline by its own handler under `response_send_timeout`; a send abandoned after its bound enters the registry from the moment of abandonment while the registry is open; settlement closes the registry before its final wait, and a refusal send that passes its bound after that is cancelled and awaited by its own handler | Register every refusal send in the registry when it starts; snapshot the abandoned sends when settlement begins; refuse all requests without sending once settlement begins | Core keeps HTTP serving while plugins drain, so refusals arrive during settlement. A snapshot misses a send abandoned while the final wait runs, which then outlives `drain` as detached plugin work. Registering every send at creation adds a registry entry to the common path for a case the close already settles. Refusing without a send would drop the `service_unavailable` answer that tells a client to retry elsewhere |
-| Fault reporting across settlements | The factory is the sole reporter of its tasks' faults, each exactly once through `drain`; the vehicle reports `drain`'s faults as returned, calls `factory.drain(now)` again after awaiting what `teardown_all` returns, and originates only last-resort cancellations, keyed by the task it saw cancelled | Merge `drain`'s faults with the exceptions of the tasks `teardown_all` returns and deduplicate per task; report everything `teardown_all` returns each time | `drain` returns exceptions without the task that raised them, and exception identity is not task identity (two tasks can raise one object; a retained retirement failure is not the cleanup task's own result), so a per-task deduplication cannot be implemented through the seam. `teardown_all` returns ended tasks still in the factory's table again, so reading their exceptions makes `stop` after a `drain` settlement log the same faults twice. One reporter makes repetition impossible by construction |
+| Fault reporting across settlements | The factory is the sole reporter of its tasks' faults, each exactly once through `drain`; the vehicle reports `drain`'s faults as returned, calls `factory.drain(now)` again after awaiting what `teardown_all` returns, and originates only last-resort cancellations, keyed by the task it saw cancelled | Merge `drain`'s faults with the exceptions of the tasks `teardown_all` returns and deduplicate per task; report everything `teardown_all` returns each time | `drain` returns exceptions without the task that raised them, and exception identity is not task identity (two tasks can raise one object; the fault for an unestablished retirement is no task's own result), so a per-task deduplication cannot be implemented through the seam. `teardown_all` returns ended tasks still in the factory's table again, so reading their exceptions makes `stop` after a `drain` settlement log the same faults twice. One reporter makes repetition impossible by construction |
 | Ending the fault collector | Signal it and await its end; its call in progress finishes | Cancel it | The factory clears faults as `drain` returns them, so cancelling a call in progress could lose the faults it was taking |
 | Draining signal | Admission and `ready` read `state.draining` besides the plugin's own state | Close admission only in `drain` | Core sets the flag before any `drain` call and calls none when no budget remains; reading it refuses new owners from that moment |
 | `max_session_duration` | Off by default | 600 s | A default cap truncates legitimate long streams; operators set it when they want one |
@@ -987,23 +962,16 @@ The guide also sets:
 
 ### Dependencies
 
-**Fault retention in the model plugin.** Factory obligations 3 and 4 (session leaf) need a change to
-the model plugin's code. Today its done-callback retrieves a generation task's exception without
-recording it, its recorded faults are the cleanup tasks' retirement-wait failures alone, and its
-cleanup task drops the session when it ends. Obligation 8 needs no code change: once every task
-`teardown_all` returned has ended, its `drain` returns at once and a repeated `teardown_all` returns
-only ended tasks without raising, which obligation 8 permits; it owes a statement in its session
-specification. The seam conformance run against its real factory stays the acceptance gate.
-Obligations 1, 2 and 5 to 7 are already true of its code and owe only statements in its session
-specification. Until the change lands, the frontend guarantees that every settlement still ends and
-awaits every task, in the order above, and reports every retirement-wait failure; a generation
-task's exception that no `open` or lease call surfaced (for example, from its cancellation handler
-while it awaits the engine abort) may go unreported.
+**Factory obligations in the model plugin.** The model plugin's session specification states the
+factory obligations of the session leaf (Factory obligations 1 to 11), and the seam conformance
+suite's run against its real factory is the acceptance gate (`SESS-FAC-007`). The frontend pairs
+with a model plugin release whose suite run against this frontend's development distribution
+passes.
 
 ### Deferred
 1. A vLLM version gate in `init_state`, once releases carry RFC 1 and RFC 2.
-2. If core adds callbacks or a client protocol for stream-admission settings, slot count and
-   active limit, `init_state` reads them there instead of from configuration.
+2. If core adds callbacks or a client protocol for slot count and active limit, `init_state` reads
+   them there instead of from configuration.
 3. **Startup failure between `init_state` and `start`.** Core has no hook for this interval. The
    frontend relies on the invariant that `init_state` and the factory constructor start no task,
    listener or session (startup checks); a factory constructor that acquires resources would need
@@ -1015,6 +983,13 @@ while it awaits the engine abort) may go unreported.
    `NOT_SERVING` once it observes `state.draining`.
 5. **Rust frontend mode.** Unsupported (Deployment); supporting it needs a separate design and
    evidence, since no Python endpoint plugin loads there.
+6. **Engine stream deadlines.** Core ends no admitted stream by time (The frontend's stream
+   bounds). Trigger: core adds any deadline on an admitted stream, for a stream never fed, parked
+   idle, draining or finalizing. Shape: `init_state` reads each deadline from core's public
+   configuration and fails startup unless the matching frontend bound is below it, so that the
+   engine's end stays a backstop; the errors leaf reassesses whether an engine end in a given
+   phase (for example during finalization) still projects as an idle timeout or needs a
+   phase-specific mapping.
 
 ## References
 
@@ -1030,11 +1005,11 @@ while it awaits the engine abort) may go unreported.
   `vllm/entrypoints/cli/serve.py`.
 - vLLM's endpoint-plugin security guidance: `docs/usage/security.md` (namespaced plugin routes; the
   prefixes `--api-key` covers).
-- RFC 1 persistent state and stream admission: `docs/design/persistent_state.md`,
-  `vllm/v1/core/stream_admission.py` and `vllm/v1/core/state_slot_manager.py` on `pdtgct/vllm`
-  branch `persistent-state-primitive-v2`; the `stream_admission_timeouts` field
-  (`--stream-admission-timeouts`) with its defaults in `vllm/config/scheduler.py`, which arrives
-  with vllm-project/vllm#67375 (verified on a stage 2 tree at `83efb4586c`).
+- RFC 1 persistent state (the target core): `pdtgct/vllm` at `9503e3b878`, where
+  `vllm/v1/engine/async_llm.py` admits a persistent-state stream and raises
+  `StreamAdmissionError` (`vllm/v1/engine/exceptions.py`) for a refused admission. A core with
+  stream deadlines (the stream admission of vllm-project/vllm#67375) is outside the support
+  boundary.
 - Core middleware order and authentication: `vllm/entrypoints/launchers/app.py`,
   `vllm/entrypoints/serve/middleware/register.py`, `.../authenticate.py` (`AuthenticationMiddleware`,
   `verify_token`).

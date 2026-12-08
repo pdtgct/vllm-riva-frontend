@@ -4,8 +4,8 @@ The suite (``vllm_riva_frontend_dev.seam_conformance``, run by
 ``tests/session/test_seam_conformance.py``) runs against a ``seam`` fixture:
 an adapter that provides the factory, the clock its ``drain`` deadline is
 measured on and the hooks the suite needs to arrange each obligation of the
-session design ("Factory obligations" 1 to 8, ``ING-CORE-022`` to
-``ING-CORE-034``). ``FakeSeam`` is that adapter over ``FakeSessionFactory``.
+session design ("Factory obligations" 1 to 11, ``ING-CORE-022`` to
+``ING-CORE-039``). ``FakeSeam`` is that adapter over ``FakeSessionFactory``.
 The model plugin's repository defines its own ``seam`` fixture with an
 adapter of the same shape over its real factory, on the RFC 1 + RFC 2
 build. The hooks and what each must do are documented once, in the package
@@ -25,7 +25,6 @@ from support.fake_session import (
     FakeLease,
     FakeSessionFactory,
     Raise,
-    Return,
     refused,
 )
 
@@ -42,9 +41,11 @@ class FakeSeam:
     clock: Clock
 
     def inject_fault(self, fault: BaseException) -> None:
+        """Retain ``fault`` as an unsurfaced generation exception would be."""
         self.factory.faults.append(fault)
 
     def slow(self, lease: FakeLease, name: str) -> Block:
+        """Keep the next ``feed`` or ``flush`` of ``lease`` suspended."""
         block = Block()
         lease.script(name, block)
         return block
@@ -81,12 +82,6 @@ class FakeSeam:
         """The session the last cancelled ``open`` gave up, if any."""
         return self.factory.abandoned[-1] if self.factory.abandoned else None
 
-    def slow_cleanup(self, then: Return | Raise | None = None) -> Block:
-        """Keep the next handed-over session's retirement wait running."""
-        block = Block() if then is None else Block(then=then)
-        self.factory.script("cleanup", block)
-        return block
-
     def slow_engine_abort(self, lease: FakeLease) -> Block:
         block = Block()
         lease.script("engine_abort", block)
@@ -99,6 +94,14 @@ class FakeSeam:
 
     def fail_generation(self, lease: FakeLease, exc: BaseException) -> None:
         lease.fail_generation(exc)
+
+    def fail_generation_unexpectedly(
+        self, lease: FakeLease, exc: BaseException
+    ) -> None:
+        lease.fail_generation(exc, establishes=False)
+
+    def cancellation_requests(self, lease: FakeLease) -> int:
+        return lease.cancel_requests
 
     def generation(self, lease: FakeLease) -> asyncio.Task[Any] | None:
         return lease.generation

@@ -50,15 +50,10 @@ defaults; an unknown option, an explicit `null` or a value out of range stops st
 error naming every failing option. `deployment_image` and `pin` identify this deployment on
 `GET /plugins/riva/v1/metadata`; they default to `unspecified`. `pin` may be a commit SHA.
 
-**Engine stream deadlines.** The engine ends an admitted stream that is never fed, parked idle or
-draining past its deadlines, which core's `--stream-admission-timeouts` flag sets (defaults:
-`never_fed_timeout` 15 s, `parked_idle_timeout` 60 s, `draining_timeout` 40 s). The frontend reads
-the same setting at startup; its own bounds must stay below these deadlines, and startup fails
-otherwise. When these defaults change, add the flag to the command above with only the keys that
-change, for example `--stream-admission-timeouts '{"never_fed_timeout": 30}'`, and keep the
-frontend's drain deadline (Shutdown, below) above `draining_timeout`. The deadlines are not part of
-the additional configuration: a `stream_admission` object there stops startup with an error naming
-the flag.
+**Stream bounds.** Core sets no deadline for an admitted stream, so the frontend's own bounds
+(`first_audio_timeout`, `session_idle_timeout`, `lease_call_timeout`,
+`session_finalization_timeout`) end every idle stream. Core takes no stream deadline flag, and
+the frontend reads none.
 
 **Shutdown.** Core splits `--shutdown-timeout` between the plugins' drains and engine shutdown:
 `--endpoint-plugin-drain-timeout` is the drain budget `T` (half of `--shutdown-timeout` when
@@ -66,10 +61,12 @@ omitted, and at most `--shutdown-timeout`), and engine shutdown gets what remain
 `--shutdown-timeout` once the drains have settled. The frontend
 finalizes open streams, settles files and stops the gRPC listener by its drain deadline,
 `T - max(5 s, T / 10)` after the signal, and leaves the remainder of `T` to core as a margin. The
-drain deadline must exceed the engine's `draining_timeout`. The documented values,
+drain deadline must exceed `session_finalization_timeout`, so that a stream whose finalization
+was accepted as the drain began ends under its own bound. The documented values,
 `--shutdown-timeout 60` and `--endpoint-plugin-drain-timeout 50`, put the drain deadline at 45 s,
-5 s past the default `draining_timeout` of 40 s, and nominally leave engine shutdown 10 s; with the
-default drain budget of 30 s the drain deadline would be 25 s, below `draining_timeout`. The
+15 s past the default `session_finalization_timeout` of 30 s, and nominally leave engine shutdown
+10 s; with the default drain budget of 30 s the drain deadline would be 25 s, below
+`session_finalization_timeout`. The
 nominal allocation holds when the drains settle by their 50 s deadline. Core cancels a drain still
 running at that deadline and then waits for its settlement with no limit; the frontend's
 settlement awaits every owner and the session factory before `drain` returns. Engine shutdown then

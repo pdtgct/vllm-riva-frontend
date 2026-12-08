@@ -83,7 +83,7 @@ class SessionLease(Protocol):
         """End the engine stream abnormally."""
 
     async def release(self) -> None:
-        """Return the slot; returns after it retired."""
+        """Return the slot; returns once the generation task has ended."""
 
 
 # @spec ING-CORE-033

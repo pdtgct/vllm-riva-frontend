@@ -5,7 +5,7 @@
 ``D`` and settle point are virtual times the test reaches with
 ``FakeClock.advance``. Stream owners are real ``StreamOwner`` instances driven
 through the servicer with ``RequestStream`` and ``FakeServicerContext``. The
-fake factory models generation, cleanup and holding tasks, so the settlement
+fake factory models generation and cleanup tasks, so the settlement
 order (owners, listener, registry, collector, factory) is observable through
 ``fake_factory.calls`` and ``fake_factory.events``.
 """
@@ -25,7 +25,7 @@ from support.riva import config_request
 
 #: A stream idle since a 60 s drain began must still be open at its settle
 #: point (49 s) and at ``D`` (54 s): ``session_idle_timeout`` 59 s outlasts
-#: both and stays below the engine's 60 s parked-idle deadline (ING-EP-014).
+#: both.
 OUTLASTS_DRAIN = pytest.mark.parametrize(
     "frontend_options", [{"session_idle_timeout": 59}], indirect=True
 )
@@ -1749,9 +1749,11 @@ async def test_settlement_order_on_a_stopped_engine_with_the_fake_factory(
 ) -> None:
     plugin, state = started
     run, lease = await helpers.stream_with_lease(plugin, fake_factory, clock)
-    lease.script("release", Block())  # the owner hands release over
-    retirement = Block()
-    fake_factory.script("cleanup", retirement)  # outlives its owner
+    # The generation task awaits the engine's abort, so the owner's
+    # ``abort`` and then its ``release`` outlive the cleanup bound: the
+    # owner hands the session over, and its cleanup task outlives the owner.
+    engine_abort = Block()
+    lease.script("engine_abort", engine_abort)
     state.draining = True  # zero budget: core calls no drain, only stop
     stopping = asyncio.ensure_future(plugin.stop(state))
     await advance_until(
@@ -1763,7 +1765,7 @@ async def test_settlement_order_on_a_stopped_engine_with_the_fake_factory(
     await helpers.settle_until(clock, lambda: math.inf in fake_factory.drains)
     assert not stopping.done(), "drain(math.inf) awaits the cleanup task"
     assert ("teardown_all", None) not in fake_factory.events
-    retirement.release()
+    engine_abort.release()
     await asyncio.wait_for(stopping, 5.0)
     events = fake_factory.events
     assert events.index(("cleanup.end", lease.index)) < events.index(
