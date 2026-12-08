@@ -150,7 +150,7 @@ selected cause and does not block a later deadline.
 | refused before admission: ingress cap, draining | `busy`, `service_unavailable` | `RESOURCE_EXHAUSTED`, `UNAVAILABLE` | `error`, 1013 |
 | refused by `open`: engine capacity (the owner ends without a lease) | `busy`, `authority: provider` | `RESOURCE_EXHAUSTED` | `error`, 1013 |
 | refused by `open`: reason `locale` | `unknown_locale` | `INVALID_ARGUMENT` | `error`, no close: the session stays unconfigured and the client may retry with a corrected update within the original `preconfiguration_timeout` |
-| refused by `open`: reason `engine_paused` (the owner ends without a lease) | `service_unavailable` | `UNAVAILABLE` | `error`, 1013 |
+| refused by `open`: reason `engine_paused` or `retirement_failed` (the owner ends without a lease) | `service_unavailable` | `UNAVAILABLE` | `error`, 1013 |
 | refused by `open`: reason `request_id_in_use` (the owner ends without a lease) | `internal` | `INTERNAL` | `error`, 1011 |
 | first message wrong; later `streaming_config` | `protocol_order` | `FAILED_PRECONDITION` | `error`, 1008 |
 | configuration plus `open` exceeded its bound | `configuration_timeout` | `DEADLINE_EXCEEDED` | `error`, 1011 |
@@ -203,7 +203,8 @@ they go to core's own application exception handlers and keep core's shape.
 ## Code meanings
 
 - `service_unavailable`: the plugin is starting, draining or not ready; a lease call exceeded its
-  per-operation bound; the engine is dead or paused; a drained stream was aborted.
+  per-operation bound; the engine is dead or paused, or the session factory closed its admission
+  (`retirement_failed`); a drained stream was aborted.
 - `busy`: the local ingress cap or the file-gate wait is full (`authority: load_shed`), or the
   engine refused admission for capacity (`authority: provider`). Retryable.
 - `admission_wait_timeout`: reserved. The session seam has no admission queue, so no surface emits
@@ -246,6 +247,7 @@ Each reason the model plugin's session reports is mapped on its own.
 | `SessionRefused` | `locale` | `unknown_locale` | client input |
 | `SessionRefused` | `capacity`, `active_limit` | `busy`, `authority: provider` | |
 | `SessionRefused` | `engine_paused` | `service_unavailable` | the engine is not taking new streams |
+| `SessionRefused` | `retirement_failed` | `service_unavailable` | the factory closed its admission after a stream's retirement was not established (session leaf, Factory obligation 11); its retained fault shuts the server down |
 | `SessionRefused` | `request_id_in_use` | `internal` | the factory mints ids; a collision is a bug |
 | `SessionFailed` | `expired` | `idle_timeout` | the engine ended an idle stream |
 | `SessionFailed` | `engine_dead` | `service_unavailable` | also an escalation trigger |
@@ -305,6 +307,7 @@ failure or a cleanup bound that expires; none emits a final.
 | Raised exceptions | Classified separately from returned `ErrorResponse` | One mapping by status | Core raises expected failures as exceptions, which have no HTTP status to map |
 | Per-operation bound expiry | `service_unavailable` | `idle_timeout` | The server did not answer in time; the client may retry |
 | `engine_paused` | `service_unavailable` | `busy` | The engine is paused, not full; retrying against it will fail until it resumes |
+| `retirement_failed` | `service_unavailable`, as `engine_paused` | `busy`; `internal` | The factory admits no stream until the server restarts, which its retained fault requests; the client's right move is to retry elsewhere or later, as for a paused engine, and the cause is neither load nor a client error |
 | `output_capacity` | `buffer_overflow` naming the layer | `request_too_large` | The transcript limit is a session resource limit like the input limit; the client did not send a too-large request. `request_too_large` stays for sizes of what the client sent |
 | Core's errors through `Recognize` | Mapped by HTTP status, field named by `param` | New catalog codes for core's cases | The frontend cannot tell core's causes apart beyond status and `param` without parsing messages; an exact mapping can be added when core exposes typed errors |
 | `admission_wait_timeout` | Reserved, never emitted | Use it for the file-gate wait | The seam has no admission queue; the file gate is local load control and clients treat it as `busy` |

@@ -14,6 +14,7 @@ REFUSED = {
     "capacity": "busy",
     "active_limit": "busy",
     "engine_paused": "service_unavailable",
+    "retirement_failed": "service_unavailable",
     "request_id_in_use": "internal",
 }
 
@@ -158,6 +159,7 @@ def test_engine_dead_is_the_escalating_reason() -> None:
 #: ``None`` for ``locale`` on the Realtime adapter, which does not close.
 BY_REASON = {
     "engine_paused": ("service_unavailable", "UNAVAILABLE", 1013),
+    "retirement_failed": ("service_unavailable", "UNAVAILABLE", 1013),
     "request_id_in_use": ("internal", "INTERNAL", 1011),
     "locale": ("unknown_locale", "INVALID_ARGUMENT", None),
 }

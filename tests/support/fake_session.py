@@ -36,7 +36,7 @@ So a test can observe the caller's credit at the instant of the callback,
 with ``feed`` still blocked.
 
 The factory's tasks model the factory obligations of the session design
-("Seam conformance", "Factory obligations" 1 to 8), so a settlement test
+("Seam conformance", "Factory obligations" 1 to 11), so a settlement test
 sees factory work that outlives the owner that handed a session over:
 
 * **Generation task.** ``open`` starts one per session (``generation``)
@@ -47,38 +47,49 @@ sees factory work that outlives the owner that handed a session over:
   lease's scripted ``"engine_abort"`` behaviour (``Return()`` by default; a
   ``Block`` keeps the handler awaiting the engine's abort; a ``Raise`` makes
   the handler raise), then ends cancelled.
-* **Who cancels it.** ``abort`` requests its cancellation (unless its
-  handler has begun) before its own scripted behaviour, then awaits its end,
-  cancelling nothing more when the behaviour or the wait is cancelled or
-  raises;
-  a cancelled ``open`` requests its cancellation twice with no suspension in
-  between and hands a started session to a holding task (one whose
-  generation task never started is dropped, untracked: it never runs its
-  body and ends at the next loop turn); ``teardown_all`` and ``teardown()``
-  cancel unconditionally. No other factory code cancels it (obligation 5).
-  Every request is logged (``cancel_log``); a request made after the
-  handler began is in ``late_cancellations``, and a cancellation the
-  factory did not request (someone else cancelled a factory task) is in
+* **Who cancels it.** The factory requests its cancellation at most once:
+  ``abort`` requests it before its own scripted behaviour, then awaits the
+  task's end, cancelling nothing more when the behaviour or the wait is
+  cancelled or raises; a lease failure while the task runs requests it at
+  the failure (obligation 10); a cancelled ``open`` requests it and hands a
+  started session to a cleanup task (one whose generation task never started
+  is dropped, untracked: it never runs its body and ends at the next loop
+  turn). ``cancel_requests`` counts these requests. ``teardown_all`` and
+  ``teardown()`` cancel unconditionally. No other factory code cancels it
+  (obligation 5). Every request is logged (``cancel_log``); a request made
+  after the handler began is in ``late_cancellations``, and a cancellation
+  the factory did not request (someone else cancelled a factory task) is in
   ``foreign_cancellations``.
-* **Cleanup task.** A ``release`` cancelled at any suspension after it
-  began (it has no earlier one, obligation 6) hands the session to one
-  cleanup task: it runs the scripted ``"cleanup"`` behaviour (the
-  retirement wait), then awaits the generation task's end without
-  cancelling it (obligation 2), and only then ends, raising a failed
-  retirement's exception.
-* **Holding task.** A session whose ``release`` finished its retirement
-  wait (or failed it) while its generation task still runs, and a started
-  session of a cancelled ``open``, is held by one holding task until the
-  generation task ends (``SESS-ABORT-002``).
-* **Faults.** Retained (``faults``) and returned by ``drain`` exactly once:
-  a cleanup or holding task's exception, and a generation task's exception
-  that no lease call surfaced (any but one ``fail_generation`` delivered
-  while the owner still held the session, which fails the lease with the
-  exception's ``reason`` instead). A ``CancelledError`` is never retained.
-* **drain(deadline).** Awaits the cleanup and holding tasks that exist
-  when it is called until they end or the absolute ``deadline`` on the
-  factory's ``clock`` passes (``math.inf`` waits until they end), cancelling
-  none (obligation 1), then returns the retained faults and clears them.
+* **Retirement.** These ends of a generation task do not establish
+  retirement: an engine abort that a cancellation other than
+  ``teardown_all``'s interrupted, an engine abort that raised anything but
+  core's ``EngineDeadError``, and a ``fail_generation`` end with
+  ``establishes=False``. For such an end the factory retains one fault and
+  refuses every later ``open`` with ``retirement_failed`` (obligation 11).
+  Every other end establishes retirement and leaves admission open.
+* **release.** Awaits the generation task's end, suspending only while the
+  task runs (obligation 9), then performs its scripted behaviour. A
+  ``release`` cancelled at any suspension after it began (it has no earlier
+  one, obligation 6) hands the session to one cleanup task. A scripted
+  ``release`` behaviour (a ``Block`` that keeps it suspended after the
+  generation task ended, or a ``Raise``) models a non-conforming factory, so
+  that owner tests can check the owner's bounds against it; the seam
+  conformance suite scripts none.
+* **Cleanup task.** A cancelled ``release`` or a cancelled ``open`` of a
+  started session hands the session to one cleanup task, which awaits the
+  generation task's end without cancelling it (obligation 2) and then ends.
+* **Faults.** Retained (``faults``) and returned by ``drain`` exactly once,
+  at most one per end of a generation task: a cleanup task's exception; a
+  generation task's exception that no lease call surfaced (any but one
+  ``fail_generation`` delivered while the owner still held the session,
+  which fails the lease with the exception's ``reason`` instead); and, for
+  an end that does not establish retirement and leaves no such exception,
+  an error stating that the stream's abort may not have been sent. A
+  ``CancelledError`` is never retained.
+* **drain(deadline).** Awaits the cleanup tasks that exist when it is
+  called until they end or the absolute ``deadline`` on the factory's
+  ``clock`` passes (``math.inf`` waits until they end), cancelling none
+  (obligation 1), then returns the retained faults and clears them.
   ``active_drains`` and ``max_concurrent_drains`` show whether callers
   serialized their calls.
 * **teardown_all().** Closes the factory, cancels every owned task not yet
@@ -90,12 +101,11 @@ sees factory work that outlives the owner that handed a session over:
 
 ``events`` records the task lifecycle in one order (``("generation.start",
 n)``, ``("generation.handler", n)``, ``("generation.end", n)``,
-``("cleanup.start", n)``, ``("cleanup.end", n)``, ``("holding.start", n)``,
-``("holding.end", n)``, ``("teardown_all", None)``), and
-``owns(lease)`` tells whether a cleanup or holding task still holds a
+``("cleanup.start", n)``, ``("cleanup.end", n)``, ``("teardown_all",
+None)``), and ``owns(lease)`` tells whether a cleanup task still owns a
 session. ``aclose()`` cancels whatever is left at the end of a test.
-``start_generation=False`` turns generation tasks off (the earlier model:
-no task until a cancelled ``release``).
+``start_generation=False`` turns generation tasks off: a lease then has no
+generation task, so ``release`` and ``abort`` await nothing.
 
 ``Return``, ``Raise``, ``Block``, ``SeamError``, ``refused`` and ``failed``
 come from ``vllm_riva_frontend_dev`` and are re-exported here, so the fake
@@ -120,6 +130,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
+from vllm.v1.engine.exceptions import EngineDeadError
 from vllm_riva_frontend_dev import _DEFAULT
 from vllm_riva_frontend_dev import Block as Block
 from vllm_riva_frontend_dev import Raise as Raise
@@ -130,11 +141,21 @@ from vllm_riva_frontend_dev import refused as refused
 
 from support.clock import RealClock
 
+
+def _establishes(error: BaseException) -> bool:
+    """Whether an exception the engine's abort raised establishes retirement.
+
+    Only a dead engine's (core's ``EngineDeadError``) does.
+    """
+    return isinstance(error, EngineDeadError)
+
+
 REFUSED_REASONS = frozenset(
     {
         "capacity",
         "active_limit",
         "engine_paused",
+        "retirement_failed",
         "request_id_in_use",
         "locale",
     }
@@ -247,11 +268,25 @@ class FakeLease:
         self.engine_calls: list[str] = []
         self.generation_started = False
         self.handler_began = False
+        #: Whether the factory requested the generation task's cancellation.
+        self.cancel_requested = False
+        #: Whether a cancellation other than ``teardown_all``'s reached the
+        #: generation task's handler while it awaited the engine's abort.
+        self.abort_interrupted = False
+        #: Whether ``teardown_all`` interrupted the engine's abort.
+        self.ended_by_teardown_all = False
+        #: Whether the generation task's end established retirement
+        #: (``None`` until the task ends).
+        self.retirement_established: bool | None = None
         self._generation_end = asyncio.Event()
         #: Set when the generation task may take its first engine step.
         self._start_gate = asyncio.Event()
         self._start_gate.set()
         self._generation_error: BaseException | None = None
+        self._generation_establishes = True
+        #: Cancellation requests of the generation task the factory made,
+        #: other than ``teardown_all``'s and ``teardown()``'s.
+        self.cancel_requests = 0
         self._surfaced = False
 
     @property
@@ -306,23 +341,33 @@ class FakeLease:
         return [call.name for call in self.calls]
 
     def fail_generation(
-        self, exc: BaseException, *, surfaced: bool | None = None
+        self,
+        exc: BaseException,
+        *,
+        surfaced: bool | None = None,
+        establishes: bool = True,
     ) -> None:
         """End the generation task with ``exc`` (a generation failure).
 
         While the owner still holds the session (``surfaced`` defaults to
-        "not handed to a cleanup or holding task") the failure is surfaced:
+        "not handed to a cleanup task") the failure is surfaced:
         the lease fails with ``exc.reason`` (``abnormal_end`` when absent)
-        and the factory retains nothing. Otherwise the exception is a
-        retained fault (obligation 3).
+        and the exception is not retained. Otherwise the exception is a
+        retained fault (obligation 3). ``establishes`` says whether the end
+        establishes retirement: by default it does, as a dead engine's
+        exception does; ``False`` models an unexpected end for which the
+        engine gives no evidence.
         """
+        self._generation_establishes = establishes
         if surfaced is None:
             surfaced = not self.factory.owns(self) and (
                 self not in self.factory.handed_over
             )
         if surfaced:
             self._surfaced = True
-            self._fail(getattr(exc, "reason", None) or "abnormal_end")
+            self._fail(
+                getattr(exc, "reason", None) or "abnormal_end", cancel=False
+            )
         self._generation_error = exc
         self._generation_end.set()
 
@@ -381,6 +426,10 @@ class FakeLease:
         async with self._call("flush"):
             try:
                 text = await _perform(behaviour, self.factory.final_text)
+                # The close: the stream ends normally, and ``flush`` awaits
+                # its end.
+                self._generation_end.set()
+                await self.factory._await_generation(self, "flush")
             except asyncio.CancelledError:
                 self._fail("cancelled")
                 raise
@@ -389,7 +438,6 @@ class FakeLease:
                     self._fail(exc.reason)
                 raise
             self.state = "flushed"
-            self._generation_end.set()
             self._succeeded("flush")
             return text
 
@@ -399,6 +447,8 @@ class FakeLease:
         if self.state == "released":
             return None
         async with self._call("finish"):
+            # ``finish`` awaits the generation task's end, never cancelling it.
+            await self.factory._await_generation(self, "finish")
             result = await _perform(behaviour, None)
             self._succeeded("finish")
             return result
@@ -413,12 +463,7 @@ class FakeLease:
             # behaviour is cancelled or raises, and a caller whose bound
             # cancels ``abort`` can still ``release``.
             generation = self.generation
-            if (
-                generation is not None
-                and not generation.done()
-                and not self.handler_began
-            ):
-                self.factory._cancel(generation, "abort", self)
+            self._request_cancel("abort")
             self.state = "aborted"
             result = await _perform(behaviour, None)
             if generation is not None and not generation.done():
@@ -435,22 +480,18 @@ class FakeLease:
             return None
         async with self._call("release"):
             # Hand-over coverage is in place before the first suspension
-            # (obligation 6): ``_call`` does not suspend.
+            # (obligation 6): ``_call`` does not suspend, and the wait for
+            # the generation task suspends only while that task runs
+            # (obligation 9).
             try:
+                await self.factory._await_generation(self, "release")
                 result = await _perform(behaviour, None)
             except asyncio.CancelledError:
                 # A cancelled release hands the session to the factory.
                 self.factory._hand_over(self)
                 raise
-            except BaseException:
-                # A failed retirement wait: a holding task keeps the session
-                # until its generation task ends; the failure is surfaced.
-                self.factory._hold(self, "failed_retirement")
-                raise
             self.state = "released"
             self.factory.released.append(self)
-            if not self.generation_done:
-                self.factory._hold(self, "generation_running")
             self._succeeded("release")
             return result
 
@@ -497,10 +538,31 @@ class FakeLease:
         for callback in self._after.pop(name, []):
             callback()
 
-    def _fail(self, reason: str) -> None:
+    def _fail(self, reason: str, *, cancel: bool = True) -> None:
+        """Fail the lease; entering ``failed`` cancels generation.
+
+        A failure while the generation task runs requests its cancellation
+        (obligation 10), unless the failure is that task's own end
+        (``cancel=False``).
+        """
         if self.state in ("open", "failed"):
+            entering = self.state == "open"
             self.state = "failed"
             self.failure_reason = reason
+            if entering and cancel:
+                self._request_cancel("failure")
+
+    def _request_cancel(self, source: str) -> None:
+        """Request the generation task's cancellation, at most once."""
+        generation = self.generation
+        if (
+            generation is None
+            or generation.done()
+            or self.cancel_requested
+            or self.handler_began
+        ):
+            return
+        self.factory._cancel(generation, source, self)
 
     def _call(self, name: str) -> _CallGuard:
         return _CallGuard(self, name)
@@ -623,13 +685,14 @@ class FakeSessionFactory:
         self.generation: dict[FakeLease, asyncio.Task[Any]] = {}
         #: The cleanup task of each session handed to the factory.
         self.cleanup: dict[FakeLease, asyncio.Task[Any]] = {}
-        #: The holding task of each session held until generation ends.
-        self.holding: dict[FakeLease, asyncio.Task[Any]] = {}
-        #: Why each held session is held (``failed_retirement``,
-        #: ``generation_running``, ``cancelled_open``).
-        self.held_because: dict[FakeLease, str] = {}
-        #: Hand-overs or holds requested after ``teardown_all``.
+        #: Why each session went to a cleanup task (``cancelled_release``,
+        #: ``cancelled_open``).
+        self.cleanup_because: dict[FakeLease, str] = {}
+        #: Hand-overs requested after ``teardown_all``.
         self.refused_after_close: list[tuple[str, FakeLease]] = []
+        #: Sessions whose generation task's end did not establish
+        #: retirement; any closes admission (``retirement_failed``).
+        self.unestablished: list[FakeLease] = []
         #: ``(source, kind, lease index)`` per cancellation the factory
         #: requested; ``late_cancellations`` holds those made after the
         #: generation task's handler began; ``foreign_cancellations`` the
@@ -659,8 +722,7 @@ class FakeSessionFactory:
     def script(self, name: str, *behaviours: Behaviour) -> None:
         """Queue behaviours for the next calls of ``name``.
 
-        ``name`` is ``open``, ``drain`` or ``cleanup`` (the retirement wait
-        of the next session handed to the factory's cleanup).
+        ``name`` is ``open`` or ``drain``.
         """
         self._scripts.script(name, *behaviours)
 
@@ -676,24 +738,22 @@ class FakeSessionFactory:
         ]
 
     def owned_tasks(self) -> set[asyncio.Task[Any]]:
-        """Every generation, cleanup and holding task, done or not."""
-        return (
-            set(self.generation.values())
-            | set(self.cleanup.values())
-            | set(self.holding.values())
-        )
+        """Every generation and cleanup task, done or not."""
+        return set(self.generation.values()) | set(self.cleanup.values())
 
     def running_tasks(self) -> set[asyncio.Task[Any]]:
         """The owned tasks (and ``tasks``) not yet done."""
         return {t for t in self.owned_tasks() | self.tasks if not t.done()}
 
     def owns(self, lease: FakeLease) -> bool:
-        """Whether a cleanup or holding task still holds ``lease``."""
-        for table in (self.cleanup, self.holding):
-            task = table.get(lease)
-            if task is not None and not task.done():
-                return True
-        return False
+        """Whether a cleanup task still owns ``lease``."""
+        task = self.cleanup.get(lease)
+        return task is not None and not task.done()
+
+    @property
+    def admission_closed(self) -> bool:
+        """Whether an unestablished retirement closed admission."""
+        return bool(self.unestablished)
 
     async def aclose(self) -> None:
         """Cancel and await what is still running (test teardown only)."""
@@ -709,6 +769,10 @@ class FakeSessionFactory:
         self._record("factory", "open", (), {"locale": locale})
         if self.closed:
             raise failed("cancelled", "factory torn down")
+        if self.admission_closed:
+            raise refused(
+                "retirement_failed", "a stream's retirement is unknown"
+            )
         if self.validate and locale not in self.locales:
             raise refused("locale", f"locale {locale!r} unknown")
         behaviour = self._scripts.next("open")
@@ -749,10 +813,7 @@ class FakeSessionFactory:
         try:
             behaviour = self._scripts.next("drain")
             pending = {
-                task
-                for table in (self.cleanup, self.holding)
-                for task in table.values()
-                if not task.done()
+                task for task in self.cleanup.values() if not task.done()
             }
             if pending:
                 # ``asyncio.wait`` leaves the tasks running when it is
@@ -767,10 +828,9 @@ class FakeSessionFactory:
             for lease, task in list(self.generation.items()):
                 if task.done():
                     self._generation_fault(lease, task)
-            for table in (self.cleanup, self.holding):
-                for task in list(table.values()):
-                    if task.done():
-                        self._collect(task)
+            for task in list(self.cleanup.values()):
+                if task.done():
+                    self._collect(task)
             faults = list(self.faults)
             self.faults.clear()
             return await _perform(behaviour, faults)
@@ -795,7 +855,6 @@ class FakeSessionFactory:
         for kind, table in (
             ("generation", self.generation),
             ("cleanup", self.cleanup),
-            ("holding", self.holding),
         ):
             for lease, owned in table.items():
                 if owned is task:
@@ -812,8 +871,16 @@ class FakeSessionFactory:
             lease = next(
                 (le for le, t in self.generation.items() if t is task), None
             )
-        if kind == "generation" and lease is not None and lease.handler_began:
-            self.late_cancellations.append((source, index))
+        if kind == "generation" and lease is not None:
+            lease.cancel_requested = True
+            if source not in ("teardown_all", "teardown", "aclose"):
+                lease.cancel_requests += 1
+            if lease.handler_began:
+                self.late_cancellations.append((source, index))
+                if source in ("teardown_all", "aclose"):
+                    lease.ended_by_teardown_all = True
+                else:
+                    lease.abort_interrupted = True
         self._requested[task] = self._requested.get(task, 0) + 1
         task.cancel()
 
@@ -852,107 +919,117 @@ class FakeSessionFactory:
             try:
                 await _perform(behaviour, None)
             except asyncio.CancelledError:
-                # A cancellation while awaiting the engine's abort.
+                # A cancellation while awaiting the engine's abort: the
+                # abort may not have been sent, so the end does not
+                # establish retirement (``teardown_all``'s is exempt).
                 self._check_foreign("generation", lease.index)
+                lease.retirement_established = not lease.abort_interrupted
                 raise
+            except BaseException as error:
+                lease.retirement_established = _establishes(error)
+                raise
+            lease.retirement_established = True
             raise
-        if lease._generation_error is not None:
-            raise lease._generation_error
+        error = lease._generation_error
+        lease.retirement_established = (
+            error is None or lease._generation_establishes
+        )
+        if error is not None:
+            raise error
 
     def _generation_done(self, lease: FakeLease, task: asyncio.Task) -> None:
         self.events.append(("generation.end", lease.index))
         self._generation_fault(lease, task)
 
     def _generation_fault(self, lease: FakeLease, task: asyncio.Task) -> None:
-        """Retain an unsurfaced generation exception, once."""
+        """Retain at most one fault for the generation task's end, once.
+
+        An unsurfaced exception other than ``CancelledError`` is retained
+        whether or not the end established retirement. An end that does not
+        establish it, other than one ``teardown_all`` caused, closes
+        admission (obligation 11) and, when it leaves no unsurfaced
+        exception, retains a separate error saying the stream's abort may
+        not have been sent (obligation 3).
+        """
         if task in self._collected:
             return
         self._collected.add(task)
-        if task.cancelled():
-            return
-        error = task.exception()
-        if error is not None and not (
+        error = None if task.cancelled() else task.exception()
+        unsurfaced = error is not None and not (
             lease._surfaced and error is lease._generation_error
-        ):
+        )
+        established = lease.retirement_established is not False
+        if lease.ended_by_teardown_all:
+            established = True
+        if not established:
+            self.unestablished.append(lease)
+            if not unsurfaced:
+                error = RuntimeError(
+                    f"the engine abort of session {lease.index} may not "
+                    "have been sent"
+                )
+                unsurfaced = True
+        if unsurfaced and error is not None:
             self.faults.append(error)
 
     def _abandon_open(self, lease: FakeLease) -> None:
         """A cancelled or failed ``open`` gives its session up.
 
-        The generation task is cancelled twice with no suspension between
-        the requests (the wait's cancellation and the hand-over); a task
-        that already took its first step is covered by a holding task, one
-        that has not is dropped and never runs its body.
+        The factory requests the generation task's cancellation once; a
+        task that already took its first step is covered by a cleanup task,
+        one that has not is dropped and never runs its body.
         """
         self.abandoned.append(lease)
         generation = lease.generation
         if generation is None or generation.done():
             return
-        self._cancel(generation, "open", lease)
-        self._cancel(generation, "open.hand_over", lease)
+        lease._request_cancel("open")
         if lease.generation_started:
-            self._hold(lease, "cancelled_open")
+            self._start_cleanup(lease, "cancelled_open")
         else:
             del self.generation[lease]
 
     def _hand_over(self, lease: FakeLease) -> None:
+        """A cancelled ``release`` hands the session to the factory."""
         if self.closed:
             self.refused_after_close.append(("cleanup", lease))
             return
         self.handed_over.append(lease)
-        behaviour = self._scripts.next("cleanup")
-        task = asyncio.ensure_future(self._cleanup_body(lease, behaviour))
+        self._start_cleanup(lease, "cancelled_release")
+
+    def _start_cleanup(self, lease: FakeLease, why: str) -> None:
+        if self.closed:
+            self.refused_after_close.append(("cleanup", lease))
+            return
+        self.cleanup_because[lease] = why
+        task = asyncio.ensure_future(self._cleanup_body(lease))
         task.add_done_callback(self._collect)
         self.cleanup[lease] = task
 
-    async def _cleanup_body(self, lease: FakeLease, behaviour: Any) -> None:
+    async def _cleanup_body(self, lease: FakeLease) -> None:
         self.events.append(("cleanup.start", lease.index))
         try:
-            failure: BaseException | None = None
-            try:
-                await _perform(behaviour, None)
-            except asyncio.CancelledError:
-                self._check_foreign("cleanup", lease.index)
-                raise
-            except Exception as exc:
-                failure = exc
             await self._await_generation(lease, "cleanup")
-            if failure is not None:
-                raise failure
         finally:
             self.events.append(("cleanup.end", lease.index))
 
-    def _hold(self, lease: FakeLease, why: str) -> None:
-        if lease.generation_done:
-            return
-        if self.closed:
-            self.refused_after_close.append(("holding", lease))
-            return
-        self.held_because[lease] = why
-        task = asyncio.ensure_future(self._holding_body(lease))
-        task.add_done_callback(self._collect)
-        self.holding[lease] = task
-
-    async def _holding_body(self, lease: FakeLease) -> None:
-        self.events.append(("holding.start", lease.index))
-        try:
-            await self._await_generation(lease, "holding")
-        finally:
-            self.events.append(("holding.end", lease.index))
-
     async def _await_generation(self, lease: FakeLease, kind: str) -> None:
-        """Wait for the generation task's end, never cancelling it."""
+        """Wait for the generation task's end, never cancelling it.
+
+        Suspends only while the task runs.
+        """
         generation = lease.generation
         if generation is None or generation.done():
             return
         try:
             await asyncio.wait({generation})
         except asyncio.CancelledError:
-            self._check_foreign(kind, lease.index)
+            if kind not in ("release", "flush", "finish"):
+                self._check_foreign(kind, lease.index)
             raise
 
     def _collect(self, task: asyncio.Future[Any]) -> None:
-        """Retain a finished cleanup or holding task's exception, once."""
+        """Retain a finished cleanup task's exception, once."""
         if task in self._collected:
             return
         if not task.done():

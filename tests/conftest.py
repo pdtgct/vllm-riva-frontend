@@ -3,9 +3,9 @@
 * unmarked: CPU tests over the fakes in ``tests/support``, against the vLLM
   core tree on ``PYTHONPATH``. They need RFC 2 only (ING-EP-072) and fail,
   not skip, when it is missing.
-* ``engine``: CPU tests that need RFC 1 as well (the RFC 1 + RFC 2 build);
-  only the stream-deadline pin (ING-EP-071) belongs here. Skipped when core's
-  scheduler configuration lacks RFC 1's stream admission timeouts.
+* ``engine``: tests that need RFC 1 as well (the RFC 1 + RFC 2 build); no
+  CPU test belongs here (ING-EP-072), only GPU tests. Skipped when core does
+  not define RFC 1's ``vllm.v1.engine.exceptions.StreamAdmissionError``.
 * ``real_factory``: a test against the model plugin's factory. Skipped when
   the model plugin is not installed. (The seam conformance suite runs
   against the real factory in the model plugin's repository.)
@@ -39,13 +39,13 @@ def _importable(name: str) -> bool:
     return True
 
 
-def _has_stream_admission_timeouts() -> bool:
-    """Whether core's scheduler configuration has RFC 1's stream timeouts."""
+def _has_rfc1() -> bool:
+    """Whether core defines RFC 1's ``StreamAdmissionError``."""
     try:
-        from vllm.config import SchedulerConfig
+        from vllm.v1.engine.exceptions import StreamAdmissionError  # noqa: F401
     except Exception:
         return False
-    return hasattr(SchedulerConfig, "DEFAULT_STREAM_ADMISSION_TIMEOUTS")
+    return True
 
 
 def _cuda_available() -> bool:
@@ -58,7 +58,7 @@ def _cuda_available() -> bool:
 
 #: RFC 2 is required by every tier; ``engine`` additionally needs RFC 1.
 RFC2 = _importable("vllm.plugins.endpoint_plugins.interface")
-ENGINE = RFC2 and _has_stream_admission_timeouts()
+ENGINE = RFC2 and _has_rfc1()
 REAL_FACTORY = _importable("vllm_nemotron_asr_streaming.session")
 
 #: Real seconds the ``started`` fixture's teardown gives the plugin's stop
@@ -161,7 +161,7 @@ async def fake_factory(clock):
     It serves the locales ``en-US``, ``de-DE`` and ``auto`` (default
     ``auto``), on ``clock``, the plugin's clock, so its
     ``drain(deadline)`` waits in the same time the plugin's deadlines use.
-    It models generation, cleanup and holding tasks (``support.fake_session``);
+    It models generation and cleanup tasks (``support.fake_session``);
     whatever is still running at the end of the test is cancelled.
     """
     from support.fake_session import FakeSessionFactory

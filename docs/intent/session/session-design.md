@@ -73,7 +73,7 @@ The frontend uses the following surface and nothing else.
 | lease | `feed(samples, *, on_accepted) -> list[str]` | one call per piece; returns cumulative transcripts, one per unit whose text changed |
 | lease | `update_locale(locale) -> None` | locale change |
 | lease | `flush() -> str` | final tail; returns the final cumulative transcript or raises |
-| lease | `finish()`, `abort()`, `release()` | terminal calls (`release` returns after the slot has retired) |
+| lease | `finish()`, `abort()`, `release()` | terminal calls (`release` returns once the session's generation task has ended, Factory obligation 9) |
 | lease | `teardown()` | synchronous, engine-free; not called by the frontend, whose owners end a session through `abort` and `release` in every path, including `stop` |
 
 Errors: an exception from `open` or a lease may carry `session_error` (`"refused"` or `"failed"`)
@@ -96,19 +96,27 @@ bootstrap response and a Realtime update (streaming leaf), and the file path (fi
 
 The repository ships a conformance suite for the seam, run against a fake factory implementing the
 protocol; the model plugin repository runs the same suite against its real factory. The fake
-factory models cleanup and holding tasks that outlive the owner that handed the session over, so
-the CPU tests exercise a settlement that must await factory work no owner still holds.
+factory models each session's generation task and the cleanup task that owns a session after its
+owner handed it over, so the CPU tests exercise a settlement that must await factory work no owner
+still holds.
 
 The suite checks what the model plugin's session specification states: `drain` takes an absolute
 deadline, awaits the cleanup tasks until they finish or the deadline passes, and returns the
-recorded cleanup faults once, clearing them (`SESS-OWN-004`); `teardown_all` marks the factory
-closed, cancels every task it owns and returns them (`SESS-OWN-005`), including the generation task
-of a session whose `abort` was cancelled and the cleanup task of a session whose `release` was
+retained faults once, clearing them (`SESS-OWN-004`); `teardown_all` marks the factory closed,
+cancels every task it owns and returns them (`SESS-OWN-005`), including the generation task of a
+session whose `abort` was cancelled and the cleanup task of a session whose `release` was
 cancelled; once closed, `open` and every lease call other than `teardown` fail (`SESS-OWN-006`);
-a `release` after a cancelled `abort` keeps a tracked task until the generation task ends
-(`SESS-ABORT-002`); a cancelled `release` leaves the session with the factory's cleanup
-(`SESS-REL-003`, `SESS-OWN-003`); the call order the owner relies on; and the error attributes,
+`release` awaits the end of the generation task and completes without suspending once that task has
+ended (`SESS-REL-001`), including after a cancelled `abort` (`SESS-ABORT-002`); a cancelled
+`release` leaves the session with the factory's cleanup (`SESS-REL-003`, `SESS-OWN-003`); a lease
+failure requests the generation task's cancellation, once (`SESS-LEASE-008`, `SESS-LEASE-009`); a
+generation task's end that does not establish retirement (Factory obligations) yields one
+retained fault and closes the factory's admission (`SESS-OWN-012`); the call order the owner relies on; and the error attributes,
 including a reason the frontend does not know.
+
+The suite holds a session's retirement by keeping its generation task, once cancelled, awaiting
+the engine's abort, and fails it by making that wait raise. It has no hook on any other wait of the
+factory: a factory has no retirement wait apart from its generation task.
 
 The suite ships as a second distribution, `vllm-riva-frontend-dev` (import package
 `vllm_riva_frontend_dev`), built from the `dev/` directory of this repository and
@@ -142,54 +150,90 @@ the vehicle leaf refers to its items by number. The vehicle's factory settlement
 the suite checks them, and each is owed as a statement in the model plugin's session
 specification.
 
+Two terms recur. A session's **generation task** is the factory task that runs the session's
+engine stream; its cancellation handler awaits the engine's abort of that stream. A session's
+**retirement** is the engine's release of the stream's slot. The factory cannot observe it, so it
+decides from how the generation task ended whether that end establishes retirement. Retirement is
+established only by the evidence the factory's engine provides. For the model plugin this is the
+list in its session design, Retirement (`SESS-OWN-012`): a finished output; a task that never
+started, or that ended before its input generator was first read with a refusal or
+`EngineFaultedError`; a dead engine's exception; a request error; `EngineGenerateError` after that
+first read; or a cancellation that interrupted no engine abort. Every other end leaves retirement
+unestablished, among them an engine abort that raised another exception or that a further
+cancellation interrupted. Whether a caller received the exception decides the retained fault
+(obligation 3), not retirement.
+
 1. **Infinite drain.** `drain` accepts `math.inf` as its deadline and, when called with `math.inf`
-   before `teardown_all`, returns only when every cleanup and holding task that exists when it is
-   called has ended, cancelling no task by the wait. A `drain` with a finite deadline (the current
-   time, or the drain deadline `D`) returns when those tasks have ended or the deadline has passed,
+   before `teardown_all`, returns only when every cleanup task that exists when it is called has
+   ended, cancelling no task by the wait. A `drain` with a finite deadline (the current time, or
+   the drain deadline `D`) returns when those tasks have ended or the deadline has passed,
    whichever comes first, and also cancels no task. The vehicle calls `drain(math.inf)` after every
    owner has ended, so no lease call can register a further task during the wait and the call awaits
    all of them.
-2. **Ordered ending.** Each cleanup task and each holding task (the task that holds a session after
-   a failed retirement wait) ends only after its session's generation task has ended, and none
-   cancels it. A task that `teardown_all` cancels is exempt from this ordering, since it can end
+2. **Ordered ending.** Each cleanup task (the task that owns a session after a cancelled `release`
+   or a cancelled `open`) ends only after its session's generation task has ended, and none cancels
+   it. A cleanup task that `teardown_all` cancels is exempt from this ordering, since it can end
    before the generation task finishes its cancellation handler; `teardown_all` still returns every
    task it cancels, and the caller awaits them all.
 3. **Retained faults.** The factory retains, and returns through `drain`'s fault list, exactly
-   these faults, even after their session is dropped:
-   1. an exception, other than `CancelledError`, of a cleanup task's retirement wait that reports
-      a dead engine or is unexpected;
-   2. an exception, other than `CancelledError`, of a generation task that no `open` or lease call
-      surfaced to its caller: the task ended after its session was handed over to a cleanup or
-      holding task, or its cancellation handler raised while an uncancelled `abort` awaited it
-      (`abort` then returns normally);
-   3. an exception, other than `CancelledError`, of a cleanup or holding task itself.
+   these faults, even after their session is dropped, and at most one for each end of a generation
+   task. An exception is *unreceived* when it is not a `CancelledError`, no `open` or lease call
+   raised it, and the lease did not take it as its failure reason.
+   1. For an end that establishes retirement: the task's exception, when it is unreceived. For
+      example, the task ended after its session was handed over to a cleanup task, or its
+      cancellation handler raised a dead engine's exception while `abort` or `release` awaited it
+      (`abort` then returns normally, and `release` raises no failure but a dead engine's). The
+      factory's admission stays open.
+   2. For an end that does not establish retirement, other than an end that `teardown_all` caused:
+      the task's exception, when it is unreceived; otherwise a separate error stating that the
+      stream's abort may not have been sent. The separate error covers a failure a caller received
+      (for example, a lease that failed with reason `abnormal_end`) as well as an engine abort that
+      a further cancellation interrupted. The factory then closes its admission (obligation 11).
+   3. An exception, other than `CancelledError`, of a cleanup task itself.
 
-   Anything surfaced to its caller by `open` or a lease call is excluded: a refusal that `open`
-   raises with `session_error` `"refused"`, and a generation failure projected as a lease `reason`
-   (`engine_dead` among them) or raised with `session_error` `"failed"`. In the model plugin these
+   A received exception is never itself retained: a refusal that `open` raises with
+   `session_error` `"refused"`, and a generation failure projected as a lease `reason` (`engine_dead`
+   among them) or raised with `session_error` `"failed"`; only an end that does not establish
+   retirement adds the separate error of item 2. In the model plugin these
    are, for example, a `StreamAdmissionError` raised as `SessionRefused`, and an `EngineDeadError`
-   projected as reason `engine_dead` or raised as `SessionFailed`. A cleanup or holding task that
-   `teardown_all` cancels as a last resort ends with `CancelledError` and is not retained: the
-   vehicle alone reports it, as a last-resort cancellation fault, and `drain` never returns it.
+   projected as reason `engine_dead` or raised as `SessionFailed`. A task that `teardown_all`
+   cancels as a last resort ends with `CancelledError` and is not retained, and neither is the end
+   of a generation task that `teardown_all`'s cancellation interrupted: the vehicle alone reports a
+   last-resort cancellation, as a last-resort cancellation fault, and `drain` never returns it.
 4. **Sole reporter.** The factory is the only reporter of its tasks' faults: `drain` returns each
    retained fault exactly once and clears it, so a fault returned by one caller is never returned
    to another.
-5. **Cancellation scope.** `open`, `abort`, `release` and the factory's own cleanup and holding
-   tasks deliver no cancellation to a generation task after its cancellation handler has begun.
-   `teardown_all` and the lease's `teardown()` cancel unconditionally by contract (`SESS-OWN-005`,
-   `SESS-TEAR-001`) and are excepted; that no cancellation reaches a generation task in its
-   handler across the whole system follows from the vehicle's settlement order, which calls
-   `teardown_all` only after every handed-over generation task has ended.
+5. **Cancellation scope.** `open`, `abort`, `release` and the factory's own cleanup tasks deliver
+   no cancellation to a generation task after its cancellation handler has begun, and the factory
+   requests a generation task's cancellation at most once (by `abort`, a cancelled `open` or a lease
+   failure, obligation 10). `teardown_all` and the lease's `teardown()` cancel unconditionally by
+   contract (`SESS-OWN-005`, `SESS-TEAR-001`) and are excepted; that no cancellation reaches a
+   generation task in its handler across the whole system follows from the vehicle's settlement
+   order, which calls `teardown_all` only after every handed-over generation task has ended.
 6. **Release hand-over.** `release` does not suspend before its cancellation-safe hand-over
    coverage is in place, so a cancellation delivered at any suspension after the call has started
-   hands the session over to the factory's cleanup. `SESS-REL-003` covers a cancellation before the
-   retirement wait finishes; this obligation adds that no earlier suspension exists.
+   hands the session over to one cleanup task of the factory (`SESS-REL-003`, `SESS-OWN-003`).
 7. **Closed means inert.** The factory starts no task after `teardown_all`.
 8. **Repeated settlement.** Once `teardown_all` has been called and every task it returned has
    ended, every later `drain` returns at once, whatever its deadline, with only the retained
    faults not yet returned, and every later `teardown_all` returns no task still running and
    raises nothing, so a `stop` after a completed `drain` settlement ends its factory settlement
    at once.
+9. **Release awaits the generation task.** `release` returns only once the session's generation
+   task has ended, and suspends only while that task runs: after a completed `abort`, a successful
+   `flush` or any other end of the task, `release` completes in its first step. The factory keeps
+   no task and no wait for a session apart from its generation task and, after a hand-over, one
+   cleanup task (`SESS-REL-001`, `SESS-ABORT-002`).
+10. **Failure cancels the generation task.** When a lease fails while its generation task runs (a
+    cancelled `feed` or `flush`, an input or transcript limit, a failed unit), the factory requests
+    that task's cancellation at the failure, so an `abort` on the failed lease only awaits the task
+    and `release` ends once the task has ended (`SESS-LEASE-008`, `SESS-LEASE-009`).
+11. **Closed admission.** When a generation task's end does not establish retirement, other than an
+    end that `teardown_all` caused, the factory retains one fault for it (obligation 3) and refuses
+    every later `open` with `session_error` `"refused"` and reason `retirement_failed`, before any
+    engine call, until `teardown_all` (`SESS-OWN-012`). The frontend projects that refusal as it
+    projects `engine_paused` (errors leaf), and the retained fault makes the vehicle request a
+    shutdown (vehicle leaf, Faults and escalation).
 
 The suite checks each obligation, and includes these tests:
 
@@ -201,32 +245,38 @@ The suite checks each obligation, and includes these tests:
 - a generation task whose cancellation handler raises while an uncancelled `abort` awaits it: the
   `abort` returns normally, and exactly one fault is returned by a later `drain` and by no later
   `drain`;
-- a cancelled `open`, which requests cancellation twice with no suspension between the requests,
-  after its generation task has started: the generation task receives no cancellation after its
-  cancellation handler has begun, a holding or cleanup task covers it, and no factory task is still
-  running after the vehicle's factory settlement;
+- an engine abort that raises, one that a further cancellation interrupts, and an unexpected
+  generation exception the lease takes as its failure reason each yield exactly one retained fault
+  (the raised exception in the first case, a separate error in the other two), and every later
+  `open` raises a refusal with reason `retirement_failed`;
+- a dead engine's exception raised by the engine abort after the hand-over yields exactly one
+  retained fault, that same exception, and `open` still admits;
+- a `release` after a completed `abort` or a successful `flush` completes in its first step, and a
+  `release` while the generation task awaits the engine's abort returns only after that abort has
+  completed;
+- a lease failed by a cancelled `feed` has its generation task's cancellation requested at the
+  failure, and the `abort` that follows delivers no further cancellation;
+- a cancelled `abort`, a cancelled `open` after its generation task has started, and a lease
+  failure followed by `abort` each request the generation task's cancellation exactly once, as the
+  adapter counts requests (excluding `teardown_all` and `teardown()`);
+- a cancelled `open` after its generation task has started: the generation task receives no cancellation after its
+  cancellation handler has begun, a cleanup task covers it, and no factory task is still running
+  after the vehicle's factory settlement;
 - a cancelled `open` whose generation task is cancelled before its first step: the task never runs
   its body, makes no engine call, and ends within one turn of the event loop;
 - the release hand-over is tested through the frontend's own cancellation mechanism (Cleanup
-  order), run against the real factory and the fake: the owner runs `release` as a
-  task, lets it reach its first suspension, cancels it and awaits it, and the session is then with
-  the factory's cleanup. A fake instrumented to cancel at its own retirement wait would not test
-  obligation 6.
+  order), run against the real factory and the fake: the owner's `abort` outlives its cleanup bound
+  while the generation task awaits the engine's abort, and the owner cancels `abort`, runs
+  `release` as a task, lets it reach its first suspension, cancels it and awaits it; the session is
+  then with the factory's cleanup. A fake instrumented to cancel at a suspension of its own would
+  not test obligation 6.
 
 A factory that fails these cannot be settled without cancelling a generation task while it awaits
 the engine client's abort, or without losing or repeating a task's fault.
 
-Obligations 3 and 4 need a change to the model plugin's code: its done-callback retrieves a
-generation task's exception without recording it, its recorded faults are the retirement-wait
-failures alone, and its cleanup drops the session when it ends. Obligation 8 needs no code change:
-once every task `teardown_all` returned has ended, its `drain` finds no unfinished task to await and
-returns its recorded faults at once, clearing them, and a repeated `teardown_all` closes nothing new
-and returns only ended tasks, retrieving their exceptions without raising them, which obligation 8
-permits (`vllm_nemotron_asr_streaming/session/factory.py`, `drain` and `teardown_all`). Obligation 8
-owes a statement in its specification, and the suite's run against the real factory in the model
-plugin repository, on the RFC 1 + RFC 2 build, stays the acceptance gate. Obligations 1, 2 and 5 to
-7 are true of its code today and owe only statements in its specification (vehicle leaf,
-Dependencies).
+The model plugin's session specification states each obligation (`SESS-OWN-*`, `SESS-REL-*`,
+`SESS-LEASE-008`, `SESS-LEASE-009`), and the suite's run against its real factory in the model
+plugin repository is the acceptance gate (`SESS-FAC-007`).
 
 ## The stream owner
 
@@ -499,9 +549,10 @@ once, even during a lease call. A WebSocket disconnect during an outstanding cal
 that call returns or its per-operation bound expires, whichever is first, because the adapter reads
 the transport only between calls, except for the receive observer of client-selected finalization
 (above), which observes it at once. Once observed: shielded, bounded `abort` and `release`. The
-session is never left to the engine's idle deadlines. An undetected half-open connection falls to
-the idle bound below, the only application-level mechanism available; transport keepalive may turn
-it into a detected drop sooner but is never the activity clock.
+session is never left admitted in core without an owner: core ends no idle stream by time. An
+undetected half-open connection falls to the idle bound below, the only application-level mechanism
+available; transport keepalive may turn it into a detected drop sooner but is never the activity
+clock.
 
 ## Bounds
 
@@ -536,8 +587,8 @@ finalization selects abnormal termination (`abort`, `release`) and projects the 
 While a `drain` call runs its graceful work (until its settlement begins), every wait is clipped to
 the time remaining to the drain deadline, if that is smaller; the bound keeps its own absolute
 deadline and identity, and a wait that ends because it reached the drain deadline expires as the
-drain deadline (the shutdown row), not as its phase. The bounds are checked at startup against the
-engine deadlines (vehicle leaf). Every send and close on a streaming surface, including the refusals
+drain deadline (the shutdown row), not as its phase. Core sets no stream deadline, so these bounds are the
+only deadlines on a stream (vehicle leaf). Every send and close on a streaming surface, including the refusals
 that create no owner, is bounded by `response_send_timeout`, clipped to the gRPC deadline and the
 drain deadline.
 
@@ -580,12 +631,13 @@ wins (the errors leaf's precedence rule).
 
 ### Engine idle abort
 
-If a lease fails with reason `expired` (the engine ended an idle stream), the surface projects
-`idle_timeout`. This is the backstop. The frontend's bounds are below the engine's deadlines, but
-the frontend cannot guarantee that they fire first: sub-unit traffic (accepted audio shorter than
-one unit, including before the engine's never-fed deadline) does not reset the engine's clock, and
-client-idle timing is suspended while a lease call is outstanding, so the engine can end a stream
-first.
+A lease fails with reason `expired` when the engine ended its stream while the lease was open with
+no unit outstanding, no `flush` in progress and no cancellation requested by the session: the
+engine was paused in abort mode, core shut down, or an operator aborted the request
+(`SESS-EXP-001`). The reason names no engine deadline. The surface projects `idle_timeout`. The
+frontend's own first-audio, idle and finalization bounds end an idle stream; `expired` is the
+backstop for an end the engine chose, which can come at any time, including while client-idle
+timing is suspended during a lease call.
 
 ## Ownership
 
@@ -620,8 +672,9 @@ every engine-facing task of its sessions, including the cleanup of a session who
 | Cleanup during graceful drain | A stream cleanup that begins while a `drain` call runs its graceful work takes the time remaining to the drain deadline in place of `session_cleanup_timeout` (inherited); a file cleanup takes the smaller of `session_cleanup_timeout` and that remaining time | The smaller of the two for both | The harm is bounded by the drain deadline: the drain can last until that deadline anyway (a cleanup already running keeps its bound through the settlement), and admission is already closed. The longer bound lets a slow live `release` deliver its final; the smaller bound would withhold finals a live release could deliver, and would not shorten the drain |
 | Cleanup in the drain settlement | `session_cleanup_timeout` from the start of cleanup; on expiry the same cancelled-`release` hand-over as outside shutdown; the vehicle's factory settlement then awaits the factory's cleanup with `drain(math.inf)` before `teardown_all()` | The time remaining to the drain deadline; the lease's `teardown()` on expiry | After the deadline the remaining time is zero, which would skip `abort` and `release`. `teardown()` cancels an already cancelled generation task again, which can interrupt the engine client's abort, and starts no factory task that `drain` would await; one expiry rule keeps the owner's sequence identical in and out of shutdown |
 | Cleanup in `stop` | The shutdown abort row, as in the drain settlement | The lease's `teardown()` only, after closing the factory | Core does not guarantee that the engine has stopped when `stop` runs, so a `teardown()` after `abort` could interrupt the engine client's abort; `abort` and `release` end the session the same way in every path |
+| Holding a session's retirement | The generation task owns the session until it ends; `release` awaits it, and the suite holds or fails retirement through the generation task's engine abort | A retirement wait apart from the generation task, with a holding task after it fails | Core offers no retirement signal, so the factory decides retirement from how the generation task ended (model plugin session design, Retirement); a separate wait would have nothing to observe, and a conformance suite that needs one cannot pass against that factory |
 | Cancelled `open` | Left to the factory; owner calls nothing on a lease it never received | Owner aborts and releases a lease that arrives late | A late lease is the owner's only after `open` returns it; the factory's table already owns the session through the cancellation |
-| First-audio and idle bounds | One timer: first-audio duration until the first accepted audio, then the idle duration | Idle bound from `open` only | A client that never sends audio should be freed quickly, below the engine's never-fed deadline |
+| First-audio and idle bounds | One timer: first-audio duration until the first accepted audio, then the idle duration | Idle bound from `open` only | A client that never sends audio should be freed quickly: the bound promptly frees an unused admitted stream, which core ends by no time of its own |
 | Idle timing during lease calls | Suspended; each call has its own bound, expiry `service_unavailable` | Keep the idle clock running; project call expiry as `idle_timeout` | Waiting on the engine is not client idleness; a slow engine call is the server's failure and the client may retry |
 | Shutdown cause | Intent recorded when the trigger is observed; shutdown finalization provisional; later failures and deadlines take the shutdown abort row; existing deadlines clipped to the drain deadline | Keep each failure's own row; replace every deadline by the drain deadline | The session is being shut down, so the client's right move is to retry elsewhere (1012, `UNAVAILABLE`); the shorter deadlines still bound each call |
 | Traffic after client-selected finalization | A bounded receive observer until the final's send begins | Read nothing after accepted finalization | A violation becomes observable and has one outcome; the final is irrevocable once its send begins |
@@ -641,7 +694,7 @@ every engine-facing task of its sessions, including the cleanup of a session who
    segment completions. A stream's one final at the end is the behaviour until both are designed
    together with the frontend; then multi-utterance reuse of a session is revisited.
 2. Outside shutdown, a cleanup that expires while its `abort` is cancelled mid-flight leaves the
-   factory to retire the session through the cancelled `release`; the factory's cleanup task has
+   session with the factory's cleanup through the cancelled `release`; the factory's cleanup task has
    no deadline of its own, so a stuck engine call holds that session until shutdown, where the
    factory settlement awaits it; core bounds that wait in `stop` with
    `--endpoint-plugin-stop-timeout`, and in a drain only the orchestrator's kill grace bounds it.
@@ -653,7 +706,9 @@ every engine-facing task of its sessions, including the cleanup of a session who
 - Model plugin session design and specs: `pdtgct/vllm-nemotron-asr-streaming-plugin`
   `docs/intent/session/` (`SESS-FAC-*`, `SESS-OPEN-*`, `SESS-LEASE-*`, `SESS-LOC-*`, `SESS-EXP-001`,
   `SESS-OWN-*`, `SESS-ERR-*`).
-- RFC 1 client path: `docs/design/persistent_state.md` on `pdtgct/vllm` branch
-  `persistent-state-primitive-v2`.
-- High-level design: `docs/high-level-design.md`; vehicle leaf (bounds against engine deadlines,
+- RFC 1 client path (the target core): `vllm/v1/engine/async_llm.py` and
+  `vllm/v1/engine/exceptions.py` (`StreamAdmissionError`) on `pdtgct/vllm` at `9503e3b878`. A
+  core with stream deadlines (the stream admission of vllm-project/vllm#67375) is outside the
+  support boundary.
+- High-level design: `docs/high-level-design.md`; vehicle leaf (stream bounds,
   escalation); streaming leaf (wire projection); errors leaf (reason mapping).

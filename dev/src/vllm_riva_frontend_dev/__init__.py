@@ -2,8 +2,8 @@
 
 The module ``vllm_riva_frontend_dev.seam_conformance`` holds the tests: what
 the frontend's stream owner relies on in a session factory (the session
-design's "Seam conformance" and "Factory obligations" 1 to 8,
-``ING-CORE-022`` to ``ING-CORE-034``). This package exports the values an
+design's "Seam conformance" and "Factory obligations" 1 to 11,
+``ING-CORE-022`` to ``ING-CORE-039``). This package exports the values an
 adapter needs to arrange each case. Importing it imports neither ``pytest``
 nor the suite.
 
@@ -26,18 +26,21 @@ factory under test), ``clock`` (the clock its ``drain`` deadline is measured
 on: ``monotonic()``, and ``advance(seconds)`` where time is virtual) and
 these hooks. Each hook names an effect ("keep the generation task awaiting
 the engine's abort"), never a fake-only mechanism, and acts on a lease the
-suite opened through ``factory.open``:
+suite opened through ``factory.open``. A session's retirement is held only
+through its generation task: the suite keeps that task, once cancelled,
+awaiting the engine's abort, and fails retirement by making that wait raise.
+The factory has no other wait a hook could hold.
 
-* ``inject_fault(fault)``: make ``fault`` a retained fault, as a cleanup
-  task's failed retirement wait would.
-* ``slow(lease, name)``: keep the lease call ``name`` (``feed``, ``flush``,
-  ``abort``, ``release``, ...) suspended until the returned ``Block`` is
-  released; ``slow_open()`` does the same for the next ``open``, after its
-  generation task has taken its first step or, with
+* ``inject_fault(fault)``: make ``fault`` a retained fault, as a generation
+  task's exception that no caller receives would be.
+* ``slow(lease, name)``: keep the lease call ``name`` (``feed`` or
+  ``flush``) suspended, awaiting its unit's outcome, until the returned
+  ``Block`` is released; ``slow_open()`` does the same for the next
+  ``open``, after its generation task has taken its first step or, with
   ``before_generation=True``, while that task has not started.
 * ``refuse_next_open(reason)``: make the next ``open`` an ordinary refusal
   (``session_error`` ``"refused"`` with ``reason``, ``capacity`` for a full
-  engine) that starts no session, as the factory's own admission refuses.
+  engine) that starts no session, as the engine's admission refuses.
 * ``slow_abandoned_engine_abort()``: keep the engine abort of the next
   ``open``'s session (one the suite then cancels, so the ``open`` gives it
   up) pending until the returned ``Block`` is released (its generation
@@ -45,21 +48,36 @@ suite opened through ``factory.open``:
   ``abandoned()`` returns that session (the last one a cancelled ``open``
   gave up, ``None`` if none), on which ``generation``, ``engine_calls`` and
   ``owns`` work as for a lease.
-* ``slow_cleanup()``: keep the retirement wait of the next session handed to
-  the factory's cleanup running until released (``then=Raise(exc)`` makes it
-  fail).
 * ``slow_engine_abort(lease)``: keep the session's generation task, once
-  cancelled, awaiting the engine's abort until released;
-  ``fail_engine_abort(lease, exc)`` makes that handler raise ``exc`` (after
-  the returned ``Block`` is released).
-* ``fail_generation(lease, exc)``: end the generation task with ``exc``.
+  cancelled, awaiting the engine's abort until the returned ``Block`` is
+  released; the abort then completes, which establishes retirement.
+  ``fail_engine_abort(lease, exc)`` makes that wait raise ``exc`` once the
+  returned ``Block`` is released, and the generation task ends with ``exc``
+  itself. When ``exc`` is core's ``EngineDeadError``
+  (``vllm.v1.engine.exceptions``), that end establishes retirement; any
+  other exception makes an end that does not.
+* ``fail_generation(lease, exc)``: end the session's running, uncancelled
+  generation task with ``exc``. It stands for an end that establishes
+  retirement (for example a dead engine's exception), whose failure the
+  lease reports: the lease fails with ``exc``'s ``reason``
+  (``failed("engine_dead")`` for a dead engine); the adapter raises
+  whatever its factory's engine gives as that evidence.
+* ``fail_generation_unexpectedly(lease, exc)``: end the session's running,
+  uncancelled generation task with ``exc``, an end for which the factory's
+  engine gives no retirement evidence (in the model plugin, an exception
+  outside the list of ``SESS-OWN-012``); the lease takes it as its failure
+  reason, ``abnormal_end``.
 * ``generation(lease)``: the session's generation task (``None`` when the
   factory has none for it).
 * ``engine_calls(lease)``: the engine calls the session's generation task
   made, in order (``generate``, ``abort``).
-* ``handed_over(lease)``, ``owns(lease)``: whether the session was handed to
-  the factory's cleanup, and whether a cleanup or holding task still holds
-  it.
+* ``handed_over(lease)``, ``owns(lease)``: whether a cancelled ``release``
+  handed the session to the factory's cleanup, and whether a cleanup task
+  still owns it.
+* ``cancellation_requests(lease) -> int``: how many times the factory
+  requested the cancellation of the session's generation task (by
+  ``abort``, a cancelled ``open`` or a lease failure), not counting
+  ``teardown_all`` and ``teardown()``.
 * ``running_tasks()``: the factory's tasks not yet done.
 * ``late_cancellations()``: cancellations delivered to a generation task
   after its cancellation handler began, other than by ``teardown_all`` or

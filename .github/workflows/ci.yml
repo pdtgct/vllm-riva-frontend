@@ -43,14 +43,16 @@ jobs:
       # serving modules, so they need the vLLM core tree it targets (RFC 2's
       # endpoint-plugin lifecycle, readiness and drain). Its Python sources
       # are importable from a checkout; the CPU requirements supply what
-      # those imports need. The pin is the stage 2 build this release targets
-      # (pdtgct/vllm branch stage2-build-20261117: vllm-project/vllm#67374,
-      # #67375, #67583, #67144 and #67151, plus #65546 and #67294).
+      # those imports need. The CPU tests need RFC 2 only (ING-EP-072), so
+      # the pin is RFC 2 without RFC 1: the head of vllm-project/vllm#67294
+      # (readiness and drain, on #65546), pdtgct/vllm branch
+      # endpoint-plugin-readiness-drain-review-20261111. It carries no stream
+      # deadline setting, as the target core carries none.
       - name: Check out vLLM core
         uses: actions/checkout@v4
         with:
           repository: pdtgct/vllm
-          ref: 6d8f5f4291359723684aaec62264fc81d8c6578b
+          ref: 59a263c92bdce66dfab6719900b8318c95939d4d
           path: vllm-core
 
       - name: Install vLLM core's CPU requirements

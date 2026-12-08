@@ -554,19 +554,35 @@ async def test_fake_lease_cancelled_release_is_handed_over(fake_factory):
     assert lease.state == "aborted"
 
 
-async def test_fake_factory_drain_waits_for_cleanup_until_its_deadline(clock):
-    factory = FakeSessionFactory(clock=clock)
+async def _hand_over_held(factory, engine_abort=None):
+    """Open a lease, cancel its ``abort`` and then its ``release``.
+
+    The generation task awaits ``engine_abort`` (a ``Block``), so both calls
+    are still waiting for it when they are cancelled. Returns the lease and
+    the ``Block``.
+    """
     lease = await factory.open(locale="auto")
-    await lease.abort()
-    cleanup = Block()
-    factory.script("cleanup", cleanup)
-    release_block = Block()
-    lease.script("release", release_block)
+    await settle()
+    engine_abort = Block() if engine_abort is None else engine_abort
+    lease.script("engine_abort", engine_abort)
+    abort = asyncio.create_task(lease.abort())
+    await engine_abort.entered.wait()
+    abort.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await abort
     release = asyncio.create_task(lease.release())
-    await release_block.entered.wait()
+    await settle()
+    assert not release.done(), "release awaits the generation task"
     release.cancel()
     with pytest.raises(asyncio.CancelledError):
         await release
+    assert lease in factory.handed_over
+    return lease, engine_abort
+
+
+async def test_fake_factory_drain_waits_for_cleanup_until_its_deadline(clock):
+    factory = FakeSessionFactory(clock=clock)
+    lease, engine_abort = await _hand_over_held(factory)
     assert factory.handed_over == [lease] and factory.owns(lease)
 
     drain = asyncio.create_task(factory.drain(clock.monotonic() + 2))
@@ -576,77 +592,61 @@ async def test_fake_factory_drain_waits_for_cleanup_until_its_deadline(clock):
     assert await drain == []
     assert factory.owns(lease), "a running cleanup stays with the factory"
 
-    cleanup.release()
+    engine_abort.release()
     assert await factory.drain(clock.monotonic() + 2) == []
     assert not factory.owns(lease)
 
 
-async def _hand_over_with(factory, behaviour):
-    """Open a lease, abort it and cancel its ``release`` after it began."""
-    lease = await factory.open(locale="auto")
-    await lease.abort()
-    factory.script("cleanup", behaviour)
-    block = Block()
-    lease.script("release", block)
-    release = asyncio.create_task(lease.release())
-    await block.entered.wait()
-    release.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await release
-    assert lease in factory.handed_over
-    return lease
-
-
-async def test_fake_factory_drain_returns_each_cleanup_fault_once(clock):
+async def test_fake_factory_drain_returns_each_generation_fault_once(clock):
+    # An engine abort that raises after the hand-over.
     factory = FakeSessionFactory(clock=clock)
-    early = RuntimeError("cleanup failed at once")
-    await _hand_over_with(factory, Raise(early))
+    early = RuntimeError("engine abort failed at once")
+    lease, engine_abort = await _hand_over_held(
+        factory, Block(then=Raise(early))
+    )
+    engine_abort.release()
     await settle()
-    (task,) = factory.cleanup.values()
-    assert task.done() and task.exception() is early
+    assert not factory.owns(lease)
     assert await factory.drain(clock.monotonic() + 1) == [early]
     assert await factory.drain(clock.monotonic() + 1) == []
+    assert factory.unestablished == [lease]
 
-    # A cleanup still running at a drain's deadline fails later: the next
-    # drain returns its fault, and only that one.
-    late = RuntimeError("cleanup failed after the deadline")
-    cleanup = Block(then=Raise(late))
-    lease = await _hand_over_with(factory, cleanup)
+    # A cleanup still running at a drain's deadline whose generation task
+    # fails later: the next drain returns that fault, and only that one.
+    factory = FakeSessionFactory(clock=clock)
+    late = RuntimeError("engine abort failed after the deadline")
+    lease, engine_abort = await _hand_over_held(
+        factory, Block(then=Raise(late))
+    )
     drain = asyncio.create_task(factory.drain(clock.monotonic() + 1))
     await clock.advance(1.1)
     assert await drain == []
     assert factory.owns(lease)
-    cleanup.release()
+    engine_abort.release()
     await settle()
     assert not factory.owns(lease)
     assert await factory.drain(clock.monotonic() + 1) == [late]
     assert await factory.drain(clock.monotonic() + 1) == []
 
-    # A cancelled cleanup is not a fault.
-    await _hand_over_with(factory, Block())
+    # The ends that ``teardown_all`` causes are not faults.
+    factory = FakeSessionFactory(clock=clock)
+    await _hand_over_held(factory)
     factory.teardown_all()
     await settle()
     assert await factory.drain(clock.monotonic() + 1) == []
+    assert factory.unestablished == []
 
 
 async def test_fake_factory_teardown_all_cancels_running_cleanup():
     factory = FakeSessionFactory()
-    lease = await factory.open(locale="auto")
-    await lease.abort()
-    factory.script("cleanup", Block())
-    block = Block()
-    lease.script("release", block)
-    release = asyncio.create_task(lease.release())
-    await block.entered.wait()
-    release.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await release
+    lease, _ = await _hand_over_held(factory)
     returned = factory.teardown_all()
     task = factory.cleanup[lease]
     assert returned == {task, lease.generation}
-    assert lease.generation.done(), "abort awaited the generation task"
     with pytest.raises(asyncio.CancelledError):
         await task
+    await asyncio.wait({lease.generation})
+    assert lease.generation.cancelled()
     assert not factory.owns(lease)
 
 
@@ -678,7 +678,6 @@ def test_fake_entry_points_mimic_importlib_metadata():
 async def test_fake_engine_uses_core_attribute_names():
     engine = FakeEngineClient(
         riva_frontend={"grpc_bind": "127.0.0.1:50051"},
-        stream_admission_timeouts={"never_fed_timeout": 15},
         max_num_active_seqs=8,
     )
     config = engine.vllm_config
@@ -690,12 +689,7 @@ async def test_fake_engine_uses_core_attribute_names():
     assert config.additional_config["riva_frontend"]["grpc_bind"].endswith(
         "50051"
     )
-    assert config.scheduler_config.stream_admission_timeouts == {
-        "never_fed_timeout": 15
-    }
-    assert "stream_admission" not in config.additional_config
-    default = FakeEngineClient().vllm_config.scheduler_config
-    assert default.stream_admission_timeouts == {}
+    assert not hasattr(config.scheduler_config, "stream_admission_timeouts")
     assert engine.model_config is config.model_config
     assert engine.model_config.served_model_name == engine.model_config.model
     assert not engine.errored
@@ -1775,10 +1769,13 @@ async def _open(factory: FakeSessionFactory):
 
 
 async def _cancel_release(lease, seam: FakeSeam) -> None:
-    """Run ``release`` as a task, let it suspend, cancel and await it."""
-    seam.slow(lease, "release")
+    """Run ``release`` as a task, let it suspend, cancel and await it.
+
+    ``release`` suspends only while the generation task runs.
+    """
     release = asyncio.create_task(lease.release())
     await settle()
+    assert not release.done(), "release awaits the generation task"
     release.cancel()
     with pytest.raises(asyncio.CancelledError):
         await release
@@ -1821,10 +1818,10 @@ async def test_fake_abort_cancels_generation_once_and_awaits_its_abort(seam):
     assert seam.late_cancellations() == []
 
 
-async def test_fake_cancelled_abort_leaves_generation_running_then_holds(
+async def test_fake_cancelled_abort_leaves_generation_running_for_release(
     seam,
 ):
-    """``SESS-ABORT-002``: release after a cancelled abort keeps a task."""
+    """``SESS-ABORT-002``: release after a cancelled abort awaits generation."""
     lease = await _open(seam.factory)
     await settle()
     engine_abort = seam.slow_engine_abort(lease)
@@ -1835,15 +1832,14 @@ async def test_fake_cancelled_abort_leaves_generation_running_then_holds(
         await abort
     generation = seam.generation(lease)
     assert not generation.done(), "the cancelled abort cancels no further"
-    await lease.release()
-    assert seam.owns(lease)
-    assert seam.factory.held_because[lease] == "generation_running"
-    drain = asyncio.create_task(seam.factory.drain(math.inf))
+    release = asyncio.create_task(lease.release())
     await settle()
-    assert not drain.done(), "drain(math.inf) awaits the holding task"
+    assert not release.done(), "release awaits the generation task"
+    assert not seam.owns(lease), "no task but generation owns the session"
     engine_abort.release()
-    assert await drain == []
-    assert generation.done() and not seam.owns(lease)
+    assert await release is None
+    assert generation.done() and lease.state == "released"
+    assert seam.factory.cleanup == {}
     assert seam.late_cancellations() == []
 
 
@@ -1910,15 +1906,12 @@ async def test_fake_cancelled_release_hands_over_to_ordered_cleanup(seam):
 
 async def test_fake_drain_with_a_finite_deadline_cancels_nothing(seam):
     """Obligation 1: a finite deadline returns at the deadline."""
-    lease = await _open(seam.factory)
-    await lease.abort()
-    retirement = seam.slow_cleanup()
-    await _cancel_release(lease, seam)
+    lease, engine_abort = await _hand_over_held(seam.factory)
     drain = asyncio.create_task(seam.factory.drain(seam.clock.monotonic() + 2))
     await seam.clock.advance(2.1)
     assert await drain == []
     assert seam.owns(lease), "the deadline cancelled nothing"
-    retirement.release()
+    engine_abort.release()
     assert await seam.factory.drain(math.inf) == []
     assert not seam.owns(lease)
 
@@ -1938,6 +1931,9 @@ async def test_fake_retained_faults_are_returned_once(seam):
         await lease.feed(np.zeros(4, np.float32), on_accepted=lambda n: None)
     assert info.value.reason == "engine_dead"
     assert await factory.drain(seam.clock.monotonic()) == []
+    # Opened now: the faults below close admission.
+    under_abort = await _open(factory)
+    interrupted = await _open(factory)
 
     # A generation task whose handler raises after the hand-over.
     lease = await _open(factory)
@@ -1955,17 +1951,35 @@ async def test_fake_retained_faults_are_returned_once(seam):
     assert await factory.drain(math.inf) == []
 
     # A handler raising while an uncancelled abort awaits it.
-    lease = await _open(factory)
-    await settle()
     raised = RuntimeError("handler raised under abort")
-    handler = seam.fail_engine_abort(lease, raised)
+    handler = seam.fail_engine_abort(under_abort, raised)
     handler.release()
-    await lease.abort()  # returns normally
+    await under_abort.abort()  # returns normally
     assert await factory.drain(seam.clock.monotonic()) == [raised]
     assert await factory.drain(seam.clock.monotonic()) == []
 
+    # An engine abort that ``teardown()`` interrupts: one fault of its own.
+    engine_abort = seam.slow_engine_abort(interrupted)
+    aborting = asyncio.create_task(interrupted.abort())
+    await engine_abort.entered.wait()
+    interrupted.teardown()
+    await asyncio.wait({interrupted.generation})
+    assert interrupted.generation.cancelled()
+    (fault,) = await factory.drain(seam.clock.monotonic())
+    assert "may not have been sent" in str(fault)
+    await asyncio.wait({aborting})
+    assert factory.unestablished == [lease, under_abort, interrupted]
+    # Admission is closed, before the locale check.
+    for locale in ("auto", "xx-XX"):
+        with pytest.raises(SeamError) as closed:
+            await factory.open(locale=locale)
+        assert (closed.value.session_error, closed.value.reason) == (
+            "refused",
+            "retirement_failed",
+        )
 
-async def test_fake_cancelled_open_after_generation_started_is_held(seam):
+
+async def test_fake_cancelled_open_after_generation_started_is_covered(seam):
     factory = seam.factory
     opening = asyncio.create_task(_open(factory))
     block = seam.slow_open()
@@ -1976,9 +1990,9 @@ async def test_fake_cancelled_open_after_generation_started_is_held(seam):
     opening.cancel()
     with pytest.raises(asyncio.CancelledError):
         await opening
-    sources = [entry[0] for entry in factory.cancel_log]
-    assert sources == ["open", "open.hand_over"]
-    assert factory.held_because[lease] == "cancelled_open"
+    # One guarded request, however the open ended.
+    assert factory.cancel_log == [("open", "generation", lease.index)]
+    assert factory.cleanup_because[lease] == "cancelled_open"
     await engine_abort.entered.wait()
     engine_abort.release()
     faults, still_running = await reference_settlement(factory, seam.clock)
@@ -1997,7 +2011,7 @@ async def test_fake_cancelled_open_before_generation_step_drops_it(seam):
     opening.cancel()
     with pytest.raises(asyncio.CancelledError):
         await opening
-    assert factory.holding == {} and factory.cleanup == {}
+    assert factory.cleanup == {}
     await asyncio.sleep(0)
     assert generation.cancelled(), "ended within one loop turn"
     assert seam.engine_calls(lease) == []
@@ -2089,17 +2103,58 @@ async def test_fake_records_foreign_cancellations_of_factory_tasks(seam):
 
 
 async def test_fake_counts_concurrent_drains(seam):
-    lease = await _open(seam.factory)
-    await lease.abort()
-    retirement = seam.slow_cleanup()
-    await _cancel_release(lease, seam)
+    _, engine_abort = await _hand_over_held(seam.factory)
     first = asyncio.create_task(seam.factory.drain(math.inf))
     second = asyncio.create_task(seam.factory.drain(math.inf))
     await settle()
     assert seam.factory.max_concurrent_drains == 2
-    retirement.release()
+    engine_abort.release()
     await asyncio.gather(first, second)
     assert seam.factory.active_drains == 0
+
+
+async def test_fake_lease_failure_cancels_generation_once(seam):
+    """Obligation 10: the failure requests the cancellation, once."""
+    lease = await _open(seam.factory)
+    await settle()
+    engine_abort = seam.slow_engine_abort(lease)
+    lease.script("feed", Raise(failed("input_capacity")))
+    with pytest.raises(SeamError):
+        await lease.feed(np.zeros(4, np.float32), on_accepted=lambda n: None)
+    await engine_abort.entered.wait()
+    assert seam.factory.cancel_log == [("failure", "generation", 0)]
+    aborting = asyncio.create_task(lease.abort())
+    await settle()
+    assert not aborting.done()
+    engine_abort.release()
+    await aborting
+    assert seam.factory.cancel_log == [("failure", "generation", 0)]
+    await lease.release()
+    assert lease.state == "released"
+
+
+async def test_fake_generation_failure_does_not_cancel_its_own_task(seam):
+    lease = await _open(seam.factory)
+    await settle()
+    seam.fail_generation(lease, failed("engine_dead"))
+    await settle()
+    assert seam.factory.cancel_log == []
+    assert lease.state == "failed" and lease.failure_reason == "engine_dead"
+
+
+@pytest.mark.parametrize("ended_by", ["abort", "flush"])
+async def test_fake_release_completes_in_its_first_step(seam, ended_by):
+    """Obligation 9: no suspension once the generation task has ended."""
+    lease = await _open(seam.factory)
+    await settle()
+    if ended_by == "abort":
+        await lease.abort()
+    else:
+        await lease.flush()
+    assert lease.generation.done(), f"{ended_by} awaits generation's end"
+    release = asyncio.create_task(lease.release())
+    await asyncio.sleep(0)
+    assert release.done() and lease.state == "released"
 
 
 # ------------------------------------------------ namespace and auth harness

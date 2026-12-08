@@ -4,9 +4,8 @@
 plugins (``attach_router``, ``init_state``, ``start``, ``ready``, ``drain``,
 ``stop``) and adds none. It owns the frontend's route set under
 ``/plugins/riva/v1/`` and its path-scoped authentication, the order of the
-startup checks, the registry of transport owner tasks, the ingress cap, the
-relation between its bounds and the engine's stream deadlines, the drain,
-the settlement and ``stop``, and fault escalation.
+startup checks, the registry of transport owner tasks, the ingress cap,
+the drain, the settlement and ``stop``, and fault escalation.
 
 The surface modules (``grpc``, ``nim_ws``, ``files``) and the session seam
 (``lease``) are imported inside the lifecycle methods: they read this
@@ -46,14 +45,10 @@ from vllm_riva_frontend.config import (
     DeploymentProvenance,
     FrontendConfig,
     StartupError,
-    StreamDeadlines,
     build_deployment_provenance,
-    check_bounds,
     derive_file_caps,
     parse_config,
     read_capacity,
-    read_stream_deadlines,
-    refused_deadline_settings,
 )
 from vllm_riva_frontend.errors import ErrorCatalog, catalog
 from vllm_riva_frontend.operational import operational_endpoints
@@ -680,7 +675,7 @@ class RivaFrontendPlugin:
     """The Riva frontend as one vLLM endpoint plugin.
 
     Public attributes after ``init_state``: ``config``, ``served_model``,
-    ``deadlines``, ``capacity``, ``files_enabled``, ``factory``,
+    ``capacity``, ``files_enabled``, ``factory``,
     ``registry``, ``ingress``, ``file_gate``, ``catalog``, ``servicer``,
     ``provenance`` (settable: every surface reads this one object),
     ``transcription`` (core's service or ``None``), ``state`` and
@@ -715,7 +710,6 @@ class RivaFrontendPlugin:
         self.engine_client: Any = None
         self.config: FrontendConfig | None = None
         self.served_model: str | None = None
-        self.deadlines: StreamDeadlines | None = None
         self.capacity: Capacity | None = None
         self.files_enabled = False
         self.transcription: Any = None
@@ -850,20 +844,19 @@ class RivaFrontendPlugin:
     # ---------------------------------------------------------- init_state
 
     # @spec ING-EP-068, ING-EP-107, ING-EP-069, ING-EP-025, ING-EP-021
-    # @spec ING-EP-027, ING-ADM-014, ING-VEH-026, ING-EP-097
+    # @spec ING-EP-027, ING-ADM-014, ING-VEH-026, ING-EP-097, ING-EP-116
     async def init_state(
         self, engine_client: Any, state: Any, args: Any
     ) -> None:
         """Run the startup checks in order, then build the plugin's parts.
 
-        Order: configuration, served identity, engine stream deadlines,
-        capacity, complete-file service, API server process count,
-        authentication, the build (including the authentication verifier)
-        and the route-table check, and the session factory last. Each step
-        raises one ``StartupError`` naming everything that failed within
-        it. Every factory a constructor returns is settled when discovery
-        discards it or when ``init_state`` fails. No listener is bound and
-        no task outlives this call.
+        Order: configuration, served identity, capacity, complete-file service,
+        API server process count, authentication, the build (including the
+        authentication verifier) and the route-table check, and the session
+        factory last. Each step raises one ``StartupError`` naming everything
+        that failed within it. Every factory a constructor returns is settled
+        when discovery discards it or when ``init_state`` fails. No listener is
+        bound and no task outlives this call.
         """
         import vllm.envs as envs
         from vllm.entrypoints.serve.middleware.authenticate import (
@@ -881,17 +874,6 @@ class RivaFrontendPlugin:
 
         config = parse_config(additional)
         self.served_model = _served_identity(state)
-
-        # One step: the refused key is reported with whatever else fails.
-        refused = refused_deadline_settings(vllm_config)
-        try:
-            deadlines = read_stream_deadlines(vllm_config)
-        except ConfigError as error:
-            raise ConfigError([*refused, *error.failures]) from error
-        bounds = check_bounds(config, deadlines)
-        if refused or bounds:
-            raise StartupError([*refused, *bounds])
-        self.deadlines = deadlines
 
         self.capacity = _engine_capacity(vllm_config)
 

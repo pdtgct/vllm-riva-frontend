@@ -107,20 +107,12 @@ ORDER_CASES = {
         first=("surprise", "another"),
         later=(),
     ),
-    "identity-before-deadlines": dict(
+    "identity-before-capacity": dict(
         inputs=dict(
             models=SimpleNamespace(model_name=lambda: ""),
-            stream_admission_timeouts={"never_fed_timeout": -1},
-        ),
-        first=(),
-        later=("never_fed_timeout",),
-    ),
-    "deadlines-before-capacity": dict(
-        inputs=dict(
-            stream_admission_timeouts={"draining_timeout": 0},
             num_gpu_blocks=None,
         ),
-        first=("draining_timeout",),
+        first=(),
         later=("num_gpu_blocks",),
     ),
     "capacity-before-complete-file-service": dict(
@@ -339,31 +331,15 @@ async def test_configuration_is_checked_before_identity(
 
 
 # @spec ING-EP-068
-async def test_identity_is_checked_before_engine_deadlines(
+async def test_identity_is_checked_before_capacity(
     clock, fake_factory, helpers
 ) -> None:
     plugin = helpers.make_frontend(
         clock, factories={"nemotron": fake_factory.constructor}
     )
-    engine = helpers.engine_with(
-        stream_admission_timeouts={"never_fed_timeout": -1}
-    )
+    engine = helpers.engine_with(data_parallel_size=2)
     models = SimpleNamespace(model_name=lambda: "")
     failures = await _expect_failure(helpers, plugin, engine, models=models)
-    assert not helpers.mentions(failures, "never_fed_timeout")
-
-
-# @spec ING-EP-068
-async def test_deadlines_are_checked_before_capacity(
-    clock, fake_factory, helpers
-) -> None:
-    failures = await helpers.startup_failures(
-        clock,
-        fake_factory,
-        stream_admission_timeouts={"draining_timeout": 0},
-        data_parallel_size=2,
-    )
-    assert helpers.mentions(failures, "draining_timeout")
     assert not helpers.mentions(failures, "data_parallel")
 
 
@@ -402,8 +378,6 @@ async def test_route_table_is_checked_before_the_factory(
     "engine_kw",
     [
         {"options": {"surprise": 1}},
-        {"stream_admission_timeouts": {"never_fed_timeout": 0}},
-        {"additional_config": {"stream_admission": {}}},
         {"num_gpu_blocks": 0},
         {"data_parallel_size": 4},
         {"options": {"max_concurrent_files": 99}},

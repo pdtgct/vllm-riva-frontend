@@ -29,12 +29,20 @@ network layer.
 ## Requirements
 
 - A vLLM build carrying RFC 2 (endpoint plugins, `vllm-project/vllm#65546`; readiness and drain,
-  `#67294`, when present) and RFC 1's stream admission (`#67375`, on `#67374`), which the model
-  plugin needs. The package declares no dependency on vLLM: the host environment supplies it, and
-  startup checks the capabilities it needs.
+  `#67294`, when present) and RFC 1's persistent state as on `pdtgct/vllm` at `9503e3b878`
+  (`vllm/v1/engine/async_llm.py`, `StreamAdmissionError` in `vllm/v1/engine/exceptions.py`), which
+  the model plugin needs. A core with stream deadlines (the stream admission of `#67375`) is outside
+  the support boundary. The package declares no dependency on vLLM: the host environment supplies
+  it, and startup checks the capabilities it needs.
 - A model plugin that publishes a session factory in the `vllm_riva_frontend.session_factories`
   entry-point group, such as `pdtgct/vllm-nemotron-asr-streaming-plugin`.
 - A Python version vLLM supports (below).
+
+Unreleased: the session-factory obligations of the session design (a `release` that returns once the
+generation task has ended, at most one cancellation request per generation task, and the
+`retirement_failed` refusal after an unestablished retirement) need a new paired release of the
+frontend and its development distribution. v0.4.0b3 does not contain them. A factory qualifies only
+once its own seam conformance run against that release passes.
 
 This repository is a development preview and is not published to PyPI. Install a tagged release
 from git:
