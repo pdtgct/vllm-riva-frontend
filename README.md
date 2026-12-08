@@ -40,8 +40,9 @@ network layer.
 
 The seam conformance suite checks the session-factory obligations of the session design: a
 `release` that returns once the generation task has ended, at most one cancellation request per
-generation task, and the `retirement_failed` refusal after an unestablished retirement. A factory
-qualifies only once its own seam conformance run against the same release passes.
+generation task apart from teardown, and the `retirement_failed` refusal after an unestablished
+retirement. A factory qualifies only once its own seam conformance run against the same release
+passes.
 
 This repository is a development preview and is not published to PyPI. Install a tagged release
 from git:
