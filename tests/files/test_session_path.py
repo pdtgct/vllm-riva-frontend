@@ -591,6 +591,78 @@ async def test_session_route_peak_memory_is_within_the_bound(session_env):
         grown = tracemalloc.get_traced_memory()[1] - baseline
         tracemalloc.stop()
     assert exchange.status == 200, exchange.body[:200]
-    envelope = env.plugin.config.http_multipart_envelope_max_bytes
-    assert grown <= envelope + 4 * 16_000 * seconds + 4 * 1024 * 1024, grown
+    assert grown <= _session_route_bound(env.plugin.config), grown
     assert grown < 128 * 1024 * 1024, grown
+
+
+def _session_route_bound(config: Any) -> int:
+    envelope = config.http_multipart_envelope_max_bytes
+    after_drop = (
+        envelope
+        + 4 * 16_000 * config.unary_max_decoded_duration_seconds
+        + 4 * 1024 * 1024
+    )
+    return max(3 * envelope, after_drop)
+
+
+# @spec ING-FILE-043
+async def test_session_route_ingestion_peak_is_within_the_bound(session_env):
+    """A maximal encoded upload: ingestion's copies, then a decode refusal."""
+    import gc
+    import tracemalloc
+
+    env = await session_env()
+    payload = b"\x5a" * (25 * 1024 * 1024)  # core's default upload limit
+    exchange = env.request([], file=payload)
+    del payload
+    gc.collect()
+    tracemalloc.start()
+    tracemalloc.reset_peak()
+    baseline = tracemalloc.get_traced_memory()[0]
+    try:
+        await exchange.finish(timeout=120)
+    finally:
+        grown = tracemalloc.get_traced_memory()[1] - baseline
+        tracemalloc.stop()
+    assert exchange.status == 400, exchange.body[:200]
+    assert grown <= _session_route_bound(env.plugin.config), grown
+    assert grown < 128 * 1024 * 1024, grown
+
+
+# @spec ING-EP-111
+async def test_engine_death_escalates_when_a_disconnect_wins(session_env):
+    env = await session_env()
+    release = asyncio.Event()
+
+    async def dies(samples, **options):
+        await release.wait()
+        raise failed("engine_dead")
+
+    env.file_factory.transcribe_file = dies
+    exchange = env.request([], file=_sine_wav()).start()
+    await until(lambda: env.plugin.file_gate.in_flight == 1, what="permit")
+    await asyncio.sleep(0.05)  # the call is awaiting
+    exchange.disconnect()
+    release.set()
+    await until(lambda: env.plugin.file_gate.in_flight == 0, what="release")
+    assert env.plugin.fault is not None
+
+
+# @spec ING-FILE-095, ING-FILE-096
+async def test_empty_finals_yield_no_result_or_segment(session_env):
+    env = await session_env()
+    env.file_factory.file_script.append(
+        Return(transcript(("hello", 16_000, None), ("", 32_000, None)))
+    )
+    outcome = await _call(env, recognize_request(pcm16_bytes(pcm16_sine(0.2))))
+    assert [r.alternatives[0].transcript for r in outcome.response.results] == [
+        "hello"
+    ]
+    env.file_factory.file_script.append(
+        Return(transcript(("", 16_000, None), ("bye", 32_000, None)))
+    )
+    exchange = await _post(env, [("response_format", "verbose_json")])
+    segments = exchange.json()["segments"]
+    assert [(s["id"], s["text"], s["start"]) for s in segments] == [
+        (0, "bye", 1.0)
+    ]

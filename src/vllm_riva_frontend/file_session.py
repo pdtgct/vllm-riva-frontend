@@ -122,6 +122,8 @@ class SessionFileCall:
             try:
                 samples = await asyncio.shield(decoding)
             except ValueError as error:
+                if self._cancel_requested:
+                    raise asyncio.CancelledError from None
                 raise classify_core_exception(error) from None
             if self._cancel_requested:
                 raise asyncio.CancelledError
@@ -287,10 +289,10 @@ def route_options(
     locale = resolve_locale(named, factory, field="vllm_xargs")
     language = locale_language(locale) or ""
     if asked and asked != language:
-        raise _refusal(
-            "language",
-            f"language {asked!r} does not match the locale {locale!r}",
-        )
+        detail = f"language {asked!r} does not match the locale {locale!r}"
+        if not (xargs or {}).get("locale"):
+            detail += "; set vllm_xargs.locale to choose a served locale"
+        raise _refusal("language", detail)
     for name in ("prompt", "hotwords", "to_language"):
         if _set(request, name) and getattr(request, name, None):
             raise _refusal(name, f"{name} is not supported for this model")
@@ -372,7 +374,8 @@ def _seconds(samples: int) -> float:
 def _segments(finals: Iterable[Any]) -> list[dict[str, Any]]:
     """One verbose segment per final, in core's segment shape.
 
-    A segment runs from the previous final's end to its own; ``seek`` is
+    Empty finals yield no segment. A segment runs from the previous final's
+    end to its own; ``seek`` is
     its start in whole seconds, as core's own segments count it (not
     OpenAI's 10 ms frames), and ``compression_ratio`` is computed from its
     text as core computes it. The fields with no source on this path carry
@@ -382,13 +385,16 @@ def _segments(finals: Iterable[Any]) -> list[dict[str, Any]]:
     """
     segments: list[dict[str, Any]] = []
     start = 0.0
-    for index, final in enumerate(finals):
+    for final in finals:
         end = _seconds(int(final.processed_samples))
         text = str(final.text)
+        if not text:  # an empty final closes audio but yields no segment
+            start = end
+            continue
         encoded = text.encode("utf-8")
         segments.append(
             {
-                "id": index,
+                "id": len(segments),
                 "seek": int(start),
                 "start": start,
                 "end": end,
@@ -484,11 +490,11 @@ def recognize_response(transcript: Any) -> rasr.RecognizeResponse:
     Each result has one alternative with the final's text (confidence at
     the proto's unset sentinel, 0.0), its words when the call returned
     them, and ``audio_processed`` the audio processed when the utterance
-    closed. A file with no final answers one empty result over the whole
-    file.
+    closed. Empty finals are skipped; a file with no non-empty final
+    answers one empty result over the whole file.
     """
     response = rasr.RecognizeResponse()
-    finals = tuple(transcript.finals)
+    finals = tuple(final for final in transcript.finals if str(final.text))
     if not finals:
         result = response.results.add()
         result.alternatives.add()

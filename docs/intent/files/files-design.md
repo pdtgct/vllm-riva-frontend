@@ -410,8 +410,9 @@ applies to `Recognize` from servicer entry, through validation, the gate wait an
 it and `file_execution_timeout` both apply, the earliest wins under the errors leaf's precedence
 rule. Expiry of the bound is
 `request_timeout`; cancellation or deadline expiry aborts the engine request and settles under the
-rules above, the permit being released after settlement, and emits no response. Engine death while a file runs is core's to
-handle through its own engine watchdog; the frontend does not escalate for it (vehicle leaf).
+rules above, the permit being released after settlement, and emits no response. Engine death while a file runs on core's path is core's to
+handle through its own engine watchdog; the frontend does not escalate for it (vehicle leaf). On
+the session path it escalates as a stream's does (The session path).
 
 **Server-load accounting.** `Recognize` has no HTTP request, so it is outside the server-load
 counter, which reports HTTP load; only the route is counted.
@@ -462,7 +463,7 @@ What differs:
   failure the call raises, even synchronously, is the session seam's and is projected as streams
   project it (`busy` for capacity, `service_unavailable` for a dead engine), never re-raised to
   core's exception handlers; a dead engine also escalates to the plugin's fault, as on the stream
-  path.
+  path, whichever cause decides the response.
 - **Audio.** `Recognize` hands the call the samples it already decodes (no WAV). The route decodes
   the upload with core's own audio decoder, in memory, to mono 16 kHz, within
   `unary_max_decoded_duration_seconds` and core's decode-byte limit; a decoder failure is projected
@@ -473,7 +474,8 @@ What differs:
   interrupted, so a cancellation during the decode takes effect when it ends, before
   `transcribe_file` is called, and the owner's cleanup counts the decode among the call's pending
   work. The duration and decode-byte limits bound how long it runs. Once the route has built the
-  call, only the decode holds the upload: the request and its upload object are dropped.
+  call, only the call holds the upload, until the decode ends: the request and its upload object
+  are dropped, and the owner hands the decode over without keeping it.
 - **The route's request.** The locale is `vllm_xargs.locale`; else a `language` that names the
   default locale's language or exactly one served locale's language selects that locale; else the
   factory's default, resolved as a stream's is (with no default, a locale is required). Fields
@@ -484,7 +486,7 @@ What differs:
   factory's word offsets, and `stream=true` with `verbose_json`.
 - **The route's response.** The frontend builds core's shapes from the transcript: `json` and
   `text` answer `{"text", "usage"}` as core's route does; `verbose_json` answers one segment per
-  final (from the previous final's end to its own processed audio, `seek` the start in whole
+  non-empty final (from the previous final's end to its own processed audio, `seek` the start in whole
   seconds as core counts it, `compression_ratio` computed from the text as core does) and, when asked, the words in
   seconds. The fields with no source on this path are not computed: `avg_logprob` and
   `temperature` are 0.0, `tokens` is empty (the finals carry no token IDs) and `no_speech_prob` is
@@ -492,7 +494,7 @@ What differs:
   `stream=true` answers one event with the whole text, a usage event when asked (or forced by core's
   option), then `[DONE]`: the call returns once, so there is nothing earlier to stream. Token
   counts are not computed on this path, so usage reports them as 0.
-- **`Recognize`'s response.** One result per final, in order, as streaming finals are projected
+- **`Recognize`'s response.** One result per non-empty final, in order, as streaming finals are projected
   (a transcript the response cannot be built from is `internal`):
   the final's text, confidence at the proto's unset 0.0, its words when `enable_word_time_offsets`
   asked and the factory supports them (accepted only then), and `audio_processed` the audio
@@ -515,11 +517,12 @@ allocations; core's decode memory is not counted.
   at 600 s). At most `unary_max_encoded_audio_bytes + 6 x 16000 x unary_max_decoded_duration_seconds
   + 44` bytes plus the 4 MiB allowance (about 91 MiB at the defaults). On the session path there is
   no WAV: the samples go to the factory's call, and on core's path only the WAV outlives validation.
-- **Route on the session path:** the upload bytes the decode holds (up to the file bound) and the
-  decoded `float32` samples (38 MB at 600 s); the request's upload object is dropped once the call
-  is built. At most `http_multipart_envelope_max_bytes + 4 x 16000 x
-  unary_max_decoded_duration_seconds` bytes plus a 4 MiB allowance (about 73 MiB at the defaults),
-  excluding core's decode memory.
+- **Route on the session path:** ingestion holds what core's path holds (at most
+  `3 x http_multipart_envelope_max_bytes`); then the upload bytes the decode holds (up to the file
+  bound) and the decoded `float32` samples (38 MB at 600 s), the request's upload object being
+  dropped once the call is built. At most the larger of `3 x http_multipart_envelope_max_bytes`
+  and `http_multipart_envelope_max_bytes + 4 x 16000 x unary_max_decoded_duration_seconds` bytes
+  plus a 4 MiB allowance (about 97 MiB at the defaults), excluding core's decode memory.
 
 The per-owner bound is the larger of the two formulas, so it grows with the configured upload and
 duration limits. At the default configuration both paths stay under 128 MiB, which is the

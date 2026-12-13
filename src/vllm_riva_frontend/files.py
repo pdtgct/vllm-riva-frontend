@@ -707,7 +707,7 @@ def _event_stream_headers() -> tuple[tuple[bytes, bytes], ...]:
     return tuple(response.raw_headers)
 
 
-@dataclass(frozen=True)
+@dataclass
 class SessionFile:
     """One file on the factory's ``transcribe_file`` (the session path).
 
@@ -715,13 +715,20 @@ class SessionFile:
     function that decodes them (the route's upload, decoded inside the
     call after the permit), ``options`` the call's keywords and ``render``
     the route's response for the returned transcript (``None`` for
-    ``Recognize``, whose caller builds it).
+    ``Recognize``, whose caller builds it). The owner takes ``audio`` once,
+    when it builds the call, so the call alone holds the upload.
     """
 
     factory: Any
-    audio: np.ndarray | Callable[[], np.ndarray]
+    audio: np.ndarray | Callable[[], np.ndarray] | None
     options: dict[str, Any]
     render: Callable[[Any], Response] | None = None
+
+    def take_audio(self) -> np.ndarray | Callable[[], np.ndarray]:
+        """Hand the audio over, keeping no reference."""
+        audio, self.audio = self.audio, None
+        assert audio is not None
+        return audio
 
 
 # @spec ING-FILE-007, ING-FILE-077, ING-FILE-035, ING-FILE-064, ING-FILE-089
@@ -945,12 +952,14 @@ class FileRequestOwner:
     async def _execute_session(self, session: SessionFile) -> None:
         call = file_session.SessionFileCall(
             factory=session.factory,
-            audio=session.audio,
+            audio=session.take_audio(),
             options=session.options,
             spawn=self._spawn,
         )
         self._call = call
-        call.start()
+        # An engine death escalates whichever cause decides the response
+        # (a disconnect or deadline may win the boundary).
+        call.start().add_done_callback(self._escalate_engine_death)
         await self._await_call()
         if self._cause is not None:
             return
@@ -968,20 +977,27 @@ class FileRequestOwner:
         await self._deliver(response)
 
     def _session_error(self, error: BaseException) -> FrontendError:
-        """Project a session-path failure; escalate an engine death.
+        """Project a session-path failure.
 
         A decode failure arrives projected; the factory's refusals and
-        failures are projected as the session seam's, and ``engine_dead``
-        escalates as it does on the stream path (ING-EP-111).
+        failures are projected as the session seam's.
         """
         if isinstance(error, FrontendError):
             return error
-        if seam_error(error)[1] == "engine_dead":
-            escalate = getattr(self._registry, "escalate", None)
-            if callable(escalate):
-                with contextlib.suppress(Exception):
-                    escalate(error)
         return project_seam_error(error)
+
+    # @spec ING-EP-111
+    def _escalate_engine_death(self, task: asyncio.Task[Any]) -> None:
+        """Escalate a file call that ended in ``engine_dead``, as streams do."""
+        if task.cancelled():
+            return
+        error = task.exception()
+        if error is None or seam_error(error)[1] != "engine_dead":
+            return
+        escalate = getattr(self._registry, "escalate", None)
+        if callable(escalate):
+            with contextlib.suppress(Exception):
+                escalate(error)
 
     # -- causes ----------------------------------------------------------------
 
@@ -1008,7 +1024,9 @@ class FileRequestOwner:
             self._accounting.permit is not None
             and call is not None
             and (
-                not call.returned
+                not call.settled
+                if isinstance(call, file_session.SessionFileCall)
+                else not call.returned
                 or (call.generator is not None and not call.exhausted)
             )
         )
@@ -1672,8 +1690,19 @@ class FileRequestOwner:
             call.cancel()
             pending = call.pending()
             if pending:
-                remaining = max(0.0, self._cleanup_by - self._clock.monotonic())
-                _, late = await asyncio.wait(pending, timeout=remaining)
+                timer = self._timer(self._cleanup_by)
+                try:
+                    await asyncio.wait(
+                        {*pending, timer}, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    while not timer.done() and call.pending():
+                        await asyncio.wait(
+                            {*call.pending(), timer},
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                finally:
+                    timer.cancel()
+                late = call.pending()
                 if late:
                     _LOG.warning(
                         "the file call has not ended by the cleanup bound; "

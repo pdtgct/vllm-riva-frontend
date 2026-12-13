@@ -1304,7 +1304,8 @@ class RivaFrontendPlugin:
     def escalate(self, error: BaseException) -> None:
         """Record a fault, close admission, then ask core for a restart.
 
-        The triggers are an ``engine_dead`` failure on the stream path, a
+        The triggers are an ``engine_dead`` failure on the stream path or
+        of a session-path file call (ING-FILE-097), a
         fault the collector returns and an unexpected listener exit. The
         fault makes ``ready`` false; admission and the file gate close
         before ``state.request_shutdown()`` is called, once. gRPC health
