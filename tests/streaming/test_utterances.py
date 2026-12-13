@@ -66,7 +66,7 @@ def test_every_refused_endpointing_field_is_named():
 @pytest.mark.parametrize(
     "value", [-80, 80.5, float("inf"), float("nan"), 2**31, 10**400]
 )
-def test_a_stop_history_that_is_not_a_whole_number_is_invalid(value):
+def test_a_stop_history_outside_positive_int32_ms_is_invalid(value):
     options, refused = utterances.resolve_endpointing(
         {"stop_history": value}, supported=True, section="endpointing_config"
     )

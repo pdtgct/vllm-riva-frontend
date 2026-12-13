@@ -369,7 +369,7 @@ and closes segments only at `flush`.
 | Field | Disposition |
 | --- | --- |
 | all six zero or absent | the server's default (`endpointing=None`); the session chooses the window |
-| `stop_history` | accepted as a positive whole number of milliseconds (`stop_history_ms`); negative, fractional or non-finite is `invalid_config_field`. The session refuses a value that is not a whole number of model frames, which the frontend answers as `invalid_config_field` naming the field |
+| `stop_history` | accepted as a positive whole number of milliseconds within the protocol's `int32` range (`stop_history_ms`); negative, fractional, non-finite or larger is `invalid_config_field`. The session refuses a value that is not a whole number of model frames, which the frontend answers as `invalid_config_field` naming the field |
 | `stop_threshold`, `start_history`, `start_threshold` | accepted only at the documented build defaults (0.98, 300, 0.2); otherwise `unsupported_capability` |
 | `stop_history_eou`, `stop_threshold_eou` | `unsupported_capability` when non-zero: the second pass is not served |
 

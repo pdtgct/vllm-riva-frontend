@@ -15,6 +15,7 @@ from riva.client.proto import riva_asr_pb2 as rasr
 from support.app import drain_plugin
 from support.fake_session import (
     UNIT_SAMPLES,
+    Block,
     FakeSessionFactory,
     Raise,
     Report,
@@ -426,3 +427,34 @@ async def test_shutdown_finalization_after_segment_finals(clock):
         assert call.responses[-1] is call.final_responses[-1]
         await served.clock.advance(10)
         await asyncio.wait_for(drain, 5.0)
+
+
+# @spec ING-FE-023, ING-NIMWS-018
+async def test_decoding_waits_for_each_slice_to_be_fed(finals, monkeypatch):
+    from vllm_riva_frontend import frontend
+
+    decoded: list[int] = []
+    decode = frontend.StreamingAudioFrontend.decode
+
+    def counting(self, data, *, max_samples):
+        for piece in decode(self, data, max_samples=max_samples):
+            decoded.append(piece.size)
+            yield piece
+
+    monkeypatch.setattr(frontend.StreamingAudioFrontend, "decode", counting)
+    call = start_stream(finals, [config_request()])
+    lease = await opened(finals, call)
+    block = Block()
+    lease.script("feed", block)
+    request = audio_request(UNIT + AUDIO)  # several slices
+    request.runtime_config["force_eou"] = "true"
+    call.push(request)
+    await until(lambda: block.entered.is_set(), what="feed")
+
+    # While the first slice's feed is suspended, no later slice is decoded.
+    assert decoded == [1600]
+    block.release()
+    call.half_close()
+    await call.wait()
+    call.assert_ok()
+    assert sum(decoded) == UNIT_SAMPLES + 320

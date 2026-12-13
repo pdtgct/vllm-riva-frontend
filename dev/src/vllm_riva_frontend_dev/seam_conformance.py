@@ -995,8 +995,9 @@ def _require(factory: Any, option: str) -> None:
 def _at(seam: Any, lease: Any, frame: int) -> int:
     """In-unit ``frame``, clamped to the lease's next unit.
 
-    A unit holds ``unit_samples / (16 * frame_ms)`` frames: one at an 80 ms
-    cadence, more at longer ones. The segment cases place labels on later
+    A later unit holds ``unit_samples / (16 * frame_ms)`` frames (one at an
+    80 ms cadence, more at longer ones); a stream's first unit may hold one
+    fewer, so the clamp errs low. The segment cases place labels on later
     frames where the unit has them and on its last frame otherwise.
     """
     frames = max(1, int(seam.unit_samples(lease)) // (16 * int(seam.frame_ms)))
@@ -1141,11 +1142,11 @@ async def test_word_times_and_confidence_come_on_closed_reports_only(seam):
     lease = await _open_with(factory, word_time_offsets=True)
     seam.script_unit(lease, [(WE, 0, 0.5)])
     opened = await _feed(lease, seam.unit_samples(lease))
-    seam.script_unit(
-        lease,
-        [(GO, _at(seam, lease, 1), 1.0), (DOT, _at(seam, lease, 2), 0.75)],
-        eou=True,
-    )
+    seam.script_unit(lease, [(GO, _at(seam, lease, 1), 1.0)])
+    opened += await _feed(lease, seam.unit_samples(lease))
+    # The mark arrives a unit later, on a later frame than its word at any
+    # geometry, so only a session that moves it to its word's frame passes.
+    seam.script_unit(lease, [(DOT, 0, 0.75)], eou=True)
     closed = await _feed(lease, seam.unit_samples(lease))
 
     assert opened and all(r.words is None for r in opened)
@@ -1179,12 +1180,16 @@ async def test_word_times_and_confidence_come_on_closed_reports_only(seam):
 async def test_the_final_tail_never_closes_a_model_segment(seam):
     _require(seam.factory, "endpointing")
     lease = await _open_with(seam.factory)
+    # The stream's first unit, which may be shorter than later ones, passes
+    # with no label.
+    first = await _feed(lease, seam.unit_samples(lease))
     seam.script_unit(lease, [(WE, 0, 0.9)], eou=True)
-    # Less than a unit: the labels arrive only with the final tail.
-    opened = await _feed(lease, 8 * seam.frame_ms)
+    # One sample short of the next unit: the labels arrive only with the
+    # final tail, which is long enough to hold at least one frame.
+    opened = await _feed(lease, seam.unit_samples(lease) - 1)
     terminal = await _end(lease)
 
-    assert opened == []
+    assert first == [] and opened == []
     assert _shape(terminal) == (0, "we", "terminal")
 
 

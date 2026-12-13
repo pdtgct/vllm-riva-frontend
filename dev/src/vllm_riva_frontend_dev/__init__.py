@@ -90,8 +90,8 @@ declared options and script the engine's completion reports:
 
 * ``frame_ms``: the model's frame duration in milliseconds (a frame is
   ``16 * frame_ms`` samples at 16 kHz).
-* ``unit_samples(lease)``: the samples of one ordinary unit of the lease's
-  stream.
+* ``unit_samples(lease)``: the real samples that complete the next unit the
+  lease will form (a stream's first unit may be shorter than later ones).
 * ``script_unit(lease, labels, *, eou=False)``: make the next completed unit
   of the lease emit ``labels``, each ``(piece, frame, confidence)`` with
   ``piece`` a tokenizer piece (``"▁we"``), ``frame`` its frame within the
