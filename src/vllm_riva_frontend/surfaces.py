@@ -17,11 +17,8 @@ import asyncio
 import contextlib
 import inspect
 import math
-from collections.abc import Awaitable, Iterable, Iterator
+from collections.abc import Awaitable, Iterable
 from typing import Any, NoReturn, TypeVar
-
-import numpy as np
-import numpy.typing as npt
 
 from vllm_riva_frontend import errors, frontend, lease
 
@@ -513,25 +510,3 @@ def header_problem(
     return frontend.FormatError(
         tuple(dict.fromkeys(fields)), "; ".join(d for d in details if d)
     )
-
-
-def with_last(
-    pieces: Iterable[npt.NDArray[np.float32]], *, force: bool
-) -> Iterator[tuple[npt.NDArray[np.float32], bool]]:
-    """Each non-empty decoded piece with whether it is the last one.
-
-    The pieces are read one ahead, so decoding stays bounded. With
-    ``force`` and no non-empty piece, one empty piece is yielded, so a
-    forced end-of-utterance still reaches the session.
-    """
-    held: npt.NDArray[np.float32] | None = None
-    for piece in pieces:
-        if not len(piece):
-            continue
-        if held is not None:
-            yield held, False
-        held = piece
-    if held is not None:
-        yield held, True
-    elif force:
-        yield np.zeros(0, dtype=np.float32), True

@@ -362,7 +362,7 @@ def _failed(reason: str) -> FrontendError:
 
 
 # @spec ING-ERR-008, ING-ERR-013, ING-ERR-014, ING-ERR-010, ING-ERR-035
-# @spec ING-ADM-008, ING-ERR-005, ING-ERR-018, ING-ERR-024, ING-GRPC-023
+# @spec ING-ADM-008, ING-ERR-005, ING-ERR-018, ING-ERR-024, ING-EOU-008
 def project_seam_error(
     exc: BaseException, *, call: str | None = None
 ) -> FrontendError:
@@ -381,13 +381,12 @@ def project_seam_error(
             return FrontendError("service_unavailable", "the engine is dead")
         return FrontendError("internal", f"release failed: {reason}")
     if session_error == "refused" and reason == "endpointing":
-        # The session refused an end-of-utterance option it cannot serve;
-        # it names the dialect field.
-        name = getattr(exc, "field", None)
+        # The session refused an end-of-utterance option it cannot serve.
+        # It may name the option (``stop_history_ms``) or the dialect field
+        # (``stop_history``); the client sees the dialect field.
+        name = endpointing_field(getattr(exc, "field", None))
         return FrontendError(
-            "invalid_config_field",
-            f"{name or 'endpointing_config'}: {exc}",
-            fields=(name if isinstance(name, str) else "endpointing_config",),
+            "invalid_config_field", f"{name}: {exc}", fields=(name,)
         )
     if session_error == "refused":
         return _refused(reason)
@@ -469,3 +468,33 @@ def project_error_response(response: Any) -> FrontendError:
         field = param if isinstance(param, str) and param else "audio"
         return FrontendError("invalid_config_field", message, fields=(field,))
     return FrontendError("internal", message)
+
+
+#: The ``EndpointingOptions`` attribute of each end-of-utterance field, by
+#: the field's dialect name (both dialects use the protocol's names).
+ENDPOINTING_OPTION_FIELDS = MappingProxyType(
+    {
+        "stop_history_ms": "stop_history",
+        "stop_threshold": "stop_threshold",
+        "start_history_ms": "start_history",
+        "start_threshold": "start_threshold",
+        "early_stop_history_ms": "stop_history_eou",
+        "early_stop_threshold": "stop_threshold_eou",
+    }
+)
+
+
+# @spec ING-EOU-008
+def endpointing_field(name: Any) -> str:
+    """The dialect field a session's endpointing refusal names.
+
+    An option name maps to its field; a dialect field name is kept; any
+    other value names the section, ``endpointing_config``.
+    """
+    if not isinstance(name, str):
+        return "endpointing_config"
+    if name in ENDPOINTING_OPTION_FIELDS:
+        return ENDPOINTING_OPTION_FIELDS[name]
+    if name in ENDPOINTING_OPTION_FIELDS.values():
+        return name
+    return "endpointing_config"

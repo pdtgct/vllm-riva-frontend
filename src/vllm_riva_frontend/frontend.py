@@ -396,6 +396,17 @@ class StreamingAudioFrontend:
             return np.zeros(0, dtype=np.float32)
         return self._resampler.drain()
 
+    # @spec ING-FE-023
+    def end_segment(self) -> FloatSamples:
+        """A forced end-of-utterance: the resampler's lookahead, flushed once.
+
+        The resampler then starts a new segment. A byte residual that is not
+        a whole sample stays for the next message, which completes it.
+        """
+        if self._resampler is None:
+            return np.zeros(0, dtype=np.float32)
+        return self._resampler.drain()
+
     def reset(self) -> None:
         """Discard everything not yet handed out (the Realtime ``clear``).
 

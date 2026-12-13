@@ -43,9 +43,10 @@ code. It is registered on the plugin's `grpc.aio.server()` (vehicle leaf).
 
 The first request message is `streaming_config`; any other message first is `protocol_order`
 (`FAILED_PRECONDITION`). The handler validates it completely and calls
-`open` before advancing the request iterator; every later message carries `audio_content`; a later
+`open` before advancing the request iterator; every later message carries `audio_content`, a
+`runtime_config` rider or both; a later
 `streaming_config` is terminal `protocol_order` with abnormal lease cleanup. The session opens with
-the validated locale only; the model plugin runs it at the server's cadence, as it does a Realtime
+the validated locale and the end-of-utterance options below, never a cadence; the model plugin runs it at the server's cadence, as it does a Realtime
 WebSocket session, so a clip transcribed over either decodes on the same lookahead. The Riva
 protocol has no cadence field, and the frontend reads no `custom_configuration` key for one.
 
@@ -125,8 +126,9 @@ fails until the field is dispositioned. Rejected fields answer `INVALID_ARGUMENT
 never treated as a `RecognitionConfig` field or silently ignored. On the first message a non-empty
 rider is `invalid_config_field` naming `runtime_config`, before `open`. On an audio message the one
 accepted rider is `{"force_eou": "true"}`, the forced end-of-utterance that the public protocol
-documents for this map: the servicer passes `force_segment=True` on the last `feed` call for that
-message's audio, or on a `feed` with no samples when the message carries none. Any other key or
+documents for this map: after the message's audio, the servicer flushes the resampler's lookahead
+(audio leaf; no samples at 16 kHz) and feeds it in a `feed` call of its own with
+`force_segment=True`, so the forced segment holds every sample the client sent. Any other key or
 value is `invalid_config_field` naming `runtime_config` and is terminal: none of that message's
 audio is fed, and the open lease takes `abort` then `release`. (The unary `RecognizeRequest` of the
 pinned stubs has no such field.)
@@ -287,7 +289,7 @@ Client and server events map directly to the lease:
 | `input_audio_buffer.commit` | advisory: acknowledged with `input_audio_buffer.committed`; never forces a sub-cadence engine step |
 | `input_audio_buffer.clear` | see below; acknowledged with `input_audio_buffer.cleared` |
 | `input_audio_buffer.done` | the only event that triggers final-tail flush: tail, `flush`, `finish`, `release` (session leaf) |
-| `input_audio_buffer.append` with `runtime_config` `{"force_eou": "true"}` | as `append`, with `force_segment=True` on the append's last `feed` call (a `feed` with no samples when it carries no audio); any other key or value is one `error` with `invalid_config_field` naming `runtime_config`, and none of the append is fed |
+| `input_audio_buffer.append` with `runtime_config` `{"force_eou": "true"}` | as `append`, then the resampler's flushed lookahead in a `feed` call of its own with `force_segment=True`; any other key or value is one `error` with `invalid_config_field` naming `runtime_config`, and none of the append is fed |
 | open segment's changed text | `conversation.item.input_audio_transcription.delta` with the segment's `item_id`, carrying the true incremental suffix |
 | closed segment (`model` or `forced`), text not whitespace only | `conversation.item.input_audio_transcription.completed` with the segment's text, `is_last_result: false`, `usage` `{"type": "duration", "seconds": processed_samples / 16000}` and, with `recognition_config.enable_word_time_offsets`, `words_info.words[]` (`word`, `start_time` and `end_time` in milliseconds as numbers, `confidence`, `speaker_tag` 0); the next segment takes a new `item_id` |
 | terminal report after release | exactly one `completed` with `is_last_result: true`, sent even when its text is empty, then close 1000; a shutdown finalization sends the same events, then close 1001 (vehicle leaf) |
@@ -367,7 +369,7 @@ and closes segments only at `flush`.
 | Field | Disposition |
 | --- | --- |
 | all six zero or absent | the server's default (`endpointing=None`); the session chooses the window |
-| `stop_history` | accepted as a positive whole number of milliseconds (`stop_history_ms`); negative or fractional is `invalid_config_field`. The session refuses a value that is not a whole number of model frames, which the frontend answers as `invalid_config_field` naming the field |
+| `stop_history` | accepted as a positive whole number of milliseconds (`stop_history_ms`); negative, fractional or non-finite is `invalid_config_field`. The session refuses a value that is not a whole number of model frames, which the frontend answers as `invalid_config_field` naming the field |
 | `stop_threshold`, `start_history`, `start_threshold` | accepted only at the documented build defaults (0.98, 300, 0.2); otherwise `unsupported_capability` |
 | `stop_history_eou`, `stop_threshold_eou` | `unsupported_capability` when non-zero: the second pass is not served |
 

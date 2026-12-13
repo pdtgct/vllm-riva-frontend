@@ -7,9 +7,12 @@ model over scripted unit labels (``support.fake_session``).
 
 from __future__ import annotations
 
+import asyncio
+
 import grpc
 import pytest
 from riva.client.proto import riva_asr_pb2 as rasr
+from support.app import drain_plugin
 from support.fake_session import (
     UNIT_SAMPLES,
     FakeSessionFactory,
@@ -23,7 +26,14 @@ from support.riva import audio_request, config_request, recognition_config
 
 from vllm_riva_frontend.lease import EndpointingOptions
 
-from .conftest import opened, opens, serving, start_stream, until
+from .conftest import (
+    opened,
+    opens,
+    riva_options,
+    serving,
+    start_stream,
+    until,
+)
 
 AUDIO = b"\x00\x00" * 320  # 320 samples, below the pre-submit bound
 UNIT = b"\x00\x00" * UNIT_SAMPLES
@@ -271,24 +281,47 @@ async def test_finals_carry_words_and_interims_carry_none(finals):
 
 
 # @spec ING-GRPC-016
-async def test_force_eou_goes_with_the_last_feed_slice_of_its_message(finals):
+async def test_force_eou_follows_every_slice_of_its_message(finals):
     call = start_stream(finals, [config_request()])
     lease = await opened(finals, call)
     request = audio_request(UNIT + AUDIO)  # above the pre-submit bound
     request.runtime_config["force_eou"] = "true"
     call.push(request)
     call.push(audio_request(AUDIO))
-    await until(lambda: len(lease.forces) >= 2 + UNIT_SAMPLES // 1600)
+    slices = (UNIT_SAMPLES + 320 + 1599) // 1600
+    await until(lambda: len(lease.forces) >= slices + 2)
     call.half_close()
     await call.wait()
 
     call.assert_ok()
-    forces = lease.forces
-    feeds_of_message = (UNIT_SAMPLES + 320 + 1599) // 1600
-    assert forces[:feeds_of_message] == [False] * (feeds_of_message - 1) + [
-        True
-    ]
-    assert forces[feeds_of_message:] == [False]
+    # Every slice is fed without the force; the force goes in a feed of its
+    # own, which at 16 kHz carries no samples.
+    assert lease.forces[: slices + 2] == [False] * slices + [True, False]
+    assert lease.fed[slices].size == 0
+    assert sum(piece.size for piece in lease.fed[:slices]) == UNIT_SAMPLES + 320
+
+
+# @spec ING-GRPC-016, ING-FE-023
+async def test_force_eou_at_8_khz_feeds_the_resampler_lookahead(finals):
+    config = recognition_config(sample_rate_hertz=8_000)
+    call = start_stream(finals, [config_request(config)])
+    lease = await opened(finals, call)
+    request = audio_request(b"\x01\x00" * 160)  # 20 ms at 8 kHz
+    request.runtime_config["force_eou"] = "true"
+    call.push(request)
+    call.push(audio_request(b"\x01\x00" * 160))
+    await until(lambda: len(lease.forces) >= 3)
+    call.half_close()
+    await call.wait()
+
+    call.assert_ok()
+    assert lease.forces[:3] == [False, True, False]
+    # The filter's 20-sample delay is withheld from the first piece and
+    # flushed into the forced feed, so the forced segment holds all 320
+    # samples the first message resamples to.
+    assert [piece.size for piece in lease.fed[:2]] == [300, 20]
+    # The next message starts a new resampler segment.
+    assert lease.fed[2].size == 300
 
 
 # @spec ING-GRPC-016
@@ -341,3 +374,55 @@ async def test_any_other_runtime_config_is_refused(finals, rider):
     assert "runtime_config" in call.details
     assert lease.fed == []
     assert lease.names()[-2:] == ["abort", "release"]
+
+
+# ------------------------------------------------------- finalization tail
+
+
+# @spec ING-LIFE-002, ING-LIFE-017, ING-FE-010
+async def test_finals_the_tail_closes_precede_the_terminal_final(finals):
+    config = recognition_config(sample_rate_hertz=8_000)
+    call = start_stream(finals, [config_request(config)])
+    lease = await opened(finals, call)
+    lease.script(
+        "feed",
+        Return([Report(0, "we", None, 0)]),
+        # The drained resampler tail closes the segment and opens the next.
+        Return([Report(0, "we go", "model", 320), Report(1, "i", None, 320)]),
+    )
+    lease.script("flush", Return(Report(1, "it", "terminal", 340)))
+    call.push(audio_request(b"\x01\x00" * 160))
+    call.half_close()
+    await call.wait()
+
+    call.assert_ok()
+    assert lease.fed[-1].size == 20  # the resampler's lookahead
+    # The tail's interim is not sent; its final precedes the terminal one.
+    assert call.interims == ["we"]
+    assert call.finals == ["we go", "it"]
+    seconds = [r.results[0].audio_processed for r in call.final_responses]
+    assert seconds == pytest.approx([0.02, 340 / 16000])
+
+
+# @spec ING-GRPC-028, ING-LIFE-002
+async def test_shutdown_finalization_after_segment_finals(clock):
+    options = riva_options(session_idle_timeout=59)
+    async with serving(
+        clock=clock, options=options, factory=_factory(clock)
+    ) as served:
+        call = start_stream(served, [config_request()])
+        lease = await opened(served, call)
+        lease.script("feed", Return([Report(0, "we go.", "model", 320)]))
+        lease.script("flush", Return(Report(1, "it", "terminal", 640)))
+        call.push(audio_request(AUDIO))
+        await until(lambda: lease.accepted, what="feed")
+        drain = asyncio.create_task(
+            drain_plugin(served.plugin, served.state, 60.0)
+        )
+        await served.clock.advance(49.5)
+        await call.wait()
+        assert call.status == grpc.StatusCode.OK, call.details
+        assert call.finals == ["we go.", "it"]
+        assert call.responses[-1] is call.final_responses[-1]
+        await served.clock.advance(10)
+        await asyncio.wait_for(drain, 5.0)

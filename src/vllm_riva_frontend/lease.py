@@ -41,6 +41,7 @@ import asyncio
 import contextlib
 import enum
 import inspect
+import math
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any, Protocol, TypeVar, runtime_checkable
@@ -140,16 +141,17 @@ class SessionLease(Protocol):
 class SessionFactory(Protocol):
     """What the frontend uses of the model plugin's session factory.
 
-    The ``supports_*`` flags say which ``open`` options the factory takes;
-    the frontend passes an option only when its flag is true (it reads a
-    missing flag as false), so it never passes an option a factory lacks.
+    A factory may also declare ``supports_endpointing``,
+    ``supports_word_time_offsets`` and ``supports_punctuation_cleanup``,
+    which say which ``open`` options it takes. They are not protocol members,
+    because a factory may omit them: the frontend reads them only through
+    ``supports``, which takes an absent flag as false, and passes an option
+    only when its flag is true, so it never passes an option a factory
+    lacks.
     """
 
     locales: frozenset[str]
     default_locale: str | None
-    supports_endpointing: bool
-    supports_word_time_offsets: bool
-    supports_punctuation_cleanup: bool
 
     async def open(
         self,
@@ -184,35 +186,50 @@ def check_report(report: Any, *, terminal: bool = False) -> str | None:
 
     The owner reads only the attributes of ``SegmentReport``; a report that
     lacks one or carries a wrong type is a failed call. A terminal report
-    (``flush``'s) must have ``reason`` ``"terminal"``.
+    (``flush``'s) must have ``reason`` ``"terminal"``, and only it may.
     """
     generation = getattr(report, "generation", None)
-    if not isinstance(generation, int) or generation < 0:
+    if not _count(generation):
         return "a report has no generation"
     if not isinstance(getattr(report, "text", None), str):
         return "a report has no text"
     reason = getattr(report, "reason", "missing")
     if terminal and reason != "terminal":
         return "flush returned no terminal report"
+    if not terminal and reason == "terminal":
+        return "feed returned a terminal report"
     if reason is not None and reason not in CLOSED_REASONS:
         return f"a report has an unknown reason {reason!r}"
-    samples = getattr(report, "processed_samples", None)
-    if not isinstance(samples, int) or samples < 0:
+    if not _count(getattr(report, "processed_samples", None)):
         return "a report has no processed_samples"
     words = getattr(report, "words", None)
-    if words is not None:
-        if reason is None:
-            return "an open report carries words"
-        for word in words:
-            if not isinstance(getattr(word, "word", None), str):
-                return "a word has no text"
-            start = getattr(word, "start_ms", None)
-            end = getattr(word, "end_ms", None)
-            if not (isinstance(start, int) and isinstance(end, int)):
-                return "a word has no times"
-            if not isinstance(getattr(word, "confidence", None), float | int):
-                return "a word has no confidence"
+    if words is None:
+        return None
+    if reason is None:
+        return "an open report carries words"
+    if not isinstance(words, Iterable) or isinstance(words, str | bytes):
+        return "a report's words are not a sequence"
+    for word in words:
+        if not isinstance(getattr(word, "word", None), str):
+            return "a word has no text"
+        if not (
+            _count(getattr(word, "start_ms", None))
+            and _count(getattr(word, "end_ms", None))
+        ):
+            return "a word has no times"
+        confidence = getattr(word, "confidence", None)
+        if (
+            isinstance(confidence, bool)
+            or not isinstance(confidence, float | int)
+            or not math.isfinite(confidence)
+        ):
+            return "a word has no confidence"
     return None
+
+
+def _count(value: Any) -> bool:
+    """Whether ``value`` is a non-negative ``int`` (``bool`` is not one)."""
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
 # ----------------------------------------------------------------- discovery
@@ -1020,7 +1037,10 @@ class StreamOwner:
             if credited:
                 credited = False
                 self._outstanding -= count
-                self._audio_accepted()
+                # An empty forced feed carries no audio: it neither arms
+                # nor resets the audio timers.
+                if count:
+                    self._audio_accepted()
 
         extra = {"force_segment": True} if force else {}
         try:

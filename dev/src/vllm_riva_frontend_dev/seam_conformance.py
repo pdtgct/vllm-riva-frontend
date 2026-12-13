@@ -980,6 +980,16 @@ WE, GO, TO, WORK, ING, DOT, IT, IS, TIME, SPACE = (
 )
 
 
+def _require(factory: Any, option: str) -> None:
+    """Skip a test of ``option`` on a factory that does not declare it.
+
+    A factory without the flag closes segments only at ``flush`` (or gives
+    no words), so the test does not apply to it.
+    """
+    if getattr(factory, f"supports_{option}", False) is not True:
+        pytest.skip(f"the factory does not declare supports_{option}")
+
+
 async def _open_with(factory: Any, **options: Any) -> Any:
     lease = await factory.open(locale=_locale(factory), **options)
     await settle()
@@ -1013,18 +1023,20 @@ async def _end(lease: Any) -> Any:
 # @spec ING-CORE-033, ING-EOU-006
 @pytest.mark.asyncio
 async def test_factory_declares_its_session_options(seam):
+    """Each declared flag is a ``bool``; an absent one reads as false."""
     factory = seam.factory
     for flag in (
         "supports_endpointing",
         "supports_word_time_offsets",
         "supports_punctuation_cleanup",
     ):
-        assert isinstance(getattr(factory, flag), bool), flag
+        assert isinstance(getattr(factory, flag, False), bool), flag
 
 
 # @spec ING-CORE-033, ING-EOU-006, ING-LIFE-002
 @pytest.mark.asyncio
 async def test_a_model_eou_closes_the_segment_and_the_next_opens(seam):
+    _require(seam.factory, "endpointing")
     lease = await _open_with(seam.factory)
     unit = seam.unit_samples(lease)
     seam.script_unit(lease, [(WE, 0, 0.9), (GO, 1, 0.8)])
@@ -1054,6 +1066,7 @@ async def test_a_model_eou_closes_the_segment_and_the_next_opens(seam):
 # @spec ING-CORE-033, ING-EOU-006
 @pytest.mark.asyncio
 async def test_an_eou_on_an_empty_segment_closes_nothing(seam):
+    _require(seam.factory, "endpointing")
     lease = await _open_with(seam.factory)
     seam.script_unit(lease, [], eou=True)
     silent = await _feed(lease, seam.unit_samples(lease))
@@ -1075,7 +1088,7 @@ async def test_an_eou_on_an_empty_segment_closes_nothing(seam):
 @pytest.mark.asyncio
 async def test_a_forced_eou_pads_closes_and_counts_only_real_audio(seam):
     factory = seam.factory
-    assert factory.supports_endpointing
+    _require(factory, "endpointing")
     lease = await _open_with(factory)
     unit = seam.unit_samples(lease)
     frame = 16 * seam.frame_ms
@@ -1104,7 +1117,8 @@ async def test_a_forced_eou_pads_closes_and_counts_only_real_audio(seam):
 @pytest.mark.asyncio
 async def test_word_times_and_confidence_come_on_closed_reports_only(seam):
     factory = seam.factory
-    assert factory.supports_word_time_offsets
+    _require(factory, "endpointing")
+    _require(factory, "word_time_offsets")
     lease = await _open_with(factory, word_time_offsets=True)
     seam.script_unit(lease, [(WE, 0, 0.5)])
     opened = await _feed(lease, seam.unit_samples(lease))
@@ -1122,7 +1136,12 @@ async def test_word_times_and_confidence_come_on_closed_reports_only(seam):
         assert word.start_ms % d == 0 and word.end_ms % d == 0
         assert word.start_ms <= word.end_ms
         assert 0.0 < word.confidence <= 1.0
-    assert words[0].start_ms <= words[1].start_ms
+    # Words are in order and do not overlap (adjacent words may share a
+    # frame), and none ends after the real audio the report covers.
+    for previous, word in zip(words, words[1:], strict=False):
+        assert previous.start_ms <= word.start_ms
+        assert previous.end_ms <= word.start_ms
+    assert words[-1].end_ms <= report.processed_samples * 1000 // 16000
     # The mark takes its word's frame; the word's value is the labels' mean.
     assert words[1].start_ms == words[1].end_ms
     assert words[0].confidence == pytest.approx(0.5, abs=1e-6)
@@ -1135,6 +1154,7 @@ async def test_word_times_and_confidence_come_on_closed_reports_only(seam):
 # @spec ING-CORE-033, ING-EOU-006
 @pytest.mark.asyncio
 async def test_a_report_whose_values_do_not_align_fails_the_lease(seam):
+    _require(seam.factory, "endpointing")
     lease = await _open_with(seam.factory)
     seam.script_misaligned_unit(lease)
     with pytest.raises(BaseException) as info:

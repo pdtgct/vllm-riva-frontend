@@ -1254,9 +1254,10 @@ class RealtimeAdapter:
         Every slice of an already-read append is fed, also once the
         shutdown trigger is observed, before shutdown finalization.
         ``runtime_config`` ``{"force_eou": "true"}`` forces an
-        end-of-utterance with the append's last ``feed`` slice (or an empty
-        ``feed`` when the append decodes to no sample); a factory without
-        endpointing ignores it, so it is not passed. Any other key or value
+        end-of-utterance with a ``feed`` of its own after the append's
+        audio, carrying the resampler's flushed lookahead (no samples at
+        16 kHz); a factory without endpointing ignores it, so it is not
+        passed. Any other key or value
         is an ``invalid_config_field`` error that feeds none of the append.
         """
         force, refused = utterances.force_eou(
@@ -1289,11 +1290,12 @@ class RealtimeAdapter:
         if audio is None or (not data and not force):
             return
         bound = int(self._plugin.config.pre_submit_max_samples)
-        for piece, last in surfaces.with_last(
-            audio.decode(data, max_samples=bound), force=force
-        ):
+        for piece in audio.decode(data, max_samples=bound):
+            reports = await self._call(owner.feed(piece))
+            await self._project(reports, interims=True)
+        if force:
             reports = await self._call(
-                owner.feed(piece, force_segment=force and last)
+                owner.feed(audio.end_segment(), force_segment=True)
             )
             await self._project(reports, interims=True)
 

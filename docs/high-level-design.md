@@ -148,10 +148,13 @@ owners from the moment core sets it, before or without a `drain` call.
   the frontend's only engine-capability check.
 - **Protocol** (as published by the model plugin's session design; its `open` signature is owed
   there, see Constraints): the factory exposes `locales`, `default_locale` (possibly `None`),
-  `open(*, locale)`,
+  optionally `supports_endpointing`, `supports_word_time_offsets` and
+  `supports_punctuation_cleanup`, `open(*, locale, endpointing=None, word_time_offsets=False,
+  punctuation_cleanup=False)` (the frontend passes an option only when its flag is true),
   `drain(deadline) -> list` of retained task faults (absolute `time.monotonic()` deadline) and
-  `teardown_all() -> set` of tasks; a lease exposes `feed`, `update_locale` (returns `None`), `flush`
-  (returns the final transcript), `finish`, `abort`, `release` and synchronous `teardown`.
+  `teardown_all() -> set` of tasks; a lease exposes `feed` (returns segment reports), `update_locale`
+  (returns `None`), `flush` (returns the terminal segment report), `finish`, `abort`, `release` and
+  synchronous `teardown`.
 - **Cadence.** The cadence (the duration of audio the model processes per step) belongs to the
   model plugin, which runs every session and every complete file at the lookahead the server was
   started with, as a deployed Riva pipeline fixes its own. The frontend neither names nor reads a
@@ -324,8 +327,9 @@ owners from the moment core sets it, before or without a `drain` call.
   through `drain`, and owning each session through its generation task until that task ends, with
   no retirement wait apart from it. The model plugin's session specification states them, and the
   seam conformance suite's run against its real factory is the acceptance gate.
-- **Model-plugin counterpart for `open(*, locale)`.** The frontend requires three things of the
-  model plugin: a factory `open` that takes only the locale; the checkpoint's default lookahead
+- **Model-plugin counterpart for `open`.** The frontend requires three things of the model
+  plugin: a factory `open` that takes the locale and no cadence, and only the options its
+  `supports_*` flags declare; the checkpoint's default lookahead
   when no `num_lookahead_tokens` override is given; and one lookahead for every session and for
   core's file path for the server's lifetime. The model plugin specifies and verifies the last
   before ING-FILE-056 is accepted. A model plugin that requires `num_lookahead_tokens` fails

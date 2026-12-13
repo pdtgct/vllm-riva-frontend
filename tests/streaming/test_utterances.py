@@ -62,6 +62,18 @@ def test_every_refused_endpointing_field_is_named():
     }
 
 
+# @spec ING-EOU-008
+@pytest.mark.parametrize("value", [-80, 80.5, float("inf"), float("nan")])
+def test_a_stop_history_that_is_not_a_whole_number_is_invalid(value):
+    options, refused = utterances.resolve_endpointing(
+        {"stop_history": value}, supported=True, section="endpointing_config"
+    )
+    assert options is None
+    assert [(e.code, e.fields) for e in refused] == [
+        ("invalid_config_field", ("stop_history",))
+    ]
+
+
 # @spec ING-GRPC-016, ING-NIMWS-023
 @pytest.mark.parametrize(
     ("rider", "force", "refused"),
@@ -178,7 +190,42 @@ def test_the_terminal_is_a_final_when_nothing_else_was():
             "a word has no times",
         ),
         ("a transcript", True, "a report has no generation"),
+        (
+            Report(0, "a", "terminal", 0),
+            False,
+            "feed returned a terminal report",
+        ),
+        (Report(True, "a", None, 0), False, "a report has no generation"),
+        (
+            Report(0, "a", "model", 0, words=7),  # type: ignore[arg-type]
+            False,
+            "a report's words are not a sequence",
+        ),
+        (
+            Report(0, "a", "model", 0, words=(Word("a", 0, 0, float("nan")),)),
+            False,
+            "a word has no confidence",
+        ),
     ],
 )
 def test_check_report_names_what_is_wrong(report, terminal, problem):
     assert check_report(report, terminal=terminal) == problem
+
+
+# @spec ING-EOU-008
+@pytest.mark.parametrize(
+    ("named", "field"),
+    [
+        ("stop_history_ms", "stop_history"),
+        ("stop_history", "stop_history"),
+        ("early_stop_threshold", "stop_threshold_eou"),
+        ("something_else", "endpointing_config"),
+        (None, "endpointing_config"),
+    ],
+)
+def test_a_refused_endpointing_option_is_named_by_its_dialect_field(
+    named, field
+):
+    from vllm_riva_frontend import errors
+
+    assert errors.endpointing_field(named) == field

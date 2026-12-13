@@ -142,6 +142,7 @@ def validate_recognition_config(
     default_locale: str | None,
     supports_endpointing: bool = False,
     supports_word_time_offsets: bool = False,
+    streaming: bool = True,
 ) -> list[errors.FrontendError]:
     """Every rejection of one ``RecognitionConfig``, each naming its field.
 
@@ -240,6 +241,11 @@ def validate_recognition_config(
         endpointing_values(config.endpointing_config),
         supported=supports_endpointing,
         section="endpointing_config",
+        **(
+            {}
+            if streaming
+            else {"unsupported": "endpointing applies to streams only"}
+        ),
     )
     rejections.extend(refused)
     return rejections
@@ -805,13 +811,14 @@ class _RivaStream:
             sample_rate_hz=config.sample_rate_hertz,
         )
 
-    # @spec ING-CORE-019, ING-LIFE-065, ING-GRPC-016
+    # @spec ING-CORE-019, ING-LIFE-065, ING-GRPC-016, ING-FE-023
     async def _audio(self, data: bytes, *, force: bool = False) -> None:
         """Decode one message in bounded slices and feed each in turn.
 
-        A forced end-of-utterance goes with the message's last ``feed``
-        slice, or with an empty ``feed`` when the message decodes to no
-        sample; a factory without endpointing ignores it, so it is not
+        A forced end-of-utterance follows the message's audio as a ``feed``
+        of its own carrying the resampler's flushed lookahead (no samples
+        at 16 kHz), so the forced segment holds every sample the client
+        sent; a factory without endpointing ignores it, so it is not
         passed. Reads stay paused while a slice is fed. A message already
         read and validated when the shutdown trigger arrives is fed to its
         end, each slice under its bound clipped to ``D``; the next read then
@@ -832,11 +839,12 @@ class _RivaStream:
         if audio is None or (not data and not force):
             return
         bound = int(self._config.pre_submit_max_samples)
-        for piece, last in surfaces.with_last(
-            audio.decode(data, max_samples=bound), force=force
-        ):
+        for piece in audio.decode(data, max_samples=bound):
+            reports = await self._call(owner.feed(piece))
+            await self._send(reports, interims=True)
+        if force:
             reports = await self._call(
-                owner.feed(piece, force_segment=force and last)
+                owner.feed(audio.end_segment(), force_segment=True)
             )
             await self._send(reports, interims=True)
 
@@ -1115,6 +1123,7 @@ class RivaServicer(rasr_grpc.RivaSpeechRecognitionServicer):  # type: ignore[mis
             served_model=plugin.served_model,
             locales=frozenset(factory.locales),
             default_locale=factory.default_locale,
+            streaming=False,
         )
         if rejections:
             raise _primary(rejections)

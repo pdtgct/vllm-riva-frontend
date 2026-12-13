@@ -23,12 +23,7 @@ from .lease import EndpointingOptions, supports
 #: use the protocol's names), with the ``EndpointingOptions`` attribute each
 #: sets.
 ENDPOINTING_FIELDS: Mapping[str, str] = {
-    "start_history": "start_history_ms",
-    "start_threshold": "start_threshold",
-    "stop_history": "stop_history_ms",
-    "stop_threshold": "stop_threshold",
-    "stop_history_eou": "early_stop_history_ms",
-    "stop_threshold_eou": "early_stop_threshold",
+    field: option for option, field in errors.ENDPOINTING_OPTION_FIELDS.items()
 }
 
 #: Fields accepted only at the documented build default, with that default.
@@ -50,7 +45,13 @@ def _rejection(code: str, name: str, detail: str) -> errors.FrontendError:
 
 # @spec ING-EOU-008, ING-GRPC-023, ING-NIMWS-022
 def resolve_endpointing(
-    values: Mapping[str, Any], *, supported: bool, section: str
+    values: Mapping[str, Any],
+    *,
+    supported: bool,
+    section: str,
+    unsupported: str = (
+        "end-of-utterance endpointing is not supported for this model"
+    ),
 ) -> tuple[EndpointingOptions | None, list[errors.FrontendError]]:
     """The options of one ``endpointing_config``, or its field rejections.
 
@@ -74,7 +75,7 @@ def resolve_endpointing(
             _rejection(
                 "unsupported_capability",
                 section,
-                "end-of-utterance endpointing is not supported for this model",
+                unsupported,
             )
         ]
     found: list[errors.FrontendError] = []
@@ -100,7 +101,9 @@ def resolve_endpointing(
                 )
             )
     stop = present.get("stop_history")
-    if stop is not None and (stop < 0 or float(stop) != int(stop)):
+    if stop is not None and (
+        not math.isfinite(stop) or stop < 0 or float(stop) != int(stop)
+    ):
         found.append(
             _rejection(
                 "invalid_config_field",
@@ -244,8 +247,7 @@ class SegmentProjection:
     whitespace only is a ``Final``; an empty one sends nothing. The terminal
     report is a ``Final`` when its text is not whitespace only, or when
     ``always_last`` is set (Realtime), or when the stream has sent no final
-    yet (gRPC). ``finals`` counts the finals projected so far; a surface
-    numbers its item IDs by it.
+    yet (gRPC). ``finals`` counts the finals projected so far.
     """
 
     always_last: bool = False

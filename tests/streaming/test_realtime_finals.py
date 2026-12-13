@@ -7,9 +7,12 @@ session option, as the model plugin's does.
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import json
 
 import pytest
+from support.app import drain_plugin
 from support.fake_session import (
     UNIT_SAMPLES,
     FakeSessionFactory,
@@ -30,7 +33,7 @@ from support.realtime import (
 
 from vllm_riva_frontend.lease import EndpointingOptions
 
-from .conftest import opens, served_lease, serving
+from .conftest import opens, riva_options, served_lease, serving, until
 
 AUDIO = b"\x00\x00" * 320  # 320 samples
 UNIT = b"\x00\x00" * UNIT_SAMPLES
@@ -125,6 +128,27 @@ async def test_unsupported_endpointing_values_leave_the_session_unconfigured(
         "stop_history_eou",
     }
     assert {error_code(first), error_code(second)} == {"unsupported_capability"}
+    assert opens(finals) == []
+    await client.update(default_session())
+    assert (await client.next())["type"] == "transcription_session.updated"
+
+
+# @spec ING-NIMWS-022, ING-EOU-008
+async def test_an_overflowing_stop_history_is_a_field_rejection(finals):
+    client = RealtimeClient(finals.app, finals.clock)
+    assert await client.connect()
+    await client.next()
+    session = default_session()
+    session["endpointing_config"] = {"stop_history": 0}
+    text = json.dumps(
+        {"type": "transcription_session.update", "session": session}
+    )
+    await client.send_text(
+        text.replace('"stop_history": 0', '"stop_history": 1e309')
+    )
+    event = await client.next()
+    assert error_code(event) == "invalid_config_field"
+    assert error_fields(event) == ["stop_history"]
     assert opens(finals) == []
     await client.update(default_session())
     assert (await client.next())["type"] == "transcription_session.updated"
@@ -237,7 +261,7 @@ async def test_completed_events_carry_words_info_when_asked(finals):
 
 
 # @spec ING-NIMWS-023
-async def test_force_eou_on_append_forces_the_last_feed_slice(finals):
+async def test_force_eou_on_append_forces_a_feed_after_its_audio(finals):
     client = await _client(finals)
     lease = served_lease(finals)
     lease.script_unit([("▁we", 0, 0.9)])
@@ -248,6 +272,7 @@ async def test_force_eou_on_append_forces_the_last_feed_slice(finals):
     await client.send(DONE)
     await client.outcome()
     assert lease.forces[-1] is True
+    assert lease.fed[-1].size == 0  # the forced feed (16 kHz: no lookahead)
     completed = client.of_type(COMPLETED)
     assert [(c["transcript"], c["is_last_result"]) for c in completed] == [
         ("we", False),
@@ -285,3 +310,113 @@ async def test_a_runtime_config_that_is_not_strings_is_an_invalid_event(finals):
     await client.outcome()
     assert error_code(client.terminal) == "invalid_event"
     assert client.close_code == 1008
+
+
+# @spec ING-LIFE-002, ING-NIMWS-023, ING-FE-010
+async def test_finals_the_tail_closes_precede_the_last_result(finals):
+    session = default_session()
+    session["input_audio_params"] = {"sample_rate_hz": 8_000, "num_channels": 1}
+    client = await _client(finals, session)
+    lease = served_lease(finals)
+    lease.script(
+        "feed",
+        Return([Report(0, "we", None, 0)]),
+        Return([Report(0, "we go", "model", 320), Report(1, "i", None, 320)]),
+    )
+    lease.script("flush", Return(Report(1, "it", "terminal", 340)))
+    await client.send(_append(b"\x01\x00" * 160))
+    await client.send(DONE)
+    await client.outcome()
+
+    assert lease.fed[-1].size == 20  # the resampler's lookahead
+    assert [e["delta"] for e in client.of_type(DELTA)] == ["we"]
+    completed = client.of_type(COMPLETED)
+    assert [(c["transcript"], c["is_last_result"]) for c in completed] == [
+        ("we go", False),
+        ("it", True),
+    ]
+    assert completed[0]["item_id"] != completed[1]["item_id"]
+
+
+# @spec ING-NIMWS-023
+async def test_an_empty_forced_report_keeps_the_item(finals):
+    client = await _client(finals)
+    lease = served_lease(finals)
+    lease.script(
+        "feed",
+        Return([Report(0, "", "forced", 320)]),
+        Return([Report(1, "it", None, 640)]),
+    )
+    lease.script("flush", Return(Report(1, "it", "terminal", 640)))
+    await client.send(_append(AUDIO, force_eou="true"))
+    await client.send(_append(AUDIO))
+    await client.send(DONE)
+    await client.outcome()
+
+    completed = client.of_type(COMPLETED)
+    assert [(c["transcript"], c["is_last_result"]) for c in completed] == [
+        ("it", True)
+    ]
+    items = {e["item_id"] for e in (*client.of_type(DELTA), *completed)}
+    assert len(items) == 1
+
+
+# @spec ING-NIMWS-023
+async def test_two_forced_appends_in_a_row_each_force(finals):
+    client = await _client(finals)
+    lease = served_lease(finals)
+    await client.send(_append(AUDIO, force_eou="true"))
+    await client.send(_append(AUDIO, force_eou="true"))
+    await client.send(DONE)
+    await client.outcome()
+    assert lease.forces == [False, True, False, True]
+
+
+# @spec ING-NIMWS-023
+async def test_force_eou_without_endpointing_is_not_passed(clock):
+    factory = FakeSessionFactory(final_text="", clock=clock)
+    async with serving(clock=clock, factory=factory) as served:
+        client = await _client(served)
+        lease = served_lease(served)
+        await client.send(_append(AUDIO, force_eou="true"))
+        await client.send(DONE)
+        await client.outcome()
+        assert lease.forces == [False]
+        assert client.of_type("error") == []
+
+
+# @spec ING-NIMWS-022
+async def test_a_later_word_offsets_change_is_rejected(finals):
+    client = await _client(finals)
+    await client.update(_words(enable_word_time_offsets=True))
+    event = await client.next()
+    assert error_code(event) == "config_change_rejected"
+    assert opens(finals) and len(opens(finals)) == 1
+
+
+# @spec ING-NIMWS-017, ING-LIFE-002
+async def test_shutdown_finalization_after_segment_finals(clock):
+    factory = FakeSessionFactory(
+        final_text="", clock=clock, supports_endpointing=True
+    )
+    options = riva_options(session_idle_timeout=59)
+    async with serving(clock=clock, factory=factory, options=options) as served:
+        client = await _client(served)
+        lease = served_lease(served)
+        lease.script("feed", Return([Report(0, "we go.", "model", 320)]))
+        lease.script("flush", Return(Report(1, "it", "terminal", 640)))
+        await client.send(_append(AUDIO))
+        await until(lambda: lease.accepted, what="feed")
+        drain = asyncio.create_task(
+            drain_plugin(served.plugin, served.state, 60.0)
+        )
+        await served.clock.advance(49.5)
+        before = await client.assert_closes(1001)
+        completed = [e for e in before if e["type"] == COMPLETED]
+        assert [(c["transcript"], c["is_last_result"]) for c in completed] == [
+            ("we go.", False),
+            ("it", True),
+        ]
+        assert before[-1] is completed[-1]
+        await served.clock.advance(10)
+        await asyncio.wait_for(drain, 5.0)

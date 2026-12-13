@@ -37,6 +37,13 @@ FACTORY_MEMBERS = frozenset(
         "teardown_all",
     }
 )
+OPTIONAL_FLAGS = frozenset(
+    {
+        "supports_endpointing",
+        "supports_word_time_offsets",
+        "supports_punctuation_cleanup",
+    }
+)
 #: The lease members the frontend uses: ``teardown()`` is not one of them.
 LEASE_MEMBERS = frozenset(
     {"feed", "update_locale", "flush", "finish", "abort", "release"}
@@ -104,7 +111,9 @@ def test_the_package_imports_no_model_plugin_and_catches_none_of_its_classes():
 def test_frontend_uses_only_the_structural_protocol_without_teardown():
     from vllm_riva_frontend.lease import SessionFactory, SessionLease
 
-    assert _members(SessionFactory) == set(FACTORY_MEMBERS)
+    # The ``supports_*`` flags are optional, read only through
+    # ``lease.supports``: a factory without them still matches the protocol.
+    assert _members(SessionFactory) == set(FACTORY_MEMBERS) - OPTIONAL_FLAGS
     assert _members(SessionLease) == set(LEASE_MEMBERS)
     assert "teardown" not in _members(SessionLease)
     update = inspect.signature(SessionLease.update_locale)
