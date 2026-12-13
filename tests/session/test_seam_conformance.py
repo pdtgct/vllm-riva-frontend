@@ -13,4 +13,10 @@ from vllm_riva_frontend_dev.seam_conformance import *  # noqa: F403
 
 @pytest.fixture
 def seam(fake_seam):
+    # The suite's segment-report cases open streams with every session
+    # option, as the model plugin's factory serves them.
+    factory = fake_seam.factory
+    factory.supports_endpointing = True
+    factory.supports_word_time_offsets = True
+    factory.supports_punctuation_cleanup = True
     return fake_seam

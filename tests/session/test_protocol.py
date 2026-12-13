@@ -29,6 +29,9 @@ FACTORY_MEMBERS = frozenset(
     {
         "locales",
         "default_locale",
+        "supports_endpointing",
+        "supports_word_time_offsets",
+        "supports_punctuation_cleanup",
         "open",
         "drain",
         "teardown_all",
@@ -108,11 +111,24 @@ def test_frontend_uses_only_the_structural_protocol_without_teardown():
     assert update.return_annotation in (None, "None", type(None))
     feed = inspect.signature(SessionLease.feed)
     assert feed.parameters["on_accepted"].kind is inspect.Parameter.KEYWORD_ONLY
-    # ``open`` takes the locale and nothing else: not even an optional
-    # cadence.
+    assert feed.parameters["force_segment"].kind is (
+        inspect.Parameter.KEYWORD_ONLY
+    )
+    assert feed.parameters["force_segment"].default is False
+    # ``open`` takes the locale and the session options of the utterance
+    # design, each keyword-only and optional: never a cadence.
     opener = inspect.signature(SessionFactory.open)
-    assert list(opener.parameters) == ["self", "locale"]
-    assert opener.parameters["locale"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert list(opener.parameters) == [
+        "self",
+        "locale",
+        "endpointing",
+        "word_time_offsets",
+        "punctuation_cleanup",
+    ]
+    for name, parameter in opener.parameters.items():
+        if name != "self":
+            assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
+    assert opener.parameters["locale"].default is inspect.Parameter.empty
 
 
 # @spec ING-CORE-033
@@ -183,9 +199,10 @@ def test_the_stream_owner_takes_no_provider_batcher_or_cadence_argument():
     }
     for parameter in parameters.values():
         assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
-    # A stream opens with its locale only.
+    # A stream opens with its locale and the resolved session options only.
     opener = inspect.signature(StreamOwner.open).parameters
-    assert list(opener) == ["self", "locale"]
+    assert list(opener) == ["self", "locale", "options"]
+    assert opener["options"].kind is inspect.Parameter.VAR_KEYWORD
 
 
 # ----------------------------------------------------------------- runtime
@@ -240,7 +257,7 @@ class TestOnlyProtocolMembers:
         assert feeds
         for call in feeds:
             assert len(call.args) == 1
-            assert set(call.kwargs) == {"on_accepted"}
+            assert set(call.kwargs) <= {"on_accepted", "force_segment"}
             assert callable(call.kwargs["on_accepted"])
         update = [c for c in factory.calls if c.name == "update_locale"]
         for call in update:

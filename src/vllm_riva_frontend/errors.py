@@ -362,7 +362,7 @@ def _failed(reason: str) -> FrontendError:
 
 
 # @spec ING-ERR-008, ING-ERR-013, ING-ERR-014, ING-ERR-010, ING-ERR-035
-# @spec ING-ADM-008, ING-ERR-005, ING-ERR-018, ING-ERR-024
+# @spec ING-ADM-008, ING-ERR-005, ING-ERR-018, ING-ERR-024, ING-GRPC-023
 def project_seam_error(
     exc: BaseException, *, call: str | None = None
 ) -> FrontendError:
@@ -380,6 +380,15 @@ def project_seam_error(
         if reason == "engine_dead":
             return FrontendError("service_unavailable", "the engine is dead")
         return FrontendError("internal", f"release failed: {reason}")
+    if session_error == "refused" and reason == "endpointing":
+        # The session refused an end-of-utterance option it cannot serve;
+        # it names the dialect field.
+        name = getattr(exc, "field", None)
+        return FrontendError(
+            "invalid_config_field",
+            f"{name or 'endpointing_config'}: {exc}",
+            fields=(name if isinstance(name, str) else "endpointing_config",),
+        )
     if session_error == "refused":
         return _refused(reason)
     if session_error == "failed":

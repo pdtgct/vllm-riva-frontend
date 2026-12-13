@@ -98,8 +98,15 @@ name; the file route validates `model` as core's route does.
 
 The streaming and `Recognize` surfaces accept mono PCM16 at 8 or 16 kHz and mono G.711 μ-law and
 A-law at 8 kHz; 8 kHz input is resampled to 16 kHz with a pinned resampler whose identifier
-`/plugins/riva/v1/metadata` reports. Other formats, translation, diarization, word boosting, word offsets,
-endpointing and multi-utterance session reuse are refused explicitly, naming the field.
+`/plugins/riva/v1/metadata` reports. Other formats, translation, diarization and word boosting are
+refused explicitly, naming the field.
+
+Streams carry one final per utterance when the model plugin's session factory serves endpointing:
+`endpointing_config.stop_history` sets the end-of-utterance window (the other fields are accepted
+only at their documented defaults), `runtime_config` `{"force_eou": "true"}` on an audio message
+or Realtime `append` closes the utterance at once, and `enable_word_time_offsets` adds word times
+and confidences to each final. A factory that does not serve an option refuses it, naming the
+field.
 
 `enable_automatic_punctuation` and `verbatim_transcripts` (`enable_verbatim_transcripts` in the
 Realtime dialect) are accepted under either value and do not change the output: punctuation and

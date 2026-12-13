@@ -736,9 +736,7 @@ async def test_zero_drain_timeout_logs_that_no_drain_will_run(
         clock, factories={"nemotron": fake_factory.constructor}
     )
     engine = helpers.engine_with()  # vllm_config.shutdown_timeout = 60
-    app = helpers.build(
-        plugin, args=make_args(endpoint_plugin_drain_timeout=0)
-    )
+    app = helpers.build(plugin, args=make_args(endpoint_plugin_drain_timeout=0))
     state = helpers.prepare_state(app, engine)
     with caplog.at_level(logging.WARNING):
         await helpers.run_init(app, engine, state)
@@ -763,9 +761,7 @@ async def test_both_zero_logs_one_warning_naming_the_shutdown_timeout(
         clock, factories={"nemotron": fake_factory.constructor}
     )
     engine = helpers.engine_with(shutdown_timeout=0.0)
-    app = helpers.build(
-        plugin, args=make_args(endpoint_plugin_drain_timeout=0)
-    )
+    app = helpers.build(plugin, args=make_args(endpoint_plugin_drain_timeout=0))
     state = helpers.prepare_state(app, engine)
     with caplog.at_level(logging.WARNING):
         await helpers.run_init(app, engine, state)

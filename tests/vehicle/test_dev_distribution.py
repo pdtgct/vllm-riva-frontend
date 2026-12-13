@@ -34,7 +34,17 @@ CHECK_SCRIPT = PROJECT_ROOT / "scripts" / "check_dev_wheels.py"
 
 #: What the development package exports (ING-CORE-036).
 EXPORTS = frozenset(
-    {"Return", "Raise", "Block", "SeamError", "refused", "failed", "settle"}
+    {
+        "Return",
+        "Raise",
+        "Block",
+        "SeamError",
+        "refused",
+        "failed",
+        "settle",
+        "Report",
+        "Word",
+    }
 )
 #: Import names the frontend distribution never imports.
 TEST_ONLY_IMPORTS = frozenset(

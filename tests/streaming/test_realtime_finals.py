@@ -1,0 +1,287 @@
+"""Realtime utterance finals: segments, ``words_info``, ``force_eou``.
+
+The route is the Riva Realtime WebSocket ``/plugins/riva/v1/realtime``,
+which follows the NIM Realtime reference; the fake factory declares every
+session option, as the model plugin's does.
+"""
+
+from __future__ import annotations
+
+import base64
+
+import pytest
+from support.fake_session import (
+    UNIT_SAMPLES,
+    FakeSessionFactory,
+    Raise,
+    Report,
+    Return,
+    Word,
+    refused,
+)
+from support.realtime import (
+    COMPLETED,
+    DELTA,
+    RealtimeClient,
+    default_session,
+    error_code,
+    error_fields,
+)
+
+from vllm_riva_frontend.lease import EndpointingOptions
+
+from .conftest import opens, served_lease, serving
+
+AUDIO = b"\x00\x00" * 320  # 320 samples
+UNIT = b"\x00\x00" * UNIT_SAMPLES
+DONE = {"type": "input_audio_buffer.done"}
+ERROR = "error"
+
+
+@pytest.fixture
+async def finals(clock):
+    factory = FakeSessionFactory(
+        final_text="",
+        clock=clock,
+        supports_endpointing=True,
+        supports_word_time_offsets=True,
+        supports_punctuation_cleanup=True,
+    )
+    async with serving(clock=clock, factory=factory) as result:
+        yield result
+
+
+def _append(data: bytes, **runtime_config: str) -> dict:
+    event = {
+        "type": "input_audio_buffer.append",
+        "audio": base64.b64encode(data).decode(),
+    }
+    if runtime_config:
+        event["runtime_config"] = runtime_config
+    return event
+
+
+async def _client(served, session=None) -> RealtimeClient:
+    client = RealtimeClient(served.app, served.clock)
+    await client.open_session(session)
+    return client
+
+
+def _words(**recognition) -> dict:
+    session = default_session()
+    session["recognition_config"].update(recognition)
+    return session
+
+
+# @spec ING-NIMWS-022, ING-EOU-007
+async def test_the_first_update_opens_with_the_session_options(finals):
+    session = _words(enable_word_time_offsets=True)
+    session["endpointing_config"] = {
+        "stop_history": 800,
+        "stop_threshold": 0.98,
+    }
+    client = await _client(finals, session)
+    updated = client.of_type("transcription_session.updated")[0]["session"]
+    assert updated["endpointing_config"] == {
+        "stop_history": 800,
+        "stop_threshold": 0.98,
+    }
+    assert updated["recognition_config"]["enable_word_time_offsets"] is True
+    assert opens(finals) == [
+        {
+            "locale": "en-US",
+            "endpointing": EndpointingOptions(
+                stop_history_ms=800, stop_threshold=0.98
+            ),
+            "word_time_offsets": True,
+            "punctuation_cleanup": True,
+        }
+    ]
+    # A later change of the end-of-utterance options is refused.
+    changed = _words(enable_word_time_offsets=True)
+    changed["endpointing_config"] = {"stop_history": 1600}
+    await client.update(changed)
+    event = await client.next()
+    assert error_code(event) == "config_change_rejected"
+    assert error_fields(event) == ["endpointing_config"]
+
+
+# @spec ING-NIMWS-022
+async def test_unsupported_endpointing_values_leave_the_session_unconfigured(
+    finals,
+):
+    client = RealtimeClient(finals.app, finals.clock)
+    assert await client.connect()
+    await client.next()
+    session = default_session()
+    session["endpointing_config"] = {
+        "stop_threshold": 0.5,
+        "stop_history_eou": 1,
+    }
+    await client.update(session)
+    first, second = await client.next(), await client.next()
+    assert {error_fields(first)[0], error_fields(second)[0]} == {
+        "stop_threshold",
+        "stop_history_eou",
+    }
+    assert {error_code(first), error_code(second)} == {"unsupported_capability"}
+    assert opens(finals) == []
+    await client.update(default_session())
+    assert (await client.next())["type"] == "transcription_session.updated"
+
+
+# @spec ING-NIMWS-022, ING-ERR-063
+async def test_an_endpointing_refusal_of_open_can_be_corrected(finals):
+    error = refused("endpointing", "not a whole frame count")
+    error.field = "stop_history"
+    finals.factory.script("open", Raise(error))
+    client = RealtimeClient(finals.app, finals.clock)
+    assert await client.connect()
+    await client.next()
+    session = default_session()
+    session["endpointing_config"] = {"stop_history": 100}
+    await client.update(session)
+    event = await client.next()
+    assert error_code(event) == "invalid_config_field"
+    assert error_fields(event) == ["stop_history"]
+    session["endpointing_config"] = {"stop_history": 160}
+    await client.update(session)
+    assert (await client.next())["type"] == "transcription_session.updated"
+
+
+# @spec ING-NIMWS-023, ING-LIFE-002
+async def test_each_segment_is_one_item_with_deltas_then_one_completed(finals):
+    client = await _client(finals)
+    lease = served_lease(finals)
+    lease.script(
+        "feed",
+        Return(
+            [
+                Report(0, "we go", None, 0),
+                Report(0, "we go.", "model", 5120),
+                Report(1, "it", None, 5120),
+            ]
+        ),
+    )
+    lease.script("flush", Return(Report(1, "it is", "terminal", 6400)))
+    await client.send(_append(AUDIO))
+    await client.send(DONE)
+    events = await client.outcome()
+
+    assert client.close_code == 1000
+    kinds = [e["type"] for e in events if e["type"] in (DELTA, COMPLETED)]
+    assert kinds == [DELTA, COMPLETED, DELTA, COMPLETED]
+    deltas = client.of_type(DELTA)
+    completed = client.of_type(COMPLETED)
+    assert [d["delta"] for d in deltas] == ["we go", "it"]
+    assert [c["transcript"] for c in completed] == ["we go.", "it is"]
+    assert [c["is_last_result"] for c in completed] == [False, True]
+    assert [c["usage"] for c in completed] == [
+        {"type": "duration", "seconds": 5120 / 16000},
+        {"type": "duration", "seconds": 6400 / 16000},
+    ]
+    assert deltas[0]["item_id"] == completed[0]["item_id"]
+    assert deltas[1]["item_id"] == completed[1]["item_id"]
+    assert completed[0]["item_id"] != completed[1]["item_id"]
+    assert all("words_info" not in c for c in completed)
+
+
+# @spec ING-NIMWS-023, ING-LIFE-002
+async def test_the_last_result_is_sent_even_when_empty(finals):
+    client = await _client(finals)
+    lease = served_lease(finals)
+    lease.script("feed", Return([Report(0, "hi.", "model", 5120)]))
+    lease.script("flush", Return(Report(1, "", "terminal", 5120)))
+    await client.send(_append(AUDIO))
+    await client.send(DONE)
+    await client.outcome()
+    completed = client.of_type(COMPLETED)
+    assert [(c["transcript"], c["is_last_result"]) for c in completed] == [
+        ("hi.", False),
+        ("", True),
+    ]
+
+
+# @spec ING-NIMWS-023
+async def test_completed_events_carry_words_info_when_asked(finals):
+    client = await _client(finals, _words(enable_word_time_offsets=True))
+    lease = served_lease(finals)
+    words = (Word("we", 0, 80, 0.5), Word("go.", 160, 160, 0.875))
+    lease.script(
+        "feed", Return([Report(0, "we go.", "model", 5120, words=words)])
+    )
+    lease.script("flush", Return(Report(1, "", "terminal", 5120, words=())))
+    await client.send(_append(AUDIO))
+    await client.send(DONE)
+    await client.outcome()
+    first, last = client.of_type(COMPLETED)
+    assert first["words_info"] == {
+        "words": [
+            {
+                "word": "we",
+                "start_time": 0.0,
+                "end_time": 80.0,
+                "confidence": 0.5,
+                "speaker_tag": 0,
+            },
+            {
+                "word": "go.",
+                "start_time": 160.0,
+                "end_time": 160.0,
+                "confidence": 0.875,
+                "speaker_tag": 0,
+            },
+        ]
+    }
+    assert last["words_info"] == {"words": []}
+
+
+# @spec ING-NIMWS-023
+async def test_force_eou_on_append_forces_the_last_feed_slice(finals):
+    client = await _client(finals)
+    lease = served_lease(finals)
+    lease.script_unit([("▁we", 0, 0.9)])
+    await client.send(_append(UNIT[:-640]))
+    await client.send(_append(b"", force_eou="true"))
+    await client.send({"type": "input_audio_buffer.commit"})
+    await client.until_type(COMPLETED)
+    await client.send(DONE)
+    await client.outcome()
+    assert lease.forces[-1] is True
+    completed = client.of_type(COMPLETED)
+    assert [(c["transcript"], c["is_last_result"]) for c in completed] == [
+        ("we", False),
+        ("", True),
+    ]
+    assert completed[0]["usage"]["seconds"] == pytest.approx(
+        (UNIT_SAMPLES - 320) / 16000
+    )
+    assert client.of_type("input_audio_buffer.committed")
+
+
+# @spec ING-NIMWS-023
+async def test_another_runtime_config_is_an_error_and_feeds_nothing(finals):
+    client = await _client(finals)
+    lease = served_lease(finals)
+    await client.send(_append(AUDIO, force_eou="yes"))
+    event = await client.next()
+    assert event["type"] == ERROR
+    assert error_code(event) == "invalid_config_field"
+    assert error_fields(event) == ["runtime_config"]
+    assert lease.fed == []
+    await client.send(_append(AUDIO))
+    await client.send(DONE)
+    await client.outcome()
+    assert client.close_code == 1000
+    assert len(lease.fed) == 1
+
+
+# @spec ING-NIMWS-023
+async def test_a_runtime_config_that_is_not_strings_is_an_invalid_event(finals):
+    client = await _client(finals)
+    event = _append(AUDIO)
+    event["runtime_config"] = {"force_eou": True}
+    await client.send(event)
+    await client.outcome()
+    assert error_code(client.terminal) == "invalid_event"
+    assert client.close_code == 1008

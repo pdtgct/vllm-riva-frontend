@@ -49,7 +49,6 @@ it onto vLLM core as an endpoint plugin, so that one `vllm serve` process with t
 
 - A Speech NIM HTTP response shape for complete files: clients get core's OpenAI transcription
   response.
-- Per-utterance finals on streams (endpointing): deferred, to be designed with the model plugin.
 - Serving models other than those whose plugin publishes a session factory.
 - Changing vLLM core beyond RFC 1 and RFC 2.
 - Replacing, shadowing or guarding core's routes. Core's `/v1/realtime` and

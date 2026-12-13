@@ -302,7 +302,7 @@ REJECTED_FIELDS: list[tuple[str, Any, str, tuple[str, ...]]] = [
 )
 # @spec ING-NIMWS-022
 # @spec ING-NIMWS-014
-# @spec ING-EOU-003
+# @spec ING-EOU-008
 async def test_rejected_session_fields_name_the_dialect_field(
     served, path, value, code, names
 ):

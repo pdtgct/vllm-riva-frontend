@@ -116,7 +116,7 @@ async def test_a_call_cancelled_before_its_first_step_never_calls_the_factory(
 
 
 # @spec ING-LIFE-017, ING-LIFE-025, ING-LIFE-063
-async def test_finalize_flushes_finishes_releases_and_returns_flush_text(
+async def test_finalize_flushes_finishes_releases_and_returns_flush_report(
     make_owner, owner_parts, fake_factory
 ):
     owner = make_owner()
@@ -126,9 +126,10 @@ async def test_finalize_flushes_finishes_releases_and_returns_flush_text(
     await owner.feed(SAMPLES)
     lease.script("flush", Return("the final transcript"))
 
-    text = await owner.finalize()
+    report = await owner.finalize()
 
-    assert text == "the final transcript"
+    assert report.text == "the final transcript"
+    assert report.reason == "terminal"
     assert lease.names() == ["feed", "flush", "finish", "release"]
     assert owner.calls == lease.names()
     assert lease.names().count("finish") == 1
@@ -145,7 +146,7 @@ async def test_zero_audio_finalization_still_flushes(make_owner, fake_factory):
     lease = _lease(fake_factory)
     lease.script("flush", Return(""))
 
-    assert await owner.finalize() == ""
+    assert (await owner.finalize()).text == ""
     names = [n for n in lease.names() if n != "feed"]
     assert names == ["flush", "finish", "release"]
     assert sum(lease.accepted) == 0

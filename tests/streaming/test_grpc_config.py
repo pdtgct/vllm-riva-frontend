@@ -230,7 +230,7 @@ def test_every_recognition_config_field_of_the_pinned_stubs_has_a_disposition():
 # @spec ING-GRPC-006
 # @spec ING-GRPC-017
 # @spec ING-GRPC-024
-# @spec ING-EOU-003
+# @spec ING-EOU-008
 async def test_honoured_and_model_intrinsic_values_open_the_session(
     served, name, case
 ):
@@ -246,7 +246,7 @@ async def test_honoured_and_model_intrinsic_values_open_the_session(
 # @spec ING-GRPC-022
 # @spec ING-GRPC-023
 # @spec ING-GRPC-024
-# @spec ING-EOU-003
+# @spec ING-EOU-008
 async def test_rejected_values_name_the_field_before_open(
     served, name, case, status, code
 ):

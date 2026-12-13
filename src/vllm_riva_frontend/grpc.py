@@ -29,7 +29,14 @@ from riva.client.proto import riva_asr_pb2_grpc as rasr_grpc
 from riva.client.proto import riva_audio_pb2 as raudio
 
 # Modules, not names: ``lifecycle`` imports this module while it loads.
-from vllm_riva_frontend import admission, errors, frontend, lease, surfaces
+from vllm_riva_frontend import (
+    admission,
+    errors,
+    frontend,
+    lease,
+    surfaces,
+    utterances,
+)
 
 if TYPE_CHECKING:
     from vllm_riva_frontend.config import FrontendConfig
@@ -54,6 +61,9 @@ _UNSPECIFIED = raudio.AudioEncoding.Value("ENCODING_UNSPECIFIED")
 #: ``honoured``, ``model_intrinsic`` (accepted under either value, output
 #: unchanged), ``rejected`` (``invalid_config_field`` when set) or
 #: ``capability`` (``unsupported_capability`` when set).
+#: ``enable_word_time_offsets`` and ``endpointing_config`` are honoured on
+#: ``StreamingRecognize`` when the session factory supports them, and
+#: rejected otherwise and on ``Recognize``.
 FIELD_DISPOSITIONS: Mapping[str, str] = MappingProxyType(
     {
         "encoding": "honoured",
@@ -63,14 +73,14 @@ FIELD_DISPOSITIONS: Mapping[str, str] = MappingProxyType(
         "profanity_filter": "rejected",
         "speech_contexts": "capability",
         "audio_channel_count": "honoured",
-        "enable_word_time_offsets": "rejected",
+        "enable_word_time_offsets": "honoured",
         "enable_automatic_punctuation": "model_intrinsic",
         "enable_separate_recognition_per_channel": "rejected",
         "model": "honoured",
         "verbatim_transcripts": "model_intrinsic",
         "diarization_config": "capability",
         "custom_configuration": "rejected",
-        "endpointing_config": "capability",
+        "endpointing_config": "honoured",
     }
 )
 
@@ -123,17 +133,22 @@ def _primary(rejections: list[errors.FrontendError]) -> errors.FrontendError:
 
 
 # @spec ING-GRPC-005, ING-GRPC-006, ING-GRPC-017, ING-GRPC-018, ING-GRPC-022
-# @spec ING-GRPC-023, ING-GRPC-024, ING-EOU-003, ING-EP-026
+# @spec ING-GRPC-023, ING-GRPC-024, ING-EP-026
 def validate_recognition_config(
     config: rasr.RecognitionConfig,
     *,
     served_model: str,
     locales: frozenset[str],
     default_locale: str | None,
+    supports_endpointing: bool = False,
+    supports_word_time_offsets: bool = False,
 ) -> list[errors.FrontendError]:
     """Every rejection of one ``RecognitionConfig``, each naming its field.
 
     Zero ``audio_channel_count`` and ``max_alternatives`` are unset (1).
+    ``enable_word_time_offsets`` and ``endpointing_config`` are dispositioned
+    by what the session factory supports (``supports_*``; ``Recognize``
+    passes neither).
     Under ``ENCODING_UNSPECIFIED`` a zero rate or channel count is
     unconstrained and a non-zero one is a constraint the header must match
     later; under a concrete encoding they are the cell itself.
@@ -181,11 +196,10 @@ def validate_recognition_config(
                 "greedy decoding has one hypothesis",
             )
         )
-    for name in (
-        "profanity_filter",
-        "enable_word_time_offsets",
-        "enable_separate_recognition_per_channel",
-    ):
+    rejected = ["profanity_filter", "enable_separate_recognition_per_channel"]
+    if not supports_word_time_offsets:
+        rejected.insert(1, "enable_word_time_offsets")
+    for name in rejected:
         if getattr(config, name):
             rejections.append(
                 _field_error(
@@ -222,15 +236,20 @@ def validate_recognition_config(
                 "no custom configuration key is accepted",
             )
         )
-    if config.endpointing_config.ListFields():
-        rejections.append(
-            _field_error(
-                "unsupported_capability",
-                "endpointing_config",
-                "end-of-utterance endpointing",
-            )
-        )
+    _, refused = utterances.resolve_endpointing(
+        endpointing_values(config.endpointing_config),
+        supported=supports_endpointing,
+        section="endpointing_config",
+    )
+    rejections.extend(refused)
     return rejections
+
+
+def endpointing_values(section: Any) -> dict[str, Any]:
+    """The set fields of an ``EndpointingConfig`` by their names."""
+    return {
+        descriptor.name: value for descriptor, value in section.ListFields()
+    }
 
 
 def _field_error(code: str, field: str, detail: str) -> errors.FrontendError:
@@ -479,17 +498,29 @@ _TRIGGER = object()  # what a read returns once the shutdown trigger is seen
 
 
 def _streaming_response(
-    text: str, *, final: bool, audio_processed: float | None = None
+    text: str,
+    *,
+    final: bool,
+    audio_processed: float | None = None,
+    words: tuple[tuple[str, int, int, float], ...] | None = None,
 ) -> rasr.StreamingRecognizeResponse:
-    """Project one hypothesis; only the final carries ``audio_processed``.
+    """Project one segment's text; only a final carries the rest.
 
-    The model has processed all audio handed to ``feed`` once ``flush``
-    returns, so the final's value is exact; an interim value would
-    overstate it. ``confidence`` stays at the proto's unset sentinel.
+    A final carries ``audio_processed`` (the real audio the model has
+    processed when the segment closed; an interim value would overstate it)
+    and, when the stream asked for them, its words with start, end (ms) and
+    confidence. The alternative's ``confidence`` stays at the proto's unset
+    sentinel, 0.0, and ``speaker_tag`` is unset.
     """
-    result = rasr.StreamingRecognitionResult(
-        alternatives=[rasr.SpeechRecognitionAlternative(transcript=text)]
-    )
+    alternative = rasr.SpeechRecognitionAlternative(transcript=text)
+    if final and words is not None:
+        alternative.words.extend(
+            rasr.WordInfo(
+                word=word, start_time=start, end_time=end, confidence=conf
+            )
+            for word, start, end, conf in words
+        )
+    result = rasr.StreamingRecognitionResult(alternatives=[alternative])
     if final:
         result.is_final = True
         if audio_processed is not None:
@@ -541,7 +572,8 @@ class _RivaStream:
         self._context = context
         self._requests = requests.__aiter__()
         self._interim = True
-        self._hypothesis = ""
+        self._options: dict[str, Any] = {}
+        self._projection = utterances.SegmentProjection()
         self._tasks: list[asyncio.Future[Any]] = []
         self.gone = False
         # Deferred RIFF header: the declared constraints and the bytes so far.
@@ -647,7 +679,8 @@ class _RivaStream:
 
     # @spec ING-GRPC-002, ING-GRPC-016, ING-GRPC-019, ING-GRPC-020
     # @spec ING-GRPC-026, ING-GRPC-027, ING-GRPC-028, ING-GRPC-033
-    # @spec ING-CORE-021, ING-LIFE-001, ING-LIFE-008, ING-LIFE-024
+    # @spec ING-CORE-021, ING-LIFE-001, ING-LIFE-002, ING-LIFE-008
+    # @spec ING-LIFE-024, ING-EOU-007
     # @spec ING-ERR-016, ING-VEH-007
     async def run(self) -> None:
         """Configure, stream and finalize; raise the terminal error."""
@@ -666,7 +699,7 @@ class _RivaStream:
                 "protocol",
             )
         locale, audio = await self._configure(first)
-        await self._call(owner.open(locale=locale))
+        await self._call(owner.open(locale=locale, **self._options))
         if audio is not None:
             owner.attach_frontend(audio)
         while True:
@@ -681,16 +714,12 @@ class _RivaStream:
                     ),
                     "protocol",
                 )
-            if len(message.runtime_config):
-                raise await self._terminal(
-                    _field_error(
-                        "invalid_config_field",
-                        "runtime_config",
-                        "the request-level rider is not supported",
-                    ),
-                    "protocol",
-                )
-            await self._audio(message.audio_content)
+            force, refused = utterances.force_eou(
+                message.runtime_config, field_name="runtime_config"
+            )
+            if refused:
+                raise await self._terminal(refused[0], "protocol")
+            await self._audio(message.audio_content, force=force)
         if self._riff:
             raise await self._terminal(
                 errors.FrontendError(
@@ -700,11 +729,27 @@ class _RivaStream:
                 ),
                 "protocol",
             )
-        text = await self._call(owner.finalize())
-        seconds = owner.samples_fed / frontend.OUTPUT_RATE
-        await self._write(
-            _streaming_response(text, final=True, audio_processed=seconds)
-        )
+        report = await self._call(owner.finalize())
+        await self._send([*owner.tail_reports, report], interims=False)
+
+    async def _send(self, reports: list[Any], *, interims: bool) -> None:
+        """Write the responses of ``reports`` in the session's order.
+
+        Interims go out only when the client asked for them and the stream
+        is not finalizing; each final carries its own segment's text.
+        """
+        for event in self._projection.project(reports):
+            if isinstance(event, utterances.Final):
+                await self._write(
+                    _streaming_response(
+                        event.text,
+                        final=True,
+                        audio_processed=event.seconds,
+                        words=event.words,
+                    )
+                )
+            elif interims and self._interim:
+                await self._write(_streaming_response(event.text, final=False))
 
     async def _configure(
         self, message: rasr.StreamingRecognizeRequest
@@ -723,6 +768,10 @@ class _RivaStream:
             served_model=plugin.served_model,
             locales=frozenset(factory.locales),
             default_locale=factory.default_locale,
+            supports_endpointing=lease.supports(factory, "endpointing"),
+            supports_word_time_offsets=lease.supports(
+                factory, "word_time_offsets"
+            ),
         )
         if len(message.runtime_config):
             rejections.append(
@@ -735,6 +784,16 @@ class _RivaStream:
         if rejections:
             raise await self._terminal(_primary(rejections), "protocol")
         self._interim = bool(streaming.interim_results)
+        endpointing, _ = utterances.resolve_endpointing(
+            endpointing_values(config.endpointing_config),
+            supported=lease.supports(factory, "endpointing"),
+            section="endpointing_config",
+        )
+        self._options = utterances.open_options(
+            factory,
+            endpointing=endpointing,
+            word_time_offsets=config.enable_word_time_offsets,
+        )
         locale = config.language_code or str(factory.default_locale)
         if config.encoding == _UNSPECIFIED:
             self._riff = bytearray()
@@ -746,15 +805,18 @@ class _RivaStream:
             sample_rate_hz=config.sample_rate_hertz,
         )
 
-    # @spec ING-CORE-019, ING-LIFE-065
-    async def _audio(self, data: bytes) -> None:
+    # @spec ING-CORE-019, ING-LIFE-065, ING-GRPC-016
+    async def _audio(self, data: bytes, *, force: bool = False) -> None:
         """Decode one message in bounded slices and feed each in turn.
 
-        Reads stay paused while a slice is fed. A message already read and
-        validated when the shutdown trigger arrives is fed to its end, each
-        slice under its bound clipped to ``D``; the next read then observes
-        the trigger and the stream enters shutdown finalization, reading no
-        further message.
+        A forced end-of-utterance goes with the message's last ``feed``
+        slice, or with an empty ``feed`` when the message decodes to no
+        sample; a factory without endpointing ignores it, so it is not
+        passed. Reads stay paused while a slice is fed. A message already
+        read and validated when the shutdown trigger arrives is fed to its
+        end, each slice under its bound clipped to ``D``; the next read then
+        observes the trigger and the stream enters shutdown finalization,
+        reading no further message.
         """
         owner = self._owner
         if self._riff is not None:
@@ -766,19 +828,17 @@ class _RivaStream:
             data = data[: self._remaining]
             self._remaining -= len(data)
         audio = owner.frontend
-        if audio is None or not data:
+        force = force and lease.supports(self._plugin.factory, "endpointing")
+        if audio is None or (not data and not force):
             return
         bound = int(self._config.pre_submit_max_samples)
-        for piece in audio.decode(data, max_samples=bound):
-            if not len(piece):
-                continue
-            hypotheses = await self._call(owner.feed(piece))
-            for text in hypotheses:
-                if text == self._hypothesis:
-                    continue
-                self._hypothesis = text
-                if self._interim:
-                    await self._write(_streaming_response(text, final=False))
+        for piece, last in surfaces.with_last(
+            audio.decode(data, max_samples=bound), force=force
+        ):
+            reports = await self._call(
+                owner.feed(piece, force_segment=force and last)
+            )
+            await self._send(reports, interims=True)
 
     async def _resolve_header(self, data: bytes) -> bytes | None:
         """Buffer deferred-header bytes; return the audio once resolved."""

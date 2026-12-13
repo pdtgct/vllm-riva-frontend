@@ -2,11 +2,25 @@
 
 They satisfy the structural protocol of the HLD's "Session-factory seam" and
 the model plugin's session design (``SessionFactory``: ``locales``,
-``default_locale``, ``open(*, locale)``,
+``default_locale``, the ``supports_*`` flags, ``open(*, locale, ...)``,
 ``drain(deadline) -> list``, ``teardown_all() -> set``; ``SessionLease``:
-``feed(samples, *, on_accepted) -> list[str]``, ``update_locale(locale) ->
-None``, ``flush() -> str``, ``finish()``, ``abort()``, ``release()`` and the
-synchronous ``teardown()``).
+``feed(samples, *, on_accepted, force_segment=False) -> list[Report]``,
+``update_locale(locale) -> None``, ``flush() -> Report``, ``finish()``,
+``abort()``, ``release()`` and the synchronous ``teardown()``).
+
+Reports. A scripted ``feed`` may return strings, each the open segment's
+text so far, which the lease turns into open ``Report`` values; a scripted
+``flush`` may return a string, the text of the terminal ``Report``. Report
+values pass through unchanged. Unscripted, both come from the lease's small
+session model: ``script_unit(labels, eou=False)`` queues the labels the
+engine reports for the lease's next unit of ``UNIT_SAMPLES`` samples (each
+``(piece, frame, confidence)``, ``frame`` within the unit), followed by an
+end-of-utterance when ``eou``; the model then closes segments, pads a forced
+end-of-utterance's remainder (keeping labels before the real-audio frame),
+decodes ``▁`` pieces to spaces and groups words as the session protocol
+describes, in the simplest form the conformance suite needs. With nothing
+queued, ``feed`` returns no report and ``flush`` the terminal report of
+``factory.final_text``.
 
 Every call is recorded with its arguments in one global order
 (``factory.calls``; a lease also keeps its own ``calls``). Each operation can
@@ -134,8 +148,10 @@ from vllm.v1.engine.exceptions import EngineDeadError
 from vllm_riva_frontend_dev import _DEFAULT
 from vllm_riva_frontend_dev import Block as Block
 from vllm_riva_frontend_dev import Raise as Raise
+from vllm_riva_frontend_dev import Report as Report
 from vllm_riva_frontend_dev import Return as Return
 from vllm_riva_frontend_dev import SeamError as SeamError
+from vllm_riva_frontend_dev import Word as Word
 from vllm_riva_frontend_dev import failed as failed
 from vllm_riva_frontend_dev import refused as refused
 
@@ -183,6 +199,69 @@ ALLOWED_CALLS: dict[str, frozenset[str]] = {
     "released": frozenset(),
     "torn_down": frozenset(),
 }
+
+
+#: The session model's frame duration (ms) and frames per unit.
+FRAME_MS = 80
+FRAMES_PER_UNIT = 4
+FRAME_SAMPLES = 16 * FRAME_MS
+#: Real 16 kHz samples that complete one unit of the session model.
+UNIT_SAMPLES = FRAMES_PER_UNIT * FRAME_SAMPLES
+#: Pieces the session model treats as punctuation.
+PUNCTUATION = frozenset({".", ",", "?", "!"})
+#: The word-boundary marker of the tokenizer's pieces.
+MARK = "\u2581"
+
+Label = tuple[str, int, float]
+
+
+@dataclass
+class Unit:
+    """One scripted completion report of the session model."""
+
+    labels: list[Label]
+    eou: bool = False
+    misaligned: bool = False
+
+
+def decode(pieces: Iterable[str]) -> str:
+    """The text of pieces: ``▁`` is a space; the leading one is dropped."""
+    text = "".join(pieces).replace(MARK, " ")
+    return text[1:] if text.startswith(" ") else text
+
+
+def group_words(labels: list[Label]) -> tuple[Word, ...]:
+    """Words of labels with stream frames: a ``▁`` piece starts a word.
+
+    A punctuation label takes the frame of the label before it.
+    """
+    moved: list[Label] = []
+    for piece, frame, confidence in labels:
+        if piece in PUNCTUATION and moved:
+            frame = moved[-1][1]
+        moved.append((piece, frame, confidence))
+    groups: list[list[Label]] = []
+    for label in moved:
+        piece = label[0]
+        if piece == MARK:
+            continue
+        if piece in PUNCTUATION and groups:
+            groups[-1].append(label)
+        elif piece.startswith(MARK) or not groups:
+            groups.append([label])
+        else:
+            groups[-1].append(label)
+    return tuple(
+        Word(
+            word="".join(p for p, _, _ in group).replace(MARK, ""),
+            start_ms=group[0][1] * FRAME_MS,
+            end_ms=group[-1][1] * FRAME_MS,
+            confidence=min(
+                1.0, max(1.17549435e-38, sum(c for *_, c in group) / len(group))
+            ),
+        )
+        for group in groups
+    )
 
 
 # --------------------------------------------------------------- behaviours
@@ -241,10 +320,24 @@ class FakeLease:
         *,
         locale: str,
         strict: bool = True,
+        options: dict[str, Any] | None = None,
     ) -> None:
         self.factory = factory
         self.index = index
         self.locale = locale
+        #: The ``open`` keywords beyond ``locale``.
+        self.options: dict[str, Any] = dict(options or {})
+        #: ``force_segment`` of each ``feed`` call, in order.
+        self.forces: list[bool] = []
+        # The session model (see the module docstring).
+        self.units: deque[Unit] = deque()
+        self.scripted_units = False
+        self.generation_index = 0
+        self.processed = 0
+        self._pending = 0
+        self._origin = 0
+        self._segment: list[Label] = []
+        self._sent_text = ""
         self.strict = strict
         self.state = "open"
         self.failure_reason: str | None = None
@@ -377,10 +470,30 @@ class FakeLease:
 
     # -- protocol ---------------------------------------------------------
 
+    def script_unit(
+        self, labels: Iterable[Label], *, eou: bool = False
+    ) -> None:
+        """Queue the labels of the session model's next unit."""
+        self.scripted_units = True
+        self.units.append(Unit(list(labels), eou=eou))
+
+    def script_misaligned_unit(self) -> None:
+        """Make the next unit's report carry one value row too few."""
+        self.scripted_units = True
+        self.units.append(Unit([], misaligned=True))
+
     async def feed(
-        self, samples: np.ndarray, *, on_accepted: Callable[[int], Any]
-    ) -> list[str]:
-        self._record("feed", (samples,), {"on_accepted": on_accepted})
+        self,
+        samples: np.ndarray,
+        *,
+        on_accepted: Callable[[int], Any],
+        force_segment: bool = False,
+    ) -> list[Report]:
+        kwargs: dict[str, Any] = {"on_accepted": on_accepted}
+        if force_segment:
+            kwargs["force_segment"] = True
+        self._record("feed", (samples,), kwargs)
+        self.forces.append(force_segment)
         behaviour = self._scripts.next("feed")
         async with self._call("feed"):
             if not (isinstance(behaviour, Raise) and behaviour.skip_accept):
@@ -396,7 +509,16 @@ class FakeLease:
                 else:
                     self._accept(count, on_accepted)
             try:
-                result = await _perform(behaviour, [])
+                if (
+                    isinstance(behaviour, Return)
+                    and behaviour.value is _DEFAULT
+                ):
+                    result = self._model_feed(
+                        int(np.asarray(samples).shape[0]), force_segment
+                    )
+                else:
+                    self.processed += int(np.asarray(samples).shape[0])
+                    result = self._reports(await _perform(behaviour, []))
             except asyncio.CancelledError:
                 self._fail("cancelled")
                 raise
@@ -420,12 +542,24 @@ class FakeLease:
             self.locale = locale
             self._succeeded("update_locale")
 
-    async def flush(self) -> str:
+    async def flush(self) -> Report:
         self._record("flush", (), {})
         behaviour = self._scripts.next("flush")
         async with self._call("flush"):
             try:
                 text = await _perform(behaviour, self.factory.final_text)
+                if (
+                    isinstance(behaviour, Return)
+                    and behaviour.value is _DEFAULT
+                ):
+                    text = self._model_flush(text)
+                elif isinstance(text, str):
+                    text = Report(
+                        generation=self.generation_index,
+                        text=text,
+                        reason="terminal",
+                        processed_samples=self.processed,
+                    )
                 # The close: the stream ends normally, and ``flush`` awaits
                 # its end.
                 self._generation_end.set()
@@ -439,7 +573,7 @@ class FakeLease:
                 raise
             self.state = "flushed"
             self._succeeded("flush")
-            return text
+            return text  # type: ignore[no-any-return]
 
     async def finish(self) -> None:
         self._record("finish", (), {})
@@ -501,6 +635,93 @@ class FakeLease:
         self.state = "torn_down"
         if self.generation is not None and not self.generation.done():
             self.factory._cancel(self.generation, "teardown", self)
+
+    # -- session model ------------------------------------------------------
+
+    def _reports(self, result: Any) -> Any:
+        """Scripted strings as open reports; reports pass through."""
+        if not isinstance(result, list):
+            return result
+        reports: list[Any] = []
+        for item in result:
+            if isinstance(item, str):
+                item = Report(
+                    generation=self.generation_index,
+                    text=item,
+                    reason=None,
+                    processed_samples=self.processed,
+                )
+            elif getattr(item, "reason", None) is not None:
+                self.generation_index = item.generation + 1
+            reports.append(item)
+        return reports
+
+    def _model_feed(self, count: int, force: bool) -> list[Report]:
+        self._pending += count
+        reports: list[Report] = []
+        while self._pending >= UNIT_SAMPLES:
+            self._pending -= UNIT_SAMPLES
+            reports.extend(self._unit(UNIT_SAMPLES, FRAMES_PER_UNIT))
+        if force and self.factory.supports_endpointing:
+            if self._pending:
+                real, self._pending = self._pending, 0
+                frames = -(-real // FRAME_SAMPLES)
+                reports.extend(self._unit(real, frames, padded=True))
+            reports.append(self._close("forced"))
+        return reports
+
+    def _model_flush(self, final_text: str) -> Report:
+        if self._pending:
+            real, self._pending = self._pending, 0
+            # The terminal report carries the tail's labels.
+            self._unit(real, -(-real // FRAME_SAMPLES))
+        if not self._segment and final_text and not self.scripted_units:
+            self._segment = [(MARK + final_text, self._origin, 1.0)]
+        return self._close("terminal")
+
+    def _unit(
+        self, real: int, frames: int, *, padded: bool = False
+    ) -> list[Report]:
+        unit = self.units.popleft() if self.units else Unit([])
+        if unit.misaligned:
+            raise failed("abnormal_end", "a report's values do not align")
+        kept = [
+            (piece, self._origin + frame, confidence)
+            for piece, frame, confidence in unit.labels
+            if not padded or frame < frames
+        ]
+        self._segment.extend(kept)
+        self._origin += frames
+        self.processed += real
+        text = decode(piece for piece, *_ in self._segment)
+        if unit.eou and not padded and text.strip():
+            return [self._close("model")]
+        if text == self._sent_text:
+            return []
+        self._sent_text = text
+        return [self._report(None)]
+
+    def _report(self, reason: str | None) -> Report:
+        text = decode(piece for piece, *_ in self._segment)
+        words = None
+        if reason is not None and self.options.get("word_time_offsets"):
+            words = group_words(self._segment)
+        first = self._segment[0][0] if self._segment else MARK
+        return Report(
+            generation=self.generation_index,
+            text=text,
+            reason=reason,
+            processed_samples=self.processed,
+            joins_previous=not first.startswith(MARK),
+            words=words,
+        )
+
+    def _close(self, reason: str) -> Report:
+        report = self._report(reason)
+        self._segment = []
+        self._sent_text = ""
+        self.generation_index += 1
+        return report
 
     # -- internals ----------------------------------------------------------
 
@@ -651,6 +872,9 @@ class FakeSessionFactory:
         validate: bool = True,
         clock: Any = None,
         start_generation: bool = True,
+        supports_endpointing: bool = False,
+        supports_word_time_offsets: bool = False,
+        supports_punctuation_cleanup: bool = False,
     ) -> None:
         self.clock = clock if clock is not None else RealClock()
         self.locales: frozenset[str] = frozenset(locales)
@@ -659,6 +883,9 @@ class FakeSessionFactory:
         self.strict = strict
         self.validate = validate
         self.start_generation = start_generation
+        self.supports_endpointing = supports_endpointing
+        self.supports_word_time_offsets = supports_word_time_offsets
+        self.supports_punctuation_cleanup = supports_punctuation_cleanup
         #: When set, the next ``open`` holds its generation task before its
         #: first engine step until the scripted wait of ``open`` ends, so a
         #: cancelled ``open`` finds a task that never started.
@@ -765,8 +992,16 @@ class FakeSessionFactory:
 
     # -- protocol ---------------------------------------------------------
 
-    async def open(self, *, locale: str) -> FakeLease:
-        self._record("factory", "open", (), {"locale": locale})
+    async def open(self, *, locale: str, **options: Any) -> FakeLease:
+        accepted = {
+            "endpointing": self.supports_endpointing,
+            "word_time_offsets": self.supports_word_time_offsets,
+            "punctuation_cleanup": self.supports_punctuation_cleanup,
+        }
+        for name in options:
+            if not accepted.get(name, False):
+                raise TypeError(f"open() got an unexpected keyword {name!r}")
+        self._record("factory", "open", (), {"locale": locale, **options})
         if self.closed:
             raise failed("cancelled", "factory torn down")
         if self.admission_closed:
@@ -784,6 +1019,7 @@ class FakeSessionFactory:
             len(self.leases),
             locale=locale,
             strict=self.strict,
+            options=options,
         )
         if self.next_open_engine_abort is not None:
             lease.script("engine_abort", self.next_open_engine_abort)

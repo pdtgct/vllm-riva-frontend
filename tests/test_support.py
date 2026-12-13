@@ -316,7 +316,8 @@ async def test_fake_lease_feed_credits_once_before_returning(fake_factory):
     assert credits == [1600]
     assert lease.accepted == [1600]
     lease.script("feed", Return(["hello"]))
-    assert await lease.feed(samples, on_accepted=credits.append) == ["hello"]
+    reports = await lease.feed(samples, on_accepted=credits.append)
+    assert [(r.text, r.reason) for r in reports] == [("hello", None)]
     assert credits == [1600, 1600]
     assert lease.names() == ["feed", "feed"]
 
@@ -406,7 +407,7 @@ async def test_fake_lease_block_parks_until_released(fake_factory):
     await asyncio.wait_for(block.entered.wait(), 1)
     assert not task.done()
     block.release(Return("final text"))
-    assert await task == "final text"
+    assert (await task).text == "final text"
     assert lease.state == "flushed"
 
 
@@ -415,7 +416,7 @@ async def test_fake_lease_enforces_the_state_table(fake_factory):
     with pytest.raises(SeamError) as info:
         await lease.finish()
     assert (info.value.session_error, info.value.reason) == ("failed", "state")
-    assert await lease.flush() == ""
+    assert (await lease.flush()).text == ""
     with pytest.raises(SeamError):
         await lease.abort()
     await lease.finish()
@@ -490,7 +491,7 @@ async def test_fake_lease_block_can_delay_its_cancellation(fake_factory):
     flushing = asyncio.create_task(other.flush())
     await late.entered.wait()
     late.release(Return("late final"))
-    assert await flushing == "late final"
+    assert (await flushing).text == "late final"
     assert late.cancellations == 0
 
 

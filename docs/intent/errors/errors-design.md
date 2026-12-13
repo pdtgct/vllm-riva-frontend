@@ -227,7 +227,8 @@ they go to core's own application exception handlers and keep core's shape.
   `done` or an update). No surface inherits core's silent second-commit behaviour.
 - `protocol_order`, `invalid_event`: wrong message order; malformed or unknown Realtime events.
 - `invalid_config_field`, `unsupported_capability`: a rejected scalar or default-shaped field, or
-  an absent capability class (diarization, word boosting, endpointing).
+  an absent capability class (diarization, word boosting, endpointing where the factory does not
+  serve it or a value it does not serve).
 - `unknown_locale`: the locale is not in the factory's `locales`.
 - `config_change_rejected`: a Realtime update changed a field that is immutable after
   configuration.
