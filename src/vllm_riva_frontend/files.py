@@ -47,13 +47,14 @@ from starlette.requests import ClientDisconnect
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.types import Message, Receive, Scope, Send
 
-from vllm_riva_frontend import file_session, frontend, surfaces
+from vllm_riva_frontend import file_session, surfaces
 from vllm_riva_frontend.admission import OwnerKind
 from vllm_riva_frontend.errors import (
     FrontendError,
     classify_core_exception,
     project_error_response,
     project_seam_error,
+    seam_error,
 )
 from vllm_riva_frontend.errors import catalog as default_catalog
 from vllm_riva_frontend.multipart import (
@@ -706,24 +707,26 @@ def _event_stream_headers() -> tuple[tuple[bytes, bytes], ...]:
     return tuple(response.raw_headers)
 
 
-# @spec ING-FILE-007, ING-FILE-077, ING-FILE-035, ING-FILE-064, ING-FILE-089
-# @spec ING-FILE-068, ING-FILE-069, ING-FILE-078, ING-FILE-079, ING-FILE-091
-# @spec ING-FILE-080, ING-FILE-087, ING-ERR-056
 @dataclass(frozen=True)
 class SessionFile:
     """One file on the factory's ``transcribe_file`` (the session path).
 
-    ``samples`` are the decoded 16 kHz mono samples, ``options`` the call's
-    keywords and ``render`` the route's response for the returned
-    transcript (``None`` for ``Recognize``, whose caller builds it).
+    ``audio`` is the decoded 16 kHz mono samples (``Recognize``) or a
+    function that decodes them (the route's upload, decoded inside the
+    call after the permit), ``options`` the call's keywords and ``render``
+    the route's response for the returned transcript (``None`` for
+    ``Recognize``, whose caller builds it).
     """
 
     factory: Any
-    samples: np.ndarray
+    audio: np.ndarray | Callable[[], np.ndarray]
     options: dict[str, Any]
     render: Callable[[Any], Response] | None = None
 
 
+# @spec ING-FILE-007, ING-FILE-077, ING-FILE-035, ING-FILE-064, ING-FILE-089
+# @spec ING-FILE-068, ING-FILE-069, ING-FILE-078, ING-FILE-079, ING-FILE-091
+# @spec ING-FILE-080, ING-FILE-087, ING-ERR-056
 class FileRequestOwner:
     """The owner of one complete-file request, on either surface.
 
@@ -942,7 +945,7 @@ class FileRequestOwner:
     async def _execute_session(self, session: SessionFile) -> None:
         call = file_session.SessionFileCall(
             factory=session.factory,
-            samples=session.samples,
+            audio=session.audio,
             options=session.options,
             spawn=self._spawn,
         )
@@ -963,6 +966,22 @@ class FileRequestOwner:
             self._select(FileCause("failure", _internal()))
             return
         await self._deliver(response)
+
+    def _session_error(self, error: BaseException) -> FrontendError:
+        """Project a session-path failure; escalate an engine death.
+
+        A decode failure arrives projected; the factory's refusals and
+        failures are projected as the session seam's, and ``engine_dead``
+        escalates as it does on the stream path (ING-EP-111).
+        """
+        if isinstance(error, FrontendError):
+            return error
+        if seam_error(error)[1] == "engine_dead":
+            escalate = getattr(self._registry, "escalate", None)
+            if callable(escalate):
+                with contextlib.suppress(Exception):
+                    escalate(error)
+        return project_seam_error(error)
 
     # -- causes ----------------------------------------------------------------
 
@@ -1317,7 +1336,10 @@ class FileRequestOwner:
                     FileCause(
                         "failure",
                         FrontendError(
-                            "internal", "core's service call was cancelled"
+                            "internal",
+                            "core's service call was cancelled"
+                            if self._session is None
+                            else "the file call was cancelled",
                         ),
                     )
                 )
@@ -1325,9 +1347,8 @@ class FileRequestOwner:
                 error = task.exception()
                 assert error is not None
                 if self._session is not None:
-                    # The session's refusal or failure, as streams project it.
                     self._select(
-                        FileCause("failure", project_seam_error(error))
+                        FileCause("failure", self._session_error(error))
                     )
                 else:
                     self._select(FileCause("failure", exception=error))
@@ -1651,7 +1672,14 @@ class FileRequestOwner:
             call.cancel()
             pending = call.pending()
             if pending:
-                await asyncio.wait(pending)
+                remaining = max(0.0, self._cleanup_by - self._clock.monotonic())
+                _, late = await asyncio.wait(pending, timeout=remaining)
+                if late:
+                    _LOG.warning(
+                        "the file call has not ended by the cleanup bound; "
+                        "the request keeps its permit until it does"
+                    )
+                    await asyncio.wait(late)
             return
         await self._abort()
         while not call.settled:
@@ -1937,44 +1965,39 @@ async def _ingest(
 
 
 # @spec ING-FILE-093, ING-FILE-094
-async def _session_file(plugin: Any, request: Any, audio: bytes) -> SessionFile:
-    """The route's file on the session path, checked and decoded.
+def _session_file(plugin: Any, request: Any, audio: bytes) -> SessionFile:
+    """The route's file on the session path, checked, with its decode.
 
-    Runs before the permit, after the guard. The upload is decoded off the
-    event loop with core's decoder, within the file duration bound.
+    Runs before the permit, after the guard. The upload is decoded inside
+    the call, after the permit, on a worker thread with core's decoder,
+    within the file duration bound (``SessionFileCall``).
 
     Raises:
-        FrontendError: A refusal, or the decoder's failure projected as
-            core's own decoder failures are.
+        FrontendError: A refusal of the request.
     """
     factory = plugin.factory
+    service = getattr(plugin, "transcription", None)
+    models = getattr(
+        getattr(plugin, "state", None), "openai_serving_models", None
+    )
+    is_base = getattr(models, "is_base_model", None)
     options = file_session.route_options(
         request,
         factory=factory,
         served_model=getattr(plugin, "served_model", None),
         locale_language=locale_language,
+        is_served=is_base if callable(is_base) else None,
+        force_usage=bool(getattr(service, "enable_force_include_usage", False)),
     )
-    if options.locale not in set(_locales(plugin)):
-        raise FrontendError(
-            "unknown_locale",
-            f"locale {options.locale!r} is not served",
-            (_XARGS,),
-        )
-    service = getattr(plugin, "transcription", None)
-    try:
-        samples = await asyncio.to_thread(
-            file_session.decode_upload,
-            audio,
-            max_duration_s=float(
-                plugin.config.unary_max_decoded_duration_seconds
-            ),
-            max_decode_bytes=getattr(service, "max_audio_decode_bytes", None),
-        )
-    except ValueError as error:
-        raise classify_core_exception(error) from None
+    decode = functools.partial(
+        file_session.decode_upload,
+        audio,
+        max_duration_s=float(plugin.config.unary_max_decoded_duration_seconds),
+        max_decode_bytes=getattr(service, "max_audio_decode_bytes", None),
+    )
     return SessionFile(
         factory=factory,
-        samples=samples,
+        audio=decode,
         options=file_session.call_options(
             factory, locale=options.locale, word_time_offsets=options.words
         ),
@@ -2047,8 +2070,10 @@ async def _serve_file_request(
         try:
             request, audio = await _ingest(plugin, raw_request, receive, record)
             if getattr(plugin, "file_path", None) == file_session.SESSION:
-                session = await _session_file(plugin, request, audio)
-                audio = b""  # the decoded samples replace the upload
+                session = _session_file(plugin, request, audio)
+                # Only the call's decode keeps the upload: the request (with
+                # its upload object) and this reference go now.
+                request, audio = None, b""
         except FrontendError as error:
             await _refuse(plugin, send, error, record=record)
             return
@@ -2221,7 +2246,7 @@ def _resolve_locale(plugin: Any, locale: str) -> str:
 # @spec ING-FILE-050, ING-FILE-065, ING-FILE-085, ING-FILE-088
 async def recognize_file(
     plugin: Any,
-    samples: np.ndarray,
+    audio: np.ndarray | bytes,
     locale: str,
     *,
     word_time_offsets: bool = False,
@@ -2232,12 +2257,14 @@ async def recognize_file(
 ) -> Any:
     """Run one ``Recognize`` file on the server's file path.
 
-    ``samples`` are the request's audio decoded to 16 kHz mono and
-    ``locale`` the validated client locale. On the session path the call
+    ``audio`` is the request's audio decoded to 16 kHz mono samples on the
+    session path, and that audio as an in-memory 16 kHz mono 16-bit WAV on
+    core's path (``plugin.file_path``); ``locale`` is the validated client
+    locale. On the session path the call
     takes a gate permit, calls the factory's ``transcribe_file`` (with word
     offsets when ``word_time_offsets``) and returns one result per final
     (``file_session.recognize_response``). On core's path it sends core the
-    samples as an in-memory 16-bit WAV with a plain request (``response_format``
+    WAV with a plain request (``response_format``
     ``json``, no streaming, no beam search, no completion limit), the exact
     locale in ``vllm_xargs`` and ``language`` only for a supported language,
     over a minimal request that fixes the engine request ID, and returns one
@@ -2280,9 +2307,10 @@ async def recognize_file(
         audio_wav = b""
         request = None
         if path == file_session.SESSION:
+            assert isinstance(audio, np.ndarray)
             session = SessionFile(
                 factory=plugin.factory,
-                samples=samples,
+                audio=audio,
                 options=file_session.call_options(
                     plugin.factory,
                     locale=locale,
@@ -2290,10 +2318,10 @@ async def recognize_file(
                 ),
             )
         else:
-            audio_wav = frontend.encode_wav16(samples)
+            assert isinstance(audio, bytes)
+            audio_wav = audio
             request = _recognize_request(audio_wav, locale, service)
-        seconds = len(samples) / file_session.SAMPLE_RATE
-        del samples  # the call's copy (or the WAV) is all that is kept
+        del audio
         owner = FileRequestOwner(
             service=service,
             engine_client=plugin.engine_client,
@@ -2321,8 +2349,14 @@ async def recognize_file(
     cause = owner.cause
     if cause is None:
         if session is not None:
-            return file_session.recognize_response(result)
-        return _recognize_response(result, seconds)
+            try:
+                return file_session.recognize_response(result)
+            except Exception:
+                _LOG.warning(
+                    "building the Recognize response failed", exc_info=True
+                )
+                raise _internal() from None
+        return _recognize_response(result, wav_seconds(audio_wav))
     if cause.kind == "transport":
         if owner.cancelled_by_task:
             raise asyncio.CancelledError

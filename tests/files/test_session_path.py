@@ -323,6 +323,13 @@ async def test_route_verbose_json_has_a_segment_per_final_and_words(
         (0, 0.0, 0.5, "hello"),
         (1, 0.5, 1.0, "bye"),
     ]
+    import zlib
+
+    second = body["segments"][1]
+    assert second["seek"] == 0  # whole seconds, as core counts it
+    assert second["compression_ratio"] == 3 / len(zlib.compress(b"bye"))
+    assert (second["avg_logprob"], second["temperature"]) == (0.0, 0.0)
+    assert (second["tokens"], second["no_speech_prob"]) == ([], None)
     assert body["words"] == [
         {"word": "hello", "start": 0.0, "end": 0.16},
         {"word": "bye", "start": 0.56, "end": 0.64},
@@ -416,3 +423,174 @@ async def test_a_client_that_leaves_cancels_the_call(session_env):
     await until(lambda: env.plugin.file_gate.in_flight == 0, what="permit")
     await exchange.finish()
     assert exchange.status is None  # no answer to a client that left
+
+
+# ------------------------------------------------- review round 1 cases
+
+
+# @spec ING-FILE-093
+@pytest.mark.parametrize(
+    ("fields", "named"),
+    [
+        ([("to_language", "de")], "to_language"),
+        ([("hotwords", "riva")], "hotwords"),
+        (
+            [("response_format", "verbose_json"), ("stream", "true")],
+            "stream",
+        ),
+        ([("timestamp_granularities[]", "segment")], "timestamp_granularities"),
+    ],
+)
+async def test_route_refuses_more_fields(session_env, fields, named):
+    env = await session_env()
+    exchange = await _post(env, fields)
+    assert exchange.status == 400, exchange.body
+    assert named in json.dumps(exchange.json())
+    assert env.file_factory.file_calls == []
+
+
+# @spec ING-FILE-093
+async def test_route_without_any_locale_names_the_missing_field(session_env):
+    env = await session_env(default_locale=None)
+    exchange = await _post(env)
+    assert exchange.status == 400, exchange.body
+    body = json.dumps(exchange.json())
+    assert "vllm_xargs" in body and "locale is required" in body
+
+
+# @spec ING-FILE-093
+async def test_route_language_selects_the_served_locale(session_env):
+    env = await session_env()  # locales en-US, de-DE, auto; default auto
+    exchange = await _post(env, [("language", "de")])
+    assert exchange.status == 200, exchange.body
+    assert env.file_factory.file_calls[0][1]["locale"] == "de-DE"
+
+
+# @spec ING-FILE-095
+async def test_route_text_answers_like_json(session_env):
+    env = await session_env()
+    exchange = await _post(env, [("response_format", "text")])
+    assert exchange.status == 200, exchange.body
+    assert exchange.json()["text"] == "hello world"
+
+
+# @spec ING-FILE-095
+async def test_route_stream_usage_options(session_env):
+    env = await session_env()
+    plain = await _post(env, [("stream", "true")])
+    events = [e for e in plain.body.decode().split("\n\n") if e]
+    assert len(events) == 2 and events[-1] == "data: [DONE]"
+    assert json.loads(events[0][6:])["choices"][0]["stop_reason"] is None
+
+    both = await _post(
+        env,
+        [
+            ("stream", "true"),
+            ("stream_include_usage", "true"),
+            ("stream_continuous_usage_stats", "true"),
+        ],
+    )
+    events = [e for e in both.body.decode().split("\n\n") if e]
+    assert json.loads(events[0][6:])["usage"]["total_tokens"] == 0
+    assert json.loads(events[1][6:])["usage"]["total_tokens"] == 0
+
+
+# @spec ING-FILE-097, ING-EP-111
+async def test_an_engine_death_in_the_file_call_escalates(session_env):
+    env = await session_env()
+    env.file_factory.file_script.append(Raise(failed("engine_dead")))
+    exchange = await _post(env)
+    assert exchange.status == 503, exchange.body
+    assert env.plugin.fault is not None
+
+
+# @spec ING-FILE-097
+async def test_a_synchronous_raise_is_projected_not_re_raised(session_env):
+    env = await session_env()
+
+    def broken(samples, **options):
+        raise RuntimeError("eager validation")
+
+    env.file_factory.transcribe_file = broken
+    exchange = await _post(env)
+    assert exchange.status == 500, exchange.body
+    assert exchange.json()["error"]["code"] == 500
+    assert env.plugin.file_gate.in_flight == 0
+
+
+# @spec ING-FILE-097
+async def test_a_malformed_transcript_is_internal_on_recognize(session_env):
+    env = await session_env()
+    env.file_factory.file_script.append(Return(object()))
+    outcome = await _call(env, recognize_request(pcm16_bytes(pcm16_sine(0.2))))
+    assert outcome.status is grpc.StatusCode.INTERNAL, outcome.details
+
+
+# @spec ING-FILE-097, ING-FILE-064
+async def test_the_execution_deadline_cancels_the_call(session_env):
+    env = await session_env()
+    block = Block()
+    env.file_factory.file_script.append(block)
+    exchange = env.request([], file=_sine_wav()).start()
+    await until(lambda: block.entered.is_set(), what="transcribe_file")
+    await env.clock.advance(env.plugin.config.file_execution_timeout + 0.1)
+    await exchange.finish()
+    assert exchange.status == 504, exchange.body
+    assert env.file_factory.file_cancelled == 1
+    await until(lambda: env.plugin.file_gate.in_flight == 0, what="permit")
+
+
+# @spec ING-FILE-094, ING-FILE-097
+async def test_the_decode_holds_the_permit_until_it_ends(
+    session_env, monkeypatch
+):
+    import threading
+
+    from vllm_riva_frontend import file_session
+
+    started, release = threading.Event(), threading.Event()
+    decode = file_session.decode_upload
+
+    def slow(audio, **kwargs):
+        started.set()
+        release.wait(10)
+        return decode(audio, **kwargs)
+
+    monkeypatch.setattr(file_session, "decode_upload", slow)
+    env = await session_env()
+    exchange = env.request([], file=_sine_wav()).start()
+    await until(started.is_set, what="decode")
+    assert env.plugin.file_gate.in_flight == 1
+    exchange.disconnect()
+    await asyncio.sleep(0.05)
+    # The decode thread cannot be interrupted: the permit stays held.
+    assert env.plugin.file_gate.in_flight == 1
+    release.set()
+    await until(lambda: env.plugin.file_gate.in_flight == 0, what="permit")
+    assert env.file_factory.file_calls == []  # cancelled before the call
+    await exchange.finish()
+
+
+# @spec ING-FILE-043
+async def test_session_route_peak_memory_is_within_the_bound(session_env):
+    import gc
+    import tracemalloc
+
+    env = await session_env()
+    seconds = env.plugin.config.unary_max_decoded_duration_seconds
+    file = _sine_wav(seconds)
+    exchange = env.request([], file=file)
+    del file
+    gc.collect()
+    tracemalloc.start()
+    tracemalloc.reset_peak()
+    baseline = tracemalloc.get_traced_memory()[0]
+    try:
+        await exchange.finish(timeout=120)
+    finally:
+        grown = tracemalloc.get_traced_memory()[1] - baseline
+        tracemalloc.stop()
+    assert exchange.status == 200, exchange.body[:200]
+    envelope = env.plugin.config.http_multipart_envelope_max_bytes
+    assert grown <= envelope + 4 * 16_000 * seconds + 4 * 1024 * 1024, grown
+    assert grown < 128 * 1024 * 1024, grown

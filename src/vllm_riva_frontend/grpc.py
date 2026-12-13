@@ -32,6 +32,7 @@ from riva.client.proto import riva_audio_pb2 as raudio
 from vllm_riva_frontend import (
     admission,
     errors,
+    file_session,
     frontend,
     lease,
     surfaces,
@@ -1061,7 +1062,7 @@ class RivaServicer(rasr_grpc.RivaSpeechRecognitionServicer):  # type: ignore[mis
         handed_over = False
         try:
             try:
-                locale, samples, words = self._prepare(request)
+                locale, audio, words = self._prepare(request)
             except errors.FrontendError as rejected:
                 await self._unary_boundary(context, deadline)
                 await _abort(plugin, context, rejected, rpc_deadline=deadline)
@@ -1073,10 +1074,10 @@ class RivaServicer(rasr_grpc.RivaSpeechRecognitionServicer):  # type: ignore[mis
             # the call.
             handed_over = True
             try:
-                seconds = len(samples) / frontend.OUTPUT_RATE
+                seconds = _audio_seconds(audio)
                 result = await files.recognize_file(
                     plugin,
-                    samples,
+                    audio,
                     locale,
                     word_time_offsets=words,
                     context=context,
@@ -1111,10 +1112,12 @@ class RivaServicer(rasr_grpc.RivaSpeechRecognitionServicer):  # type: ignore[mis
 
     def _prepare(
         self, request: rasr.RecognizeRequest
-    ) -> tuple[str, np.ndarray, bool]:
-        """The locale, the 16 kHz mono samples and the word-offset request.
+    ) -> tuple[str, np.ndarray | bytes, bool]:
+        """The locale, the audio for the file path and the word-offset request.
 
-        Word offsets are accepted only when the file runs on the factory's
+        The audio is the 16 kHz mono samples on the session path and their
+        WAV on core's path, so only one form outlives this call. Word
+        offsets are accepted only when the file runs on the factory's
         ``transcribe_file`` and the factory supports them.
 
         Sizes are checked on the encoded bytes and the fixed-width cell
@@ -1125,9 +1128,8 @@ class RivaServicer(rasr_grpc.RivaSpeechRecognitionServicer):  # type: ignore[mis
         config = request.config
         settings = plugin.config
         factory = plugin.factory
-        words = getattr(
-            plugin, "file_path", None
-        ) == "session" and lease.supports(factory, "word_time_offsets")
+        session = getattr(plugin, "file_path", None) == file_session.SESSION
+        words = session and lease.supports(factory, "word_time_offsets")
         rejections = validate_recognition_config(
             config,
             served_model=plugin.served_model,
@@ -1171,7 +1173,10 @@ class RivaServicer(rasr_grpc.RivaSpeechRecognitionServicer):  # type: ignore[mis
         # The accessor's copy of the encoded audio is not needed once it is
         # decoded; dropping it keeps it and the WAV from being held together.
         del audio
-        return locale, samples, bool(config.enable_word_time_offsets)
+        offsets = bool(config.enable_word_time_offsets)
+        if session:
+            return locale, samples, offsets
+        return locale, frontend.encode_wav16(samples), offsets
 
     # @spec ING-GRPC-001, ING-GRPC-014
     async def GetRivaSpeechRecognitionConfig(  # noqa: N802 - the stub's name
@@ -1180,6 +1185,15 @@ class RivaServicer(rasr_grpc.RivaSpeechRecognitionServicer):  # type: ignore[mis
         """The static description of the served model (``config_response``)."""
         del request, context
         return config_response(self._plugin)
+
+
+def _audio_seconds(audio: np.ndarray | bytes) -> float:
+    """The duration of a ``Recognize`` file's samples or WAV."""
+    if isinstance(audio, np.ndarray):
+        return len(audio) / frontend.OUTPUT_RATE
+    from vllm_riva_frontend import files
+
+    return files.wav_seconds(audio)
 
 
 def _decode_complete(

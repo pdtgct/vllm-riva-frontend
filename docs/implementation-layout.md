@@ -82,7 +82,10 @@ types.
   only WAV writer; `pcm16` is the only requantization.
 - Decoding, resampling and WAV writing run on the event loop, in the handler's own task: the audio
   frontend's `decode`, `drain` and `reset` and `encode_wav16` are synchronous, and no surface hands
-  them to an executor or a thread. Ground: audio design, Hand-off to the lease (decoding is
+  them to an executor or a thread, with one exception: on the session path the file route decodes
+  a complete upload with core's whole-file decoder on a worker thread, inside the owner's call
+  child, which the owner awaits before it releases (files design, The session path); tests that
+  settle the loop around it wait for the thread explicitly. Ground: audio design, Hand-off to the lease (decoding is
   incremental, in slices of at most `pre_submit_max_samples` decoded samples, over pure NumPy
   tables); the clock seam (`FakeClock.settle` runs the loop until it is idle, which reaches every
   handler's next wait only when no work runs on another thread).

@@ -114,6 +114,18 @@ Realtime dialect) are accepted under either value and do not change the output: 
 normalization follow the checkpoint. Complete files decode greedily, so the file route refuses
 beam search, completion limits and non-default sampling fields.
 
+When the model plugin's factory transcribes complete files itself (`supports_transcribe_file`),
+`Recognize` answers one result per utterance, with word times when `enable_word_time_offsets` is
+set and the factory serves them; `endpointing_config` stays refused on `Recognize`. The file route
+then refuses `prompt`, `hotwords`, `to_language`, `srt`, `vtt` and `diarized_json`, and a
+`language` that does not match the locale (with no `vllm_xargs.locale`, a `language` selects the
+served locale with that language). An unserved `model` answers 400 here, where core's route
+answers 404. Its `verbose_json` has one segment per utterance, whose `seek` is the segment's
+start in whole seconds, as core's own `verbose_json` counts it, not OpenAI's 10 ms frames;
+`avg_logprob`, `temperature` (0.0), `tokens` (empty) and `no_speech_prob` (null) are not
+computed on this stream-packed file path. `stream=true` answers one event with the whole text,
+then usage when asked, then `[DONE]`; token counts in usage are 0.
+
 Every failure the frontend raises carries a stable error code: in the gRPC status details, in the
 Realtime `error` event, and in core's HTTP error shape on the file route. Some refusals carry no
 code and answer as the framework or core does: an HTTP request under `/plugins/riva/` while

@@ -392,7 +392,8 @@ under `response_send_timeout`.
    WAV handed core; the alternative carries no `confidence`, because core's service returns text only
    and the proto makes 0.0 the sentinel for an unset confidence.
 
-It uses no session factory, no full-context algorithm of its own and no second segmenter.
+On core's path it uses no session factory, no full-context algorithm of its own and no second
+segmenter; the session path (below) hands the samples to the factory's file call instead.
 
 **Validation before the permit.** Before taking a permit, `Recognize` validates the complete format
 (or resolves and validates a RIFF header, streaming leaf), the locale, the encoded-request bound,
@@ -454,27 +455,45 @@ What differs:
 - **The call.** The owner calls `transcribe_file(samples, locale=..., **options)` in a child task,
   with the options `open` would take for a stream (punctuation cleanup where supported, word
   offsets when requested and supported). The call is self-contained: it has no engine request ID,
-  and cancelling its task makes the factory end the stream and free its state slot at once. A
-  cause after the permit therefore cancels that task, and the cleanup continuation waits for it to
-  end before releasing. A refusal or failure the call raises is the session seam's and is projected
-  as streams project it (`busy` for capacity, `service_unavailable` for a dead engine), never
-  re-raised to core's exception handlers.
+  and cancelling its task makes the factory end the stream and take over its cleanup; the stream's
+  state slot frees when its generation ends, not at the cancellation. A cause after the permit
+  therefore cancels that task, and the cleanup continuation waits for it to end before releasing;
+  a call that has not ended by the cleanup deadline is logged and still awaited. A refusal or
+  failure the call raises, even synchronously, is the session seam's and is projected as streams
+  project it (`busy` for capacity, `service_unavailable` for a dead engine), never re-raised to
+  core's exception handlers; a dead engine also escalates to the plugin's fault, as on the stream
+  path.
 - **Audio.** `Recognize` hands the call the samples it already decodes (no WAV). The route decodes
-  the upload with core's own audio decoder, in memory and off the event loop, to mono 16 kHz,
-  within `unary_max_decoded_duration_seconds` and core's decode-byte limit, before taking a permit;
-  a decoder failure is projected as core's are.
-- **The route's request.** The locale is `vllm_xargs.locale`, else the factory's default. Fields
-  the call cannot honour are refused before the permit: another `model`, a `language` that is not
-  the locale's language, a non-empty `prompt` or `hotwords`, response formats other than `json`,
+  the upload with core's own audio decoder, in memory, to mono 16 kHz, within
+  `unary_max_decoded_duration_seconds` and core's decode-byte limit; a decoder failure is projected
+  as core's are. The decode runs inside the call child, after the permit and under
+  `file_execution_timeout`, so the gate bounds concurrent decodes as on core's path. It runs on a
+  worker thread, the one exception to the frontend's on-loop decoding: core's decoder is
+  synchronous and whole-file, and a long file would block the loop. The thread cannot be
+  interrupted, so a cancellation during the decode takes effect when it ends, before
+  `transcribe_file` is called, and the owner's cleanup counts the decode among the call's pending
+  work. The duration and decode-byte limits bound how long it runs. Once the route has built the
+  call, only the decode holds the upload: the request and its upload object are dropped.
+- **The route's request.** The locale is `vllm_xargs.locale`; else a `language` that names the
+  default locale's language or exactly one served locale's language selects that locale; else the
+  factory's default, resolved as a stream's is (with no default, a locale is required). Fields
+  the call cannot honour are refused before the permit: a `model` core's model registry does not
+  serve as a base model (400 here; core's own route answers 404), a `language` that is not the
+  locale's language, a non-empty `prompt`, `hotwords` or `to_language`, response formats other than `json`,
   `text` and `verbose_json` (core's route builds no others either), word timestamps without the
   factory's word offsets, and `stream=true` with `verbose_json`.
 - **The route's response.** The frontend builds core's shapes from the transcript: `json` and
   `text` answer `{"text", "usage"}` as core's route does; `verbose_json` answers one segment per
-  final (from the previous final's end to its own processed audio) and, when asked, the words in
-  seconds; core's log-probability fields have no transducer counterpart and carry neutral values.
-  `stream=true` answers one event with the whole text, a usage event when asked, then `[DONE]`: the
-  call returns once, so there is nothing earlier to stream.
-- **`Recognize`'s response.** One result per final, in order, as streaming finals are projected:
+  final (from the previous final's end to its own processed audio, `seek` the start in whole
+  seconds as core counts it, `compression_ratio` computed from the text as core does) and, when asked, the words in
+  seconds. The fields with no source on this path are not computed: `avg_logprob` and
+  `temperature` are 0.0, `tokens` is empty (the finals carry no token IDs) and `no_speech_prob` is
+  null, as on core's path.
+  `stream=true` answers one event with the whole text, a usage event when asked (or forced by core's
+  option), then `[DONE]`: the call returns once, so there is nothing earlier to stream. Token
+  counts are not computed on this path, so usage reports them as 0.
+- **`Recognize`'s response.** One result per final, in order, as streaming finals are projected
+  (a transcript the response cannot be built from is `internal`):
   the final's text, confidence at the proto's unset 0.0, its words when `enable_word_time_offsets`
   asked and the factory supports them (accepted only then), and `audio_processed` the audio
   processed when the utterance closed. A file without a final answers one empty result over the
@@ -494,7 +513,13 @@ allocations; core's decode memory is not counted.
   `float32` samples (at most 600 s x 16 kHz x 4 bytes, 38 MB), the resampler's per-slice state and
   temporary arrays (decode runs in slices, below 1 MB each; a 4 MiB allowance), and the WAV (19 MB
   at 600 s). At most `unary_max_encoded_audio_bytes + 6 x 16000 x unary_max_decoded_duration_seconds
-  + 44` bytes plus the 4 MiB allowance (about 91 MiB at the defaults).
+  + 44` bytes plus the 4 MiB allowance (about 91 MiB at the defaults). On the session path there is
+  no WAV: the samples go to the factory's call, and on core's path only the WAV outlives validation.
+- **Route on the session path:** the upload bytes the decode holds (up to the file bound) and the
+  decoded `float32` samples (38 MB at 600 s); the request's upload object is dropped once the call
+  is built. At most `http_multipart_envelope_max_bytes + 4 x 16000 x
+  unary_max_decoded_duration_seconds` bytes plus a 4 MiB allowance (about 73 MiB at the defaults),
+  excluding core's decode memory.
 
 The per-owner bound is the larger of the two formulas, so it grows with the configured upload and
 duration limits. At the default configuration both paths stay under 128 MiB, which is the
@@ -569,7 +594,12 @@ failure.
    inspect finish reasons.
 2. Exact-locale transport on the route for clients that cannot name a locale in `vllm_xargs`: they
    rely on the model's language mapping, including `language_locales`.
-3. Equivalence depends on core's audio decoder returning the integer-exact 16-bit values; a decode
+3. `endpointing_config` on `Recognize` stays refused on both paths. Trigger: a client that needs
+   a non-default end-of-utterance window for complete files. Shape: pass the stream's
+   `EndpointingOptions` (ING-EOU-008) to `transcribe_file`, which takes `open`'s options.
+4. Token IDs in `verbose_json` segments on the session path. Trigger: the session's reports carry
+   their label IDs. Shape: fill `tokens` from them.
+5. Equivalence depends on core's audio decoder returning the integer-exact 16-bit values; a decode
    backend that rescales or dithers would break it. A CPU test fixes the expectation.
 
 ## References
