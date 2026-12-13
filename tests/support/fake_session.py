@@ -673,14 +673,20 @@ class FakeLease:
     def _model_flush(self, final_text: str) -> Report:
         if self._pending:
             real, self._pending = self._pending, 0
-            # The terminal report carries the tail's labels.
-            self._unit(real, -(-real // FRAME_SAMPLES))
+            # The terminal report carries the tail's labels: the final-tail
+            # unit never closes a model segment.
+            self._unit(real, -(-real // FRAME_SAMPLES), tail=True)
         if not self._segment and final_text and not self.scripted_units:
             self._segment = [(MARK + final_text, self._origin, 1.0)]
         return self._close("terminal")
 
     def _unit(
-        self, real: int, frames: int, *, padded: bool = False
+        self,
+        real: int,
+        frames: int,
+        *,
+        padded: bool = False,
+        tail: bool = False,
     ) -> list[Report]:
         unit = self.units.popleft() if self.units else Unit([])
         if unit.misaligned:
@@ -694,7 +700,7 @@ class FakeLease:
         self._origin += frames
         self.processed += real
         text = decode(piece for piece, *_ in self._segment)
-        if unit.eou and not padded and text.strip():
+        if unit.eou and not padded and not tail and text.strip():
             return [self._close("model")]
         if text == self._sent_text:
             return []

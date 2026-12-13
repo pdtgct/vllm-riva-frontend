@@ -269,8 +269,9 @@ class _Resampler:
     down=1``: 41 taps, Kaiser window with beta 5.0, cutoff at the input's
     Nyquist frequency, gain 2. Zero-stuffing and filtering with carried
     state, discarding the 20-sample delay once per segment and draining the
-    20-sample lookahead once at finalization, reproduces ``resample_poly``
-    of the whole segment for any split into pieces.
+    20-sample lookahead once at the segment's end (finalization or a forced
+    end-of-utterance), reproduces ``resample_poly`` of the whole segment for
+    any split into pieces.
     """
 
     _HALF = 20

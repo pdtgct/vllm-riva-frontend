@@ -42,7 +42,7 @@ import contextlib
 import enum
 import inspect
 import math
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol, TypeVar, runtime_checkable
 
@@ -207,7 +207,7 @@ def check_report(report: Any, *, terminal: bool = False) -> str | None:
         return None
     if reason is None:
         return "an open report carries words"
-    if not isinstance(words, Iterable) or isinstance(words, str | bytes):
+    if not isinstance(words, Sequence) or isinstance(words, str | bytes):
         return "a report's words are not a sequence"
     for word in words:
         if not isinstance(getattr(word, "word", None), str):

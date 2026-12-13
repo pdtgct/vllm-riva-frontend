@@ -152,7 +152,9 @@ async def _abandon_open(seam: Any) -> tuple[Any, Any]:
 async def _break(seam: Any, lease: Any) -> None:
     """Fail an open lease by cancelling a suspended ``feed``."""
     block = seam.slow(lease, "feed")
-    samples = np.zeros(1600, dtype=np.float32)
+    # One whole unit, so the suspended feed awaits its unit's outcome at any
+    # geometry.
+    samples = np.zeros(seam.unit_samples(lease), dtype=np.float32)
     feed = asyncio.create_task(lease.feed(samples, on_accepted=lambda n: None))
     await asyncio.wait_for(block.entered.wait(), LIMIT)
     await _cancelled(feed)
@@ -990,6 +992,17 @@ def _require(factory: Any, option: str) -> None:
         pytest.skip(f"the factory does not declare supports_{option}")
 
 
+def _at(seam: Any, lease: Any, frame: int) -> int:
+    """In-unit ``frame``, clamped to the lease's next unit.
+
+    A unit holds ``unit_samples / (16 * frame_ms)`` frames: one at an 80 ms
+    cadence, more at longer ones. The segment cases place labels on later
+    frames where the unit has them and on its last frame otherwise.
+    """
+    frames = max(1, int(seam.unit_samples(lease)) // (16 * int(seam.frame_ms)))
+    return min(frame, frames - 1)
+
+
 async def _open_with(factory: Any, **options: Any) -> Any:
     lease = await factory.open(locale=_locale(factory), **options)
     await settle()
@@ -1039,11 +1052,12 @@ async def test_a_model_eou_closes_the_segment_and_the_next_opens(seam):
     _require(seam.factory, "endpointing")
     lease = await _open_with(seam.factory)
     unit = seam.unit_samples(lease)
-    seam.script_unit(lease, [(WE, 0, 0.9), (GO, 1, 0.8)])
+    seam.script_unit(lease, [(WE, 0, 0.9), (GO, _at(seam, lease, 1), 0.8)])
     first = await _feed(lease, unit)
+    late = _at(seam, lease, 1)
     seam.script_unit(
         lease,
-        [(TO, 0, 0.9), (WORK, 1, 0.9), (ING, 1, 0.9), (DOT, 1, 0.9)],
+        [(TO, 0, 0.9), (WORK, late, 0.9), (ING, late, 0.9), (DOT, late, 0.9)],
         eou=True,
     )
     second = await _feed(lease, seam.unit_samples(lease))
@@ -1091,24 +1105,29 @@ async def test_a_forced_eou_pads_closes_and_counts_only_real_audio(seam):
     _require(factory, "endpointing")
     lease = await _open_with(factory)
     unit = seam.unit_samples(lease)
-    frame = 16 * seam.frame_ms
     seam.script_unit(lease, [(WE, 0, 0.9)])
     opened = await _feed(lease, unit)
-    # One frame of real audio is left over: the padded unit keeps labels of
-    # frame 0 only.
-    seam.script_unit(lease, [(GO, 0, 0.9), (TIME, 1, 0.9)])
-    forced = await _feed(lease, frame, force_segment=True)
+    # Half a frame of real audio is left over, so the padded unit keeps the
+    # labels of its first frame only; a label on a later frame, where the
+    # unit has one, is dropped.
+    remainder = 8 * seam.frame_ms
+    labels = [(GO, 0, 0.9)]
+    if _at(seam, lease, 1) == 1:
+        labels.append((TIME, 1, 0.9))
+    seam.script_unit(lease, labels)
+    forced = await _feed(lease, remainder, force_segment=True)
     # A force with nothing left still closes the (empty) segment.
     empty = await _feed(lease, 0, force_segment=True)
     seam.script_unit(lease, [(IT, 0, 0.9)])
-    after = await _feed(lease, seam.unit_samples(lease))
+    later = seam.unit_samples(lease)
+    after = await _feed(lease, later)
 
     assert [_shape(r) for r in opened] == [(0, "we", None)]
     assert _shape(forced[-1]) == (0, "we go", "forced")
-    assert forced[-1].processed_samples == unit + frame
+    assert forced[-1].processed_samples == unit + remainder
     assert [_shape(r) for r in empty] == [(1, "", "forced")]
     assert [r.generation for r in after] == [2]
-    assert after[-1].processed_samples == 2 * unit + frame
+    assert after[-1].processed_samples == unit + remainder + later
     terminal = await _end(lease)
     assert _shape(terminal) == (2, "it", "terminal")
 
@@ -1122,7 +1141,11 @@ async def test_word_times_and_confidence_come_on_closed_reports_only(seam):
     lease = await _open_with(factory, word_time_offsets=True)
     seam.script_unit(lease, [(WE, 0, 0.5)])
     opened = await _feed(lease, seam.unit_samples(lease))
-    seam.script_unit(lease, [(GO, 1, 1.0), (DOT, 2, 0.75)], eou=True)
+    seam.script_unit(
+        lease,
+        [(GO, _at(seam, lease, 1), 1.0), (DOT, _at(seam, lease, 2), 0.75)],
+        eou=True,
+    )
     closed = await _feed(lease, seam.unit_samples(lease))
 
     assert opened and all(r.words is None for r in opened)
@@ -1149,6 +1172,20 @@ async def test_word_times_and_confidence_come_on_closed_reports_only(seam):
     terminal = await _end(lease)
     assert terminal.reason == "terminal"
     assert isinstance(terminal.words, tuple)
+
+
+# @spec ING-CORE-033, ING-EOU-006, ING-LIFE-017
+@pytest.mark.asyncio
+async def test_the_final_tail_never_closes_a_model_segment(seam):
+    _require(seam.factory, "endpointing")
+    lease = await _open_with(seam.factory)
+    seam.script_unit(lease, [(WE, 0, 0.9)], eou=True)
+    # Less than a unit: the labels arrive only with the final tail.
+    opened = await _feed(lease, 8 * seam.frame_ms)
+    terminal = await _end(lease)
+
+    assert opened == []
+    assert _shape(terminal) == (0, "we", "terminal")
 
 
 # @spec ING-CORE-033, ING-EOU-006

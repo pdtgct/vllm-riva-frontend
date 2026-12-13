@@ -1245,7 +1245,7 @@ class RealtimeAdapter:
                 await self._update(event["session"])
         return False
 
-    # @spec ING-NIMWS-018, ING-LIFE-065, ING-NIMWS-023
+    # @spec ING-NIMWS-018, ING-LIFE-065, ING-NIMWS-023, ING-FE-023
     async def _append(
         self, payload: str, runtime_config: Mapping[str, str]
     ) -> None:

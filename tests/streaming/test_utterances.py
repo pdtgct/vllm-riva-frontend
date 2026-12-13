@@ -63,7 +63,9 @@ def test_every_refused_endpointing_field_is_named():
 
 
 # @spec ING-EOU-008
-@pytest.mark.parametrize("value", [-80, 80.5, float("inf"), float("nan")])
+@pytest.mark.parametrize(
+    "value", [-80, 80.5, float("inf"), float("nan"), 2**31, 10**400]
+)
 def test_a_stop_history_that_is_not_a_whole_number_is_invalid(value):
     options, refused = utterances.resolve_endpointing(
         {"stop_history": value}, supported=True, section="endpointing_config"
@@ -71,6 +73,20 @@ def test_a_stop_history_that_is_not_a_whole_number_is_invalid(value):
     assert options is None
     assert [(e.code, e.fields) for e in refused] == [
         ("invalid_config_field", ("stop_history",))
+    ]
+
+
+# @spec ING-EOU-008
+@pytest.mark.parametrize(
+    "name", ["stop_threshold", "start_history", "start_threshold"]
+)
+def test_an_oversized_default_only_value_is_unsupported(name):
+    options, refused = utterances.resolve_endpointing(
+        {name: 10**400}, supported=True, section="endpointing_config"
+    )
+    assert options is None
+    assert [(e.code, e.fields) for e in refused] == [
+        ("unsupported_capability", (name,))
     ]
 
 

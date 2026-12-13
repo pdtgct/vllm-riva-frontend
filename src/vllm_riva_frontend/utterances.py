@@ -37,6 +37,17 @@ _SECOND_PASS = ("stop_history_eou", "stop_threshold_eou")
 
 #: The proto carries thresholds as 32-bit floats.
 _FLOAT32_TOLERANCE = 1e-6
+#: The proto carries ``stop_history`` as an ``int32``.
+_INT32_MAX = 2**31 - 1
+
+
+def _as_float(value: Any) -> float | None:
+    """``value`` as a finite float, or ``None`` (too large, NaN, infinite)."""
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
 
 
 def _rejection(code: str, name: str, detail: str) -> errors.FrontendError:
@@ -90,8 +101,10 @@ def resolve_endpointing(
                 )
             )
     for name, default in _DEFAULT_ONLY.items():
-        if name in present and not math.isclose(
-            float(present[name]), default, rel_tol=_FLOAT32_TOLERANCE
+        number = _as_float(present.get(name, default))
+        if name in present and (
+            number is None
+            or not math.isclose(number, default, rel_tol=_FLOAT32_TOLERANCE)
         ):
             found.append(
                 _rejection(
@@ -101,8 +114,11 @@ def resolve_endpointing(
                 )
             )
     stop = present.get("stop_history")
+    stop_number = None if stop is None else _as_float(stop)
     if stop is not None and (
-        not math.isfinite(stop) or stop < 0 or float(stop) != int(stop)
+        stop_number is None
+        or not 0 < stop_number <= _INT32_MAX
+        or stop_number != int(stop_number)
     ):
         found.append(
             _rejection(

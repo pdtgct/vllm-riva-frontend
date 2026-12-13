@@ -134,7 +134,10 @@ async def test_unsupported_endpointing_values_leave_the_session_unconfigured(
 
 
 # @spec ING-NIMWS-022, ING-EOU-008
-async def test_an_overflowing_stop_history_is_a_field_rejection(finals):
+@pytest.mark.parametrize("literal", ["1e309", "1" + "0" * 400])
+async def test_an_overflowing_stop_history_is_a_field_rejection(
+    finals, literal
+):
     client = RealtimeClient(finals.app, finals.clock)
     assert await client.connect()
     await client.next()
@@ -144,7 +147,7 @@ async def test_an_overflowing_stop_history_is_a_field_rejection(finals):
         {"type": "transcription_session.update", "session": session}
     )
     await client.send_text(
-        text.replace('"stop_history": 0', '"stop_history": 1e309')
+        text.replace('"stop_history": 0', f'"stop_history": {literal}')
     )
     event = await client.next()
     assert error_code(event) == "invalid_config_field"
@@ -420,3 +423,17 @@ async def test_shutdown_finalization_after_segment_finals(clock):
         assert before[-1] is completed[-1]
         await served.clock.advance(10)
         await asyncio.wait_for(drain, 5.0)
+
+
+# @spec ING-NIMWS-023, ING-FE-023
+async def test_force_eou_at_8_khz_feeds_the_resampler_lookahead(finals):
+    session = default_session()
+    session["input_audio_params"] = {"sample_rate_hz": 8_000, "num_channels": 1}
+    client = await _client(finals, session)
+    lease = served_lease(finals)
+    await client.send(_append(b"\x01\x00" * 160, force_eou="true"))
+    await client.send(_append(b"\x01\x00" * 160))
+    await client.send(DONE)
+    await client.outcome()
+    assert lease.forces[:3] == [False, True, False]
+    assert [piece.size for piece in lease.fed[:3]] == [300, 20, 300]
