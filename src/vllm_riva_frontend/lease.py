@@ -148,6 +148,16 @@ class SessionFactory(Protocol):
     ``supports``, which takes an absent flag as false, and passes an option
     only when its flag is true, so it never passes an option a factory
     lacks.
+
+    A factory that declares ``supports_transcribe_file`` also offers
+    ``async transcribe_file(samples, *, locale, endpointing=None,
+    word_time_offsets=False, punctuation_cleanup=False)``: one complete file
+    as one stream, returning a transcript with ``finals`` (the closed,
+    non-empty reports in order), ``text``, ``words`` and
+    ``processed_samples``. It refuses and fails as ``open`` and the lease
+    do, and a cancellation of the awaiting task ends its stream. Both
+    complete-file entries call it when declared (files leaf); it is not a
+    protocol member either.
     """
 
     locales: frozenset[str]

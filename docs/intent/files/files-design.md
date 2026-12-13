@@ -434,6 +434,52 @@ upload artifact is created on success, rejection, cancellation, disconnect, shut
 The same holds for the file route's whole request path. Client fixture reads and test-result writes
 are outside this prohibition.
 
+## The session path
+
+A session factory that declares `supports_transcribe_file` transcribes a complete file itself, as
+one input-driven stream, and returns its per-utterance finals (the model plugin's file call). On
+such a server, `init_state` chooses that call as the complete-file path once the factory is known
+and logs the choice; otherwise files run on core's service as above. Files are sized only where
+core serves transcription, so a factory whose file call has no core service beside it leaves files
+disabled, with a warning. Older model plugins and cores therefore keep core's path unchanged.
+
+What stays the same on both paths: the files-enabled flag, the route's registration beside core's
+route, the ingress cap and file-owner sub-cap, the request guard, the gate and its permit, the
+owner's causes, deadlines (`file_execution_timeout`, the RPC deadline, the send bound), the
+cleanup continuation and the exactly-once release of the permit, file-owner slot, admission and
+load count.
+
+What differs:
+
+- **The call.** The owner calls `transcribe_file(samples, locale=..., **options)` in a child task,
+  with the options `open` would take for a stream (punctuation cleanup where supported, word
+  offsets when requested and supported). The call is self-contained: it has no engine request ID,
+  and cancelling its task makes the factory end the stream and free its state slot at once. A
+  cause after the permit therefore cancels that task, and the cleanup continuation waits for it to
+  end before releasing. A refusal or failure the call raises is the session seam's and is projected
+  as streams project it (`busy` for capacity, `service_unavailable` for a dead engine), never
+  re-raised to core's exception handlers.
+- **Audio.** `Recognize` hands the call the samples it already decodes (no WAV). The route decodes
+  the upload with core's own audio decoder, in memory and off the event loop, to mono 16 kHz,
+  within `unary_max_decoded_duration_seconds` and core's decode-byte limit, before taking a permit;
+  a decoder failure is projected as core's are.
+- **The route's request.** The locale is `vllm_xargs.locale`, else the factory's default. Fields
+  the call cannot honour are refused before the permit: another `model`, a `language` that is not
+  the locale's language, a non-empty `prompt` or `hotwords`, response formats other than `json`,
+  `text` and `verbose_json` (core's route builds no others either), word timestamps without the
+  factory's word offsets, and `stream=true` with `verbose_json`.
+- **The route's response.** The frontend builds core's shapes from the transcript: `json` and
+  `text` answer `{"text", "usage"}` as core's route does; `verbose_json` answers one segment per
+  final (from the previous final's end to its own processed audio) and, when asked, the words in
+  seconds; core's log-probability fields have no transducer counterpart and carry neutral values.
+  `stream=true` answers one event with the whole text, a usage event when asked, then `[DONE]`: the
+  call returns once, so there is nothing earlier to stream.
+- **`Recognize`'s response.** One result per final, in order, as streaming finals are projected:
+  the final's text, confidence at the proto's unset 0.0, its words when `enable_word_time_offsets`
+  asked and the factory supports them (accepted only then), and `audio_processed` the audio
+  processed when the utterance closed. A file without a final answers one empty result over the
+  whole file.
+
 ## Memory per owner
 
 A file owner holds these simultaneous copies, all bounded by configuration. These are the counted
@@ -479,7 +525,9 @@ failure.
 
 | Decision | Chosen | Alternatives Considered | Rationale |
 | --- | --- | --- | --- |
-| Complete files | Core's transcription service through one gate | A stream at a long cadence; a second algorithm | The model's file path exists for this; a second code path would drift from streams |
+| Complete files | Core's transcription service through one gate; the factory's `transcribe_file` instead when the factory declares it | A stream at a long cadence; a second algorithm | The model's file path exists for this; a second code path would drift from streams. A factory whose file call runs the stream's own transition is that path, answered per utterance |
+| Session-path route response | Core's shapes built by the frontend from the transcript; `stream=true` as one event | Refuse `verbose_json` and `stream=true`; a NIM HTTP shape | OpenAI-style clients keep working; the neutral log-probability fields are the cost of core's required segment fields |
+| Session-path `Recognize` | One result per final | One joined result | Matches the per-utterance finals of streams and keeps each utterance's processed audio and words |
 | HTTP route | A route of its own, `POST /plugins/riva/v1/audio/transcriptions`, added beside core's, with in-memory parsing, gate and guard, calling core's service | Override core's `POST /v1/audio/transcriptions`; middleware that buffers and replays the body to core's route | An override changes core's own surface, so core's route would behave differently depending on which plugins are loaded; core's form parser spools large uploads to disk and a replayed body would be parsed twice; middleware also cannot refuse before core reads the form |
 | Core's file route | Untouched, outside the frontend's ingress cap, gate and guard; operators do not expose it to untrusted clients, before and after the model's own refusal takes effect | Guard or gate it from the frontend | Guarding core's route means intercepting it, which the namespace decision rules out; its traffic is core's. The model plugin's refusal will cover beam search and completion limits once core passes the request fields, but files on that route still bypass the frontend's gate and compete with streams for slots |
 | File-route response | Core's OpenAI shape | A Speech NIM HTTP shape | The tenet: core's service satisfies the contract; a NIM HTTP response is a non-goal |

@@ -1,0 +1,418 @@
+"""Complete files on the session factory's ``transcribe_file``.
+
+A factory that declares ``supports_transcribe_file`` takes both file
+entries off core's service: ``Recognize`` answers one result per final, the
+route builds core's response shapes from the transcript, and the gate, the
+owner and its accounting stay as on core's path.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from dataclasses import dataclass
+from typing import Any
+
+import grpc
+import numpy as np
+import pytest
+from support.audio import pcm16_bytes, pcm16_sine, wav_bytes
+from support.fake_session import (
+    Block,
+    FakeSessionFactory,
+    Raise,
+    Report,
+    Return,
+    Word,
+    failed,
+    refused,
+)
+from support.grpc_harness import FakeServicerContext
+from support.http import until
+from support.riva import recognize, recognize_request
+
+
+@dataclass(frozen=True)
+class Transcript:
+    """The shape ``transcribe_file`` returns."""
+
+    finals: tuple[Any, ...]
+    text: str
+    words: tuple[Any, ...] | None
+    processed_samples: int
+
+
+def transcript(
+    *finals: tuple[str, int, tuple[Any, ...] | None],
+    processed: int = 16_000,
+    joins: bool = False,
+) -> Transcript:
+    """A transcript of ``(text, processed_samples, words)`` finals."""
+    reports = tuple(
+        Report(
+            generation=index,
+            text=text,
+            reason="terminal" if index == len(finals) - 1 else "model",
+            processed_samples=samples,
+            joins_previous=joins and index > 0,
+            words=words,
+        )
+        for index, (text, samples, words) in enumerate(finals)
+    )
+    words = [w for _, _, ws in finals for w in (ws or ())]
+    return Transcript(
+        finals=reports,
+        text=" ".join(text for text, _, _ in finals),
+        words=tuple(words)
+        if any(ws is not None for _, _, ws in finals)
+        else None,
+        processed_samples=processed,
+    )
+
+
+class FileFactory(FakeSessionFactory):
+    """A fake factory that also transcribes complete files."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.supports_transcribe_file = True
+        self.file_calls: list[tuple[np.ndarray, dict[str, Any]]] = []
+        self.file_script: list[Any] = []
+        self.file_cancelled = 0
+
+    async def transcribe_file(self, samples: np.ndarray, **options: Any) -> Any:
+        self.file_calls.append((samples, options))
+        step = self.file_script.pop(0) if self.file_script else Return()
+        try:
+            if isinstance(step, Block):
+                step.entered.set()
+                await step.released.wait()
+                step = step.then
+        except asyncio.CancelledError:
+            self.file_cancelled += 1
+            raise
+        if isinstance(step, Raise):
+            raise step.exc
+        value = step.value
+        if value is Return().value:
+            return transcript(
+                ("hello world", len(samples), None), processed=len(samples)
+            )
+        return value
+
+
+def _sine_wav(seconds: float = 1.0) -> bytes:
+    return wav_bytes(pcm16_bytes(pcm16_sine(seconds)))
+
+
+async def _call(env, request, context=None):
+    return await asyncio.wait_for(
+        recognize(
+            env.plugin.servicer, request, context or FakeServicerContext()
+        ),
+        5,
+    )
+
+
+@pytest.fixture
+async def session_env(files_env, clock):
+    async def make(**factory: Any) -> Any:
+        fake = FileFactory(clock=clock, **factory)
+        env = await files_env(factory=fake)
+        env.file_factory = fake
+        return env
+
+    return make
+
+
+# ------------------------------------------------------------ the path
+
+
+# @spec ING-FILE-092
+async def test_a_factory_with_transcribe_file_is_the_file_path(
+    session_env, caplog
+):
+    caplog.set_level(logging.INFO)
+    env = await session_env()
+    assert env.plugin.file_path == "session"
+    assert any("transcribe_file" in r.getMessage() for r in caplog.records)
+
+
+# @spec ING-FILE-092
+async def test_a_factory_without_it_keeps_core_s_service(files_env):
+    env = await files_env()
+    assert env.plugin.file_path == "core"
+
+
+# @spec ING-FILE-092
+async def test_without_core_s_service_files_stay_disabled(
+    files_env, clock, caplog
+):
+    caplog.set_level(logging.WARNING)
+    env = await files_env(factory=FileFactory(clock=clock), tasks=("realtime",))
+    assert env.plugin.files_enabled is False
+    assert env.plugin.file_path is None
+    assert any(
+        "complete files are disabled" in r.getMessage() for r in caplog.records
+    )
+
+
+# ------------------------------------------------------------ Recognize
+
+
+# @spec ING-FILE-096, ING-FILE-097
+async def test_recognize_answers_one_result_per_final(session_env):
+    env = await session_env(supports_punctuation_cleanup=True)
+    words = (Word("hello", 0, 80, 0.9), Word("there", 160, 240, 0.7))
+    env.file_factory.file_script.append(
+        Return(
+            transcript(
+                ("hello there", 8_000, words),
+                ("bye", 16_000, (Word("bye", 400, 480, 0.5),)),
+            )
+        )
+    )
+    audio = pcm16_bytes(pcm16_sine(1.0))
+    outcome = await _call(env, recognize_request(audio, language_code="en-US"))
+
+    assert outcome.status is grpc.StatusCode.OK, outcome.details
+    samples, options = env.file_factory.file_calls[0]
+    assert samples.dtype == np.float32 and samples.size == 16_000
+    assert options == {"locale": "en-US", "punctuation_cleanup": True}
+    assert env.service.calls == []  # core's service is not called
+    results = outcome.response.results
+    assert [r.alternatives[0].transcript for r in results] == [
+        "hello there",
+        "bye",
+    ]
+    assert [r.audio_processed for r in results] == [0.5, 1.0]
+    assert [r.alternatives[0].confidence for r in results] == [0.0, 0.0]
+    assert [w.word for w in results[0].alternatives[0].words] == [
+        "hello",
+        "there",
+    ]
+    assert results[1].alternatives[0].words[0].start_time == 400
+
+
+# @spec ING-FILE-096
+async def test_recognize_without_a_final_answers_one_empty_result(session_env):
+    env = await session_env()
+    env.file_factory.file_script.append(Return(transcript(processed=16_000)))
+    outcome = await _call(env, recognize_request(pcm16_bytes(pcm16_sine(1.0))))
+    assert outcome.status is grpc.StatusCode.OK, outcome.details
+    (result,) = outcome.response.results
+    assert result.alternatives[0].transcript == ""
+    assert result.audio_processed == 1.0
+
+
+# @spec ING-FILE-096, ING-GRPC-023
+async def test_recognize_word_offsets_follow_the_factory(session_env):
+    env = await session_env(supports_word_time_offsets=True)
+    audio = pcm16_bytes(pcm16_sine(0.5))
+    outcome = await _call(
+        env, recognize_request(audio, enable_word_time_offsets=True)
+    )
+    assert outcome.status is grpc.StatusCode.OK, outcome.details
+    assert env.file_factory.file_calls[0][1]["word_time_offsets"] is True
+
+    plain = await session_env()
+    refused_outcome = await _call(
+        plain, recognize_request(audio, enable_word_time_offsets=True)
+    )
+    assert refused_outcome.status is grpc.StatusCode.INVALID_ARGUMENT
+    assert "enable_word_time_offsets" in refused_outcome.details
+    assert plain.file_factory.file_calls == []
+
+
+# @spec ING-FILE-097
+@pytest.mark.parametrize(
+    ("error", "status"),
+    [
+        (refused("capacity"), grpc.StatusCode.RESOURCE_EXHAUSTED),
+        (refused("locale"), grpc.StatusCode.INVALID_ARGUMENT),
+        (failed("engine_dead"), grpc.StatusCode.UNAVAILABLE),
+        (failed("abnormal_end"), grpc.StatusCode.INTERNAL),
+    ],
+)
+async def test_recognize_projects_the_session_s_errors(
+    session_env, error, status
+):
+    env = await session_env()
+    env.file_factory.file_script.append(Raise(error))
+    outcome = await _call(env, recognize_request(pcm16_bytes(pcm16_sine(0.2))))
+    assert outcome.status is status, outcome.details
+    assert env.plugin.file_gate.in_flight == 0
+
+
+# @spec ING-FILE-097, ING-FILE-086
+async def test_a_cancelled_recognize_cancels_the_call_and_releases(
+    session_env,
+):
+    env = await session_env()
+    block = Block()
+    env.file_factory.file_script.append(block)
+    context = FakeServicerContext()
+    task = asyncio.ensure_future(
+        recognize(
+            env.plugin.servicer,
+            recognize_request(pcm16_bytes(pcm16_sine(0.2))),
+            context,
+        )
+    )
+    await until(lambda: block.entered.is_set(), what="transcribe_file")
+    assert env.plugin.file_gate.in_flight == 1
+    context.cancel()
+    await asyncio.wait_for(task, 5)
+    await until(lambda: env.file_factory.file_cancelled == 1, what="cancel")
+    await until(lambda: env.plugin.file_gate.in_flight == 0, what="permit")
+
+
+# ------------------------------------------------------------ the route
+
+
+async def _post(env, fields=(), file=None):
+    exchange = env.request(list(fields), file=file or _sine_wav())
+    return await exchange.finish()
+
+
+# @spec ING-FILE-093, ING-FILE-094, ING-FILE-095
+async def test_route_json_answers_core_s_shape(session_env):
+    env = await session_env()
+    exchange = await _post(env)
+    assert exchange.status == 200, exchange.body
+    assert exchange.json() == {
+        "text": "hello world",
+        "usage": {"type": "duration", "seconds": 1},
+    }
+    samples, options = env.file_factory.file_calls[0]
+    assert samples.dtype == np.float32
+    assert abs(samples.size - 16_000) <= 1
+    assert options == {"locale": "auto"}
+    assert env.service.calls == []
+
+
+# @spec ING-FILE-095
+async def test_route_verbose_json_has_a_segment_per_final_and_words(
+    session_env,
+):
+    env = await session_env(supports_word_time_offsets=True)
+    env.file_factory.file_script.append(
+        Return(
+            transcript(
+                ("hello", 8_000, (Word("hello", 0, 160, 0.9),)),
+                ("bye", 16_000, (Word("bye", 560, 640, 0.8),)),
+            )
+        )
+    )
+    exchange = await _post(
+        env,
+        [
+            ("response_format", "verbose_json"),
+            ("timestamp_granularities[]", "word"),
+            ("vllm_xargs", json.dumps({"locale": "en-US"})),
+        ],
+    )
+    assert exchange.status == 200, exchange.body
+    body = exchange.json()
+    assert body["language"] == "en"
+    assert body["duration"] == 1.0
+    assert [
+        (s["id"], s["start"], s["end"], s["text"]) for s in body["segments"]
+    ] == [
+        (0, 0.0, 0.5, "hello"),
+        (1, 0.5, 1.0, "bye"),
+    ]
+    assert body["words"] == [
+        {"word": "hello", "start": 0.0, "end": 0.16},
+        {"word": "bye", "start": 0.56, "end": 0.64},
+    ]
+    assert env.file_factory.file_calls[0][1]["word_time_offsets"] is True
+
+
+# @spec ING-FILE-095
+async def test_route_stream_answers_one_event_then_done(session_env):
+    env = await session_env()
+    exchange = await _post(
+        env, [("stream", "true"), ("stream_include_usage", "true")]
+    )
+    assert exchange.status == 200, exchange.body
+    assert exchange.response_headers["content-type"].startswith(
+        "text/event-stream"
+    )
+    events = [
+        line[len("data: ") :]
+        for line in exchange.body.decode().split("\n\n")
+        if line
+    ]
+    assert events[-1] == "[DONE]"
+    first = json.loads(events[0])
+    assert first["object"] == "transcription.chunk"
+    assert first["choices"][0]["delta"]["content"] == "hello world"
+    assert "usage" in json.loads(events[1])
+
+
+# @spec ING-FILE-093
+@pytest.mark.parametrize(
+    ("fields", "named"),
+    [
+        ([("prompt", "a hint")], "prompt"),
+        ([("response_format", "srt")], "response_format"),
+        (
+            [
+                ("response_format", "verbose_json"),
+                ("timestamp_granularities[]", "word"),
+            ],
+            "timestamp_granularities",
+        ),
+        (
+            [
+                ("language", "de"),
+                ("vllm_xargs", json.dumps({"locale": "en-US"})),
+            ],
+            "language",
+        ),
+        ([("model", "another-model")], "model"),
+    ],
+)
+async def test_route_refuses_what_the_session_path_cannot_do(
+    session_env, fields, named
+):
+    env = await session_env()
+    exchange = await _post(env, fields)
+    assert exchange.status == 400, exchange.body
+    assert named in json.dumps(exchange.json())
+    assert env.file_factory.file_calls == []
+    assert env.plugin.file_gate.in_flight == 0
+
+
+# @spec ING-FILE-094
+async def test_route_refuses_undecodable_audio(session_env):
+    env = await session_env()
+    exchange = await _post(env, file=b"not audio at all" * 8)
+    assert exchange.status == 400, exchange.body
+    assert env.file_factory.file_calls == []
+
+
+# @spec ING-FILE-097
+async def test_route_projects_a_refusal_as_busy(session_env):
+    env = await session_env()
+    env.file_factory.file_script.append(Raise(refused("active_limit")))
+    exchange = await _post(env)
+    assert exchange.status == 503, exchange.body
+    assert env.plugin.file_gate.in_flight == 0
+
+
+# @spec ING-FILE-097, ING-FILE-086
+async def test_a_client_that_leaves_cancels_the_call(session_env):
+    env = await session_env()
+    block = Block()
+    env.file_factory.file_script.append(block)
+    exchange = env.request([], file=_sine_wav()).start()
+    await until(lambda: block.entered.is_set(), what="transcribe_file")
+    assert env.plugin.file_gate.in_flight == 1
+    exchange.disconnect()
+    await until(lambda: env.file_factory.file_cancelled == 1, what="cancel")
+    await until(lambda: env.plugin.file_gate.in_flight == 0, what="permit")
+    await exchange.finish()
+    assert exchange.status is None  # no answer to a client that left

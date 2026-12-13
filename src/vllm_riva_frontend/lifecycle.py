@@ -712,6 +712,7 @@ class RivaFrontendPlugin:
         self.served_model: str | None = None
         self.capacity: Capacity | None = None
         self.files_enabled = False
+        self.file_path: str | None = None
         self.transcription: Any = None
         self.provenance: DeploymentProvenance | None = None
         self.factory: Any = None
@@ -909,6 +910,7 @@ class RivaFrontendPlugin:
             raise StartupError(shadowed)
 
         await self._discover_factory(engine_client, config)
+        self._select_file_path(service)
 
         # Core's launcher reads --shutdown-timeout from vllm_config and
         # --endpoint-plugin-drain-timeout from app.state.args; an unset drain
@@ -990,6 +992,38 @@ class RivaFrontendPlugin:
         self.files_enabled = enabled
         return dataclasses.replace(
             config, max_concurrent_files=concurrent, max_file_owners=owners
+        )
+
+    # @spec ING-FILE-092
+    def _select_file_path(self, service: Any) -> None:
+        """Choose the complete-file path once the factory is known, and log it.
+
+        Files are sized only where core serves transcription, so a factory
+        whose ``transcribe_file`` would be the path on a server without core's
+        transcription service leaves files disabled, with a warning.
+        """
+        from vllm_riva_frontend.file_session import (
+            SESSION,
+            select_file_path,
+        )
+
+        path = select_file_path(self.factory, service)
+        if not self.files_enabled:
+            self.file_path = None
+            if path == SESSION and service is None:
+                logger.warning(
+                    "%s: the session factory transcribes complete files, but "
+                    "core serves no transcription; complete files are disabled",
+                    PLUGIN_KEY,
+                )
+            return
+        self.file_path = path
+        logger.info(
+            "%s: complete files run on %s",
+            PLUGIN_KEY,
+            "the session factory's transcribe_file"
+            if path == SESSION
+            else "core's transcription service",
         )
 
     @staticmethod

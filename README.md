@@ -20,8 +20,9 @@ One `vllm serve` process, with this plugin and a streaming model plugin installe
 Every HTTP and WebSocket route is under `/plugins/riva/v1/`; core's routes, including `/v1/realtime`
 and `POST /v1/audio/transcriptions`, are unchanged.
 
-Streams run on the session factory the model plugin publishes; complete files run on core's
-transcription service. The plugin creates no second engine and adds no code to vLLM. It does not
+Streams run on the session factory the model plugin publishes. Complete files run on the factory's
+`transcribe_file` when the factory offers it (one input-driven stream per file, answered per
+utterance), and on core's transcription service otherwise. The plugin creates no second engine and adds no code to vLLM. It does not
 define transport security: under core's `--api-key`, the frontend applies core's token check to
 every HTTP and WebSocket request under `/plugins/riva/`, and the gRPC listener is secured at the
 network layer.
