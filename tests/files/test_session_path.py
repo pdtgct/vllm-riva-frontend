@@ -632,16 +632,17 @@ async def test_session_route_ingestion_peak_is_within_the_bound(session_env):
 # @spec ING-EP-111
 async def test_engine_death_escalates_when_a_disconnect_wins(session_env):
     env = await session_env()
+    entered = asyncio.Event()
     release = asyncio.Event()
 
     async def dies(samples, **options):
+        entered.set()
         await release.wait()
         raise failed("engine_dead")
 
     env.file_factory.transcribe_file = dies
     exchange = env.request([], file=_sine_wav()).start()
-    await until(lambda: env.plugin.file_gate.in_flight == 1, what="permit")
-    await asyncio.sleep(0.05)  # the call is awaiting
+    await asyncio.wait_for(entered.wait(), timeout=30)  # the call is awaiting
     exchange.disconnect()
     release.set()
     await until(lambda: env.plugin.file_gate.in_flight == 0, what="release")
