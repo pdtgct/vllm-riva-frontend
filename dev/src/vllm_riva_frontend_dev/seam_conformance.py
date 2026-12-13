@@ -1142,7 +1142,9 @@ async def test_word_times_and_confidence_come_on_closed_reports_only(seam):
     lease = await _open_with(factory, word_time_offsets=True)
     seam.script_unit(lease, [(WE, 0, 0.5)])
     opened = await _feed(lease, seam.unit_samples(lease))
-    seam.script_unit(lease, [(GO, _at(seam, lease, 1), 1.0)])
+    # Frame 0 of a later unit: only a session that adds the stream origin
+    # gives the word a later time than the first unit's word.
+    seam.script_unit(lease, [(GO, 0, 1.0)])
     opened += await _feed(lease, seam.unit_samples(lease))
     # The mark arrives a unit later, on a later frame than its word at any
     # geometry, so only a session that moves it to its word's frame passes.
@@ -1165,6 +1167,7 @@ async def test_word_times_and_confidence_come_on_closed_reports_only(seam):
     for previous, word in zip(words, words[1:], strict=False):
         assert previous.start_ms <= word.start_ms
         assert previous.end_ms <= word.start_ms
+    assert words[0].end_ms < words[1].start_ms
     assert words[-1].end_ms <= report.processed_samples * 1000 // 16000
     # The mark takes its word's frame; the word's value is the labels' mean.
     assert words[1].start_ms == words[1].end_ms

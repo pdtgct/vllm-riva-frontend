@@ -429,12 +429,22 @@ async def test_shutdown_finalization_after_segment_finals(clock):
         await asyncio.wait_for(drain, 5.0)
 
 
-# @spec ING-FE-023, ING-NIMWS-018
+# @spec ING-FE-011, ING-FE-023, ING-GRPC-019
 async def test_decoding_waits_for_each_slice_to_be_fed(finals, monkeypatch):
     from vllm_riva_frontend import frontend
 
     decoded: list[int] = []
+    expanded: list[int] = []
     decode = frontend.StreamingAudioFrontend.decode
+    expand = frontend.StreamingAudioFrontend._expand
+
+    def counting_expand(self, chunk):
+        expanded.append(len(chunk))
+        return expand(self, chunk)
+
+    monkeypatch.setattr(
+        frontend.StreamingAudioFrontend, "_expand", counting_expand
+    )
 
     def counting(self, data, *, max_samples):
         for piece in decode(self, data, max_samples=max_samples):
@@ -451,8 +461,10 @@ async def test_decoding_waits_for_each_slice_to_be_fed(finals, monkeypatch):
     call.push(request)
     await until(lambda: block.entered.is_set(), what="feed")
 
-    # While the first slice's feed is suspended, no later slice is decoded.
+    # While the first slice's feed is suspended, no later slice is decoded,
+    # not even eagerly inside the decoder.
     assert decoded == [1600]
+    assert len(expanded) == 1
     block.release()
     call.half_close()
     await call.wait()

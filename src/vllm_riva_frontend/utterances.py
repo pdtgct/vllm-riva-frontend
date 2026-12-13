@@ -70,9 +70,10 @@ def resolve_endpointing(
     absent is the server default (``None``). A factory without endpointing
     refuses any set field as ``unsupported_capability`` naming ``section``.
     ``stop_history`` is accepted when a positive whole number of
-    milliseconds (the session refuses one that is not a whole number of
-    frames); the thresholds and ``start_history`` only at their documented
-    build defaults; the two second-pass fields only at zero.
+    milliseconds within the protocol's ``int32`` range (the session refuses
+    one that is not a whole number of frames); the thresholds and
+    ``start_history`` only at their documented build defaults; the two
+    second-pass fields only at zero.
     """
     present = {
         name: value
@@ -124,7 +125,7 @@ def resolve_endpointing(
             _rejection(
                 "invalid_config_field",
                 "stop_history",
-                "must be a positive whole number of milliseconds",
+                "must be a positive whole number of milliseconds within int32",
             )
         )
     if found:
