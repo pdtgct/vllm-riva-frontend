@@ -68,6 +68,7 @@ async def test_an_append_before_configuration_is_protocol_order(
 ):
     session = await _connected(realtime)
     await session.append(PIECE)
+    await session.commit()
     await session.wait_closed()
     await session.drain_events()
 
@@ -132,6 +133,7 @@ async def test_a_corrected_update_opens_and_audio_waits_for_open(
     await session.update(first_update("en-US"))
     await block.entered.wait()
     await session.append(PIECE)
+    await session.commit()
     await session.settle()
     assert fake_factory.leases == []
 
@@ -145,17 +147,24 @@ async def test_a_corrected_update_opens_and_audio_waits_for_open(
 # ------------------------------------------------------- finalization
 
 
-# @spec ING-LIFE-002, ING-LIFE-025, ING-CORE-019
-async def test_done_gives_true_suffix_deltas_and_one_completed_after_release(
+# @spec ING-LIFE-002, ING-LIFE-025, ING-NIMWS-023
+async def test_done_gives_whole_text_deltas_and_the_cumulative_completed(
     realtime, first_update, fake_factory
 ):
     session, _ = await _configured(realtime, first_update)
     lease = _lease(fake_factory)
-    lease.script("feed", Return(["hello"]), Return([]), Return(["hello world"]))
+    lease.script(
+        "feed",
+        Return(["hello"]),
+        Return(["hello"]),
+        Return(["hello world"]),
+    )
     lease.script("flush", Return("hello world."))
     block = Block()
     lease.script("release", block)
-    for _ in range(3):
+    await session.append(PIECE)
+    await session.commit()
+    for _ in range(2):
         await session.append(PIECE)
     await session.done_event()
     await block.entered.wait()
@@ -167,11 +176,13 @@ async def test_done_gives_true_suffix_deltas_and_one_completed_after_release(
     await session.drain_events()
     events = session.events
 
-    assert [e["delta"] for e in _of(events, DELTA)] == ["hello", " world"]
+    # A delta carries the segment's whole text and only when it changed.
+    assert [e["delta"] for e in _of(events, DELTA)] == ["hello", "hello world"]
     completed = _of(events, COMPLETED)
-    assert len(completed) == 1
-    assert completed[0]["transcript"] == "hello world."
-    assert completed[0]["is_last_result"] is True
+    assert [(e["transcript"], e["is_last_result"]) for e in completed] == [
+        ("hello world.", False),
+        ("hello world.", True),
+    ]
     assert lease.names()[-3:] == ["flush", "finish", "release"]
     assert session.close_code == 1000
 
@@ -224,6 +235,8 @@ async def test_updates_after_done_are_rejected_and_the_locale_is_frozen(
     lease = _lease(fake_factory)
     block = Block()
     lease.script("flush", block)
+    await session.append(PIECE)
+    await session.commit()
     await session.done_event()
     await block.entered.wait()
 
@@ -262,6 +275,7 @@ async def test_a_changed_audio_format_is_config_change_rejected(
     assert lease.names() == []
     # The front end is unchanged: PCM16 audio is still accepted as before.
     await session.append(PIECE)
+    await session.commit()
     await session.settle()
     assert sum(lease.accepted) == 1600
 
@@ -326,6 +340,7 @@ async def test_a_disconnect_during_feed_is_observed_when_the_call_returns(
     block = Block()
     lease.script("feed", block)
     await session.append(PIECE)
+    await session.commit()
     await block.entered.wait()
 
     await session.disconnect(1001)
@@ -347,6 +362,7 @@ async def test_a_disconnect_during_feed_is_observed_at_the_call_bound(
     block = Block()
     lease.script("feed", block)
     await session.append(PIECE)
+    await session.commit()
     await block.entered.wait()
 
     await session.disconnect(1001)
@@ -415,6 +431,7 @@ async def test_realtime_engine_expired_is_idle_timeout(
     lease = _lease(fake_factory)
     lease.script("feed", Raise(failed("expired")))
     await session.append(PIECE)
+    await session.commit()
     await session.wait_closed()
     await session.drain_events()
 
@@ -462,6 +479,9 @@ async def test_a_send_starting_after_d_to_a_stalled_transport_does_not_wait(
     assert (await session.next()).get("type") == UPDATED
     lease = _lease(fake_factory)
     lease.script("flush", Block())
+    await session.append(PIECE)
+    await session.commit()
+    await session.settle()
     _, deadline = await drain_trigger()
     await session.settle()
     assert "flush" in lease.names()
@@ -525,6 +545,7 @@ async def test_a_continuation_holds_the_record_and_admission_after_the_answer(
     abort = Block(delay_cancel=True)
     lease.script("abort", abort)
     await session.append(PIECE)
+    await session.commit()
     await abort.entered.wait()
 
     # Past the cleanup budget the session is answered; the abort that
@@ -567,6 +588,8 @@ async def test_settlement_cancel_takes_shutdown_row_and_cleans_by_lease_state(
         if state == "flushed":
             lease = _lease(fake_factory)
             lease.script("finish", Block())
+            await session.append(PIECE)
+            await session.commit()
             await session.done_event()
             await session.settle()
             assert "finish" in lease.names()
@@ -588,7 +611,12 @@ async def test_settlement_cancel_takes_shutdown_row_and_cleans_by_lease_state(
     if state == "open":
         assert _lease(fake_factory).names() == ["abort", "release"]
     elif state == "flushed":
-        assert _lease(fake_factory).names() == ["flush", "finish", "release"]
+        assert _lease(fake_factory).names() == [
+            "feed",
+            "flush",
+            "finish",
+            "release",
+        ]
     else:
         assert [
             c for c in fake_factory.calls if c.target.startswith("lease:")
@@ -676,6 +704,7 @@ async def _final_stalled(realtime, first_update, fake_factory, ws):
     assert (await session.next()).get("type") == UPDATED
     lease = _lease(fake_factory)
     await session.append(PIECE)
+    await session.commit()
     await session.settle()
     ws.block = True
     await session.done_event()
@@ -716,9 +745,14 @@ async def test_a_terminal_error_stalled_before_the_drain_ends_by_d(
     await session.update(first_update())
     assert (await session.next()).get("type") == UPDATED
     lease = _lease(fake_factory)
-    lease.script("feed", Raise(failed("expired")))
-    ws.block = True
+    feeding = Block()
+    lease.script("feed", feeding)
     await session.append(PIECE)
+    await session.commit()
+    await asyncio.wait_for(feeding.entered.wait(), 2)
+    await session.settle()  # the committed answer is out
+    ws.block = True
+    feeding.release(Raise(failed("expired")))
     await session.settle()
     assert lease.names() == ["feed", "abort", "release"]
     assert ws.stalled == 1
@@ -784,6 +818,7 @@ async def test_a_final_due_after_d_is_not_started(
     assert (await session.next()).get("type") == UPDATED
     lease = _lease(fake_factory)
     await session.append(PIECE)
+    await session.commit()
     await session.settle()
     clock = started.clock
     # The shutdown finalization's ``release`` returns just after D.
@@ -1050,6 +1085,9 @@ async def test_a_cancellation_while_a_failed_terminal_error_is_abandoned(
     assert (await session.next()).get("type") == UPDATED
     lease = _lease(fake_factory)
     lease.script("flush", Block())
+    await session.append(PIECE)
+    await session.commit()
+    await session.settle()
     _, deadline = await drain_trigger()
     await session.settle()
     assert "flush" in lease.names()

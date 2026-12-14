@@ -26,6 +26,8 @@ TIMEOUT_DEFAULTS = {
 HTTP_WS_DEFAULTS = {
     "ws_receive_max_bytes": 16_777_216,
     "ws_event_envelope_max_bytes": 8_388_608,
+    "realtime_precommit_max_samples": 480_000,
+    "realtime_transcript_max_bytes": 1_048_576,
     "http_multipart_envelope_max_bytes": 33_816_576,
     "http_content_type_max_bytes": 4_096,
     "http_multipart_boundary_max_bytes": 200,

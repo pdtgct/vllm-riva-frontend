@@ -115,8 +115,8 @@ async def test_session_opens_with_the_validated_locale(served):
     assert opens(served) == [{"locale": "de-DE"}]
 
 
-# @spec ING-GRPC-002
-async def test_changed_hypotheses_are_interims_and_duplicates_are_skipped(
+# @spec ING-GRPC-002, ING-CORE-019
+async def test_every_report_with_text_is_an_interim_changed_or_not(
     served,
 ):
     call = start_stream(served, [config_request(interim_results=True)])
@@ -133,7 +133,9 @@ async def test_changed_hypotheses_are_interims_and_duplicates_are_skipped(
     await until(lambda: len(lease.accepted) >= 4, what="four feeds")
     call.half_close()
     await call.wait()
-    assert call.interims == ["hel", "hello"]
+    # One interim per unit report with text, as the NIM sends them; a feed
+    # that reports nothing sends nothing.
+    assert call.interims == ["hel", "hel", "hel", "hello"]
     for response in call.interim_responses:
         assert response.results[0].is_final is False
 
@@ -225,14 +227,24 @@ async def test_one_result_one_alternative_and_final_audio_processed(
         if result.is_final:
             assert set_fields == {"alternatives", "is_final", "audio_processed"}
         else:
-            assert set_fields <= {"alternatives"}, set_fields
+            assert set_fields == {"alternatives", "audio_processed"}
         alternative = result.alternatives[0]
         alt_fields = {fd.name for fd, _ in alternative.ListFields()}
-        assert alt_fields <= {"transcript"}, alt_fields
+        # Confidence is 1.0 on interims and non-empty finals, 0.0 (unset)
+        # on an empty final.
+        if alternative.transcript.strip():
+            assert alt_fields == {"transcript", "confidence"}, alt_fields
+            assert alternative.confidence == 1.0
+        else:
+            assert alt_fields <= {"transcript"}, alt_fields
         assert len(alternative.words) == 0
         assert result.stability == 0.0
         assert result.channel_tag == 0
     assert call.interims == ["partial"]
+    interim = call.interim_responses[0].results[0]
+    assert interim.audio_processed == pytest.approx(
+        lease.accepted[0] / 16000, rel=1e-6
+    )
     final = call.final_responses[0].results[0]
     assert final.is_final is True
     assert sum(lease.accepted) > 0

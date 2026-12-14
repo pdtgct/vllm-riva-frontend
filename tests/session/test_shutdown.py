@@ -190,11 +190,11 @@ class TestReadMessage:
     async def test_realtime_shutdown_finalization_completes_the_read_append(
         self, realtime, first_update, fake_factory, drain_trigger
     ):
-        """An already-read ``append`` is fed whole before the shutdown flush.
+        """An already-read ``commit`` is fed whole before the shutdown flush.
 
-        The Realtime session's one read, validated ``append`` spans several
+        The held audio of the session's first ``commit`` spans several
         slices; the trigger arrives while its first slice's ``feed`` runs.
-        The owner feeds the rest of that message before it flushes and reads
+        The owner feeds the rest of that audio before it flushes and reads
         no further WebSocket message, then completes and closes 1001.
         """
         session = realtime()
@@ -203,6 +203,7 @@ class TestReadMessage:
         first = Block()
         lease.script("feed", first)
         await session.send(append_event(pcm16_bytes(pcm16_sine(0.3))))
+        await session.commit()
         await first.entered.wait()
         consumed = session.ws.consumed
 
@@ -219,7 +220,8 @@ class TestReadMessage:
         assert before_flush.count("feed") >= 3
         assert sum(lease.accepted) >= 3 * SLICE
         assert names[-3:] == ["flush", "finish", "release"]
-        assert len(session.of_type(COMPLETED)) == 1
+        completed = session.of_type(COMPLETED)
+        assert completed and completed[-1]["is_last_result"] is True
         assert session.close_code == 1001
         # No further transport message was read.
         assert session.ws.consumed == consumed
@@ -405,6 +407,8 @@ async def test_realtime_trigger_cancels_the_receive_observer(
     lease = _lease(fake_factory)
     block = Block()
     lease.script("flush", block)
+    await session.send(append_event(PIECE))
+    await session.commit()
     await session.send({"type": "input_audio_buffer.done"})
     await block.entered.wait()
 
@@ -416,7 +420,11 @@ async def test_realtime_trigger_cancels_the_receive_observer(
     await session.drain_events()
 
     assert "session_terminal" not in map(error_code, session.events)
-    assert len(session.of_type(COMPLETED)) == 1
+    completed = session.of_type(COMPLETED)
+    assert [(e["transcript"], e["is_last_result"]) for e in completed] == [
+        ("realtime final", False),
+        ("realtime final", True),
+    ]
     assert lease.names().count("flush") == 1
     # The client's own finalization keeps its outcome: a successful one
     # closes 1000, not the shutdown finalization's 1001.
@@ -431,6 +439,7 @@ async def test_realtime_shutdown_finalization_completes_then_closes_1001(
     await session.open_session(first_update())
     lease = _lease(fake_factory)
     await session.send(append_event(PIECE))
+    await session.commit()
     await session.settle()
 
     await drain_trigger()

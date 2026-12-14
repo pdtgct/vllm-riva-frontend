@@ -29,9 +29,25 @@ FACTORY_MEMBERS = frozenset(
     {
         "locales",
         "default_locale",
+        "supports_endpointing",
+        "supports_word_time_offsets",
+        "supports_punctuation_cleanup",
+        "supports_strip_punctuation",
+        "supports_transcribe_file",
+        "transcribe_file",
         "open",
         "drain",
         "teardown_all",
+    }
+)
+OPTIONAL_FLAGS = frozenset(
+    {
+        "supports_endpointing",
+        "supports_word_time_offsets",
+        "supports_punctuation_cleanup",
+        "supports_strip_punctuation",
+        "supports_transcribe_file",
+        "transcribe_file",
     }
 )
 #: The lease members the frontend uses: ``teardown()`` is not one of them.
@@ -101,18 +117,35 @@ def test_the_package_imports_no_model_plugin_and_catches_none_of_its_classes():
 def test_frontend_uses_only_the_structural_protocol_without_teardown():
     from vllm_riva_frontend.lease import SessionFactory, SessionLease
 
-    assert _members(SessionFactory) == set(FACTORY_MEMBERS)
+    # The ``supports_*`` flags are optional, read only through
+    # ``lease.supports``: a factory without them still matches the protocol.
+    assert _members(SessionFactory) == set(FACTORY_MEMBERS) - OPTIONAL_FLAGS
     assert _members(SessionLease) == set(LEASE_MEMBERS)
     assert "teardown" not in _members(SessionLease)
     update = inspect.signature(SessionLease.update_locale)
     assert update.return_annotation in (None, "None", type(None))
     feed = inspect.signature(SessionLease.feed)
     assert feed.parameters["on_accepted"].kind is inspect.Parameter.KEYWORD_ONLY
-    # ``open`` takes the locale and nothing else: not even an optional
-    # cadence.
+    assert feed.parameters["force_segment"].kind is (
+        inspect.Parameter.KEYWORD_ONLY
+    )
+    assert feed.parameters["force_segment"].default is False
+    # ``open`` takes the locale and the session options of the utterance
+    # design, each keyword-only and optional: never a cadence.
     opener = inspect.signature(SessionFactory.open)
-    assert list(opener.parameters) == ["self", "locale"]
-    assert opener.parameters["locale"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert list(opener.parameters) == [
+        "self",
+        "locale",
+        "endpointing",
+        "word_time_offsets",
+        "punctuation_cleanup",
+        "strip_punctuation",
+        "leading_space",
+    ]
+    for name, parameter in opener.parameters.items():
+        if name != "self":
+            assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
+    assert opener.parameters["locale"].default is inspect.Parameter.empty
 
 
 # @spec ING-CORE-033
@@ -183,9 +216,10 @@ def test_the_stream_owner_takes_no_provider_batcher_or_cadence_argument():
     }
     for parameter in parameters.values():
         assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
-    # A stream opens with its locale only.
+    # A stream opens with its locale and the resolved session options only.
     opener = inspect.signature(StreamOwner.open).parameters
-    assert list(opener) == ["self", "locale"]
+    assert list(opener) == ["self", "locale", "options"]
+    assert opener["options"].kind is inspect.Parameter.VAR_KEYWORD
 
 
 # ----------------------------------------------------------------- runtime
@@ -240,7 +274,7 @@ class TestOnlyProtocolMembers:
         assert feeds
         for call in feeds:
             assert len(call.args) == 1
-            assert set(call.kwargs) == {"on_accepted"}
+            assert set(call.kwargs) <= {"on_accepted", "force_segment"}
             assert callable(call.kwargs["on_accepted"])
         update = [c for c in factory.calls if c.name == "update_locale"]
         for call in update:
@@ -272,6 +306,7 @@ class TestOnlyProtocolMembers:
         await session.next()
         await session.update(first_update("de-DE"))
         await session.append(pcm16_bytes(pcm16_sine(0.5)))
+        await session.commit()
         await session.done_event()
         await session.wait_closed()
 

@@ -85,14 +85,15 @@ named value `scipy-poly-v1`. Its parameters are fixed:
   cutoff at 4 kHz (the 8 kHz input's Nyquist frequency, half the 16 kHz output's), scaled by the
   ratio 2;
 - the filter's 20-sample output delay discarded once at the start of each segment, and its
-  20-sample lookahead drained once on flush;
+  20-sample lookahead drained once at the segment's end: on flush, and at a forced
+  end-of-utterance;
 - filter state carried across pieces within a segment, and reset to its initial state by a Realtime
   `clear` (streaming leaf).
 
 These are the parameters `scipy.signal.resample_poly` uses for `up=2, down=1` with its default
-window, and they are the reference. A segment is the audio between the start of a stream or a
-`clear` and the next `clear` or finalization. For any split into pieces of a segment that ends at
-finalization, the concatenated output equals `resample_poly(x, up=2, down=1)` of the whole segment
+window, and they are the reference. A segment is the audio between the start of a stream, a
+`clear` or a forced end-of-utterance and the next `clear`, forced end-of-utterance or finalization.
+For any split into pieces of a segment that ends at finalization or a forced end-of-utterance, the concatenated output equals `resample_poly(x, up=2, down=1)` of the whole segment
 within an absolute tolerance of 1e-6 (the existing frontend test pins this); a segment that ends at
 a `clear` yields a prefix of that result, because `clear` discards everything not yet handed to
 `feed`, the resampler's pending output included. Within a segment the output does not depend on how
@@ -134,7 +135,10 @@ fed until the cell resolves (streaming leaf).
 
 At finalization the frontend drains the decoder: the resampler's lookahead is flushed once, and a
 byte residual that is not a whole sample is discarded. The drained samples are fed before `flush`
-(session leaf).
+(session leaf). At a forced end-of-utterance the frontend flushes the lookahead the same way but
+keeps the byte residual, whose sample the next message completes; the surface feeds the flushed
+samples with `force_segment=True` after the message's audio, so the forced segment holds every
+sample the client sent before the boundary, and no decoded audio is held back to do so.
 
 ## In-memory WAV for `Recognize`
 

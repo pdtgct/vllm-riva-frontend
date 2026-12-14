@@ -61,13 +61,17 @@ async def test_shutdown_finalization_ends_ok_after_the_final(
     await clock.advance(SETTLE + 0.5)
     outcome = await drv.outcome()
     assert lease.names()[-3:] == ["flush", "finish", "release"]
-    assert len(outcome.finals) == 1
     if surface == "grpc":
+        assert len(outcome.finals) == 1
         assert outcome.status == "OK"
         final = outcome.finals[0].results[0]
         assert final.alternatives[0].transcript == "hello world"
         assert outcome.responses[-1] is outcome.finals[0]
     else:
+        # The terminal segment's own completed, then the cumulative one.
+        assert [
+            (e["transcript"], e["is_last_result"]) for e in outcome.finals
+        ] == [("hello world", False), ("hello world", True)]
         assert outcome.close == 1001
         assert outcome.events[-1]["type"] == helpers.COMPLETED_EVENT
         assert outcome.terminal is None

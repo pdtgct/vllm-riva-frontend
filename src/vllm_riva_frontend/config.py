@@ -72,6 +72,8 @@ class FrontendConfig:
     max_session_duration: float | None = None
     ws_receive_max_bytes: int = 16_777_216
     ws_event_envelope_max_bytes: int = 8_388_608
+    realtime_precommit_max_samples: int = 480_000
+    realtime_transcript_max_bytes: int = 1_048_576
     http_multipart_envelope_max_bytes: int = 33_816_576
     http_content_type_max_bytes: int = 4_096
     http_multipart_boundary_max_bytes: int = 200
@@ -100,6 +102,8 @@ _INTEGER_OPTIONS = frozenset(
         "pre_submit_max_samples",
         "ws_receive_max_bytes",
         "ws_event_envelope_max_bytes",
+        "realtime_precommit_max_samples",
+        "realtime_transcript_max_bytes",
         "http_multipart_envelope_max_bytes",
         "http_content_type_max_bytes",
         "http_multipart_boundary_max_bytes",

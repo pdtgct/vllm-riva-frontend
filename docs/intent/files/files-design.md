@@ -392,7 +392,8 @@ under `response_send_timeout`.
    WAV handed core; the alternative carries no `confidence`, because core's service returns text only
    and the proto makes 0.0 the sentinel for an unset confidence.
 
-It uses no session factory, no full-context algorithm of its own and no second segmenter.
+On core's path it uses no session factory, no full-context algorithm of its own and no second
+segmenter; the session path (below) hands the samples to the factory's file call instead.
 
 **Validation before the permit.** Before taking a permit, `Recognize` validates the complete format
 (or resolves and validates a RIFF header, streaming leaf), the locale, the encoded-request bound,
@@ -409,8 +410,9 @@ applies to `Recognize` from servicer entry, through validation, the gate wait an
 it and `file_execution_timeout` both apply, the earliest wins under the errors leaf's precedence
 rule. Expiry of the bound is
 `request_timeout`; cancellation or deadline expiry aborts the engine request and settles under the
-rules above, the permit being released after settlement, and emits no response. Engine death while a file runs is core's to
-handle through its own engine watchdog; the frontend does not escalate for it (vehicle leaf).
+rules above, the permit being released after settlement, and emits no response. Engine death while a file runs on core's path is core's to
+handle through its own engine watchdog; the frontend does not escalate for it (vehicle leaf). On
+the session path it escalates as a stream's does (The session path).
 
 **Server-load accounting.** `Recognize` has no HTTP request, so it is outside the server-load
 counter, which reports HTTP load; only the route is counted.
@@ -434,6 +436,71 @@ upload artifact is created on success, rejection, cancellation, disconnect, shut
 The same holds for the file route's whole request path. Client fixture reads and test-result writes
 are outside this prohibition.
 
+## The session path
+
+A session factory that declares `supports_transcribe_file` transcribes a complete file itself, as
+one input-driven stream, and returns its per-utterance finals (the model plugin's file call). On
+such a server, `init_state` chooses that call as the complete-file path once the factory is known
+and logs the choice; otherwise files run on core's service as above. Files are sized only where
+core serves transcription, so a factory whose file call has no core service beside it leaves files
+disabled, with a warning. Older model plugins and cores therefore keep core's path unchanged.
+
+What stays the same on both paths: the files-enabled flag, the route's registration beside core's
+route, the ingress cap and file-owner sub-cap, the request guard, the gate and its permit, the
+owner's causes, deadlines (`file_execution_timeout`, the RPC deadline, the send bound), the
+cleanup continuation and the exactly-once release of the permit, file-owner slot, admission and
+load count.
+
+What differs:
+
+- **The call.** The owner calls `transcribe_file(samples, locale=..., **options)` in a child task,
+  with the options `open` would take for a stream (punctuation cleanup where supported, word
+  offsets when requested and supported). The call is self-contained: it has no engine request ID,
+  and cancelling its task makes the factory end the stream and take over its cleanup; the stream's
+  state slot frees when its generation ends, not at the cancellation. A cause after the permit
+  therefore cancels that task, and the cleanup continuation waits for it to end before releasing;
+  a call that has not ended by the cleanup deadline is logged and still awaited. A refusal or
+  failure the call raises, even synchronously, is the session seam's and is projected as streams
+  project it (`busy` for capacity, `service_unavailable` for a dead engine), never re-raised to
+  core's exception handlers; a dead engine also escalates to the plugin's fault, as on the stream
+  path, whichever cause decides the response.
+- **Audio.** `Recognize` hands the call the samples it already decodes (no WAV). The route decodes
+  the upload with core's own audio decoder, in memory, to mono 16 kHz, within
+  `unary_max_decoded_duration_seconds` and core's decode-byte limit; a decoder failure is projected
+  as core's are. The decode runs inside the call child, after the permit and under
+  `file_execution_timeout`, so the gate bounds concurrent decodes as on core's path. It runs on a
+  worker thread, the one exception to the frontend's on-loop decoding: core's decoder is
+  synchronous and whole-file, and a long file would block the loop. The thread cannot be
+  interrupted, so a cancellation during the decode takes effect when it ends, before
+  `transcribe_file` is called, and the owner's cleanup counts the decode among the call's pending
+  work. The duration and decode-byte limits bound how long it runs. Once the route has built the
+  call, only the call holds the upload, until the decode ends: the request and its upload object
+  are dropped, and the owner hands the decode over without keeping it.
+- **The route's request.** The locale is `vllm_xargs.locale`; else a `language` that names the
+  default locale's language or exactly one served locale's language selects that locale; else the
+  factory's default, resolved as a stream's is (with no default, a locale is required). Fields
+  the call cannot honour are refused before the permit: a `model` core's model registry does not
+  serve as a base model (400 here; core's own route answers 404), a `language` that is not the
+  locale's language, a non-empty `prompt`, `hotwords` or `to_language`, response formats other than `json`,
+  `text` and `verbose_json` (core's route builds no others either), word timestamps without the
+  factory's word offsets, and `stream=true` with `verbose_json`.
+- **The route's response.** The frontend builds core's shapes from the transcript: `json` and
+  `text` answer `{"text", "usage"}` as core's route does; `verbose_json` answers one segment per
+  non-empty final (from the previous final's end to its own processed audio, `seek` the start in whole
+  seconds as core counts it, `compression_ratio` computed from the text as core does) and, when asked, the words in
+  seconds. The fields with no source on this path are not computed: `avg_logprob` and
+  `temperature` are 0.0, `tokens` is empty (the finals carry no token IDs) and `no_speech_prob` is
+  null, as on core's path.
+  `stream=true` answers one event with the whole text, a usage event when asked (or forced by core's
+  option), then `[DONE]`: the call returns once, so there is nothing earlier to stream. Token
+  counts are not computed on this path, so usage reports them as 0.
+- **`Recognize`'s response.** One result per non-empty final, in order, as streaming finals are projected
+  (a transcript the response cannot be built from is `internal`):
+  the final's text, confidence at the proto's unset 0.0, its words when `enable_word_time_offsets`
+  asked and the factory supports them (accepted only then), and `audio_processed` the audio
+  processed when the utterance closed. A file without a final answers one empty result over the
+  whole file.
+
 ## Memory per owner
 
 A file owner holds these simultaneous copies, all bounded by configuration. These are the counted
@@ -448,7 +515,15 @@ allocations; core's decode memory is not counted.
   `float32` samples (at most 600 s x 16 kHz x 4 bytes, 38 MB), the resampler's per-slice state and
   temporary arrays (decode runs in slices, below 1 MB each; a 4 MiB allowance), and the WAV (19 MB
   at 600 s). At most `unary_max_encoded_audio_bytes + 6 x 16000 x unary_max_decoded_duration_seconds
-  + 44` bytes plus the 4 MiB allowance (about 91 MiB at the defaults).
+  + 44` bytes plus the 4 MiB allowance (about 91 MiB at the defaults). On the session path there is
+  no WAV: the samples go to the factory's call, and on core's path only the WAV outlives validation.
+- **Route on the session path:** ingestion holds what core's path holds (at most
+  `3 x http_multipart_envelope_max_bytes`); then the upload bytes the decode holds (up to the file
+  bound) and the decoded `float32` samples (38 MB at 600 s), the request's upload object being
+  dropped once the call is built. At most the larger of `3 x http_multipart_envelope_max_bytes`
+  and `http_multipart_envelope_max_bytes + 4 x 16000 x unary_max_decoded_duration_seconds + 4 MiB`
+  bytes (the allowance belongs to the second term only); the first term decides at the defaults
+  (about 97 MiB), excluding core's decode memory.
 
 The per-owner bound is the larger of the two formulas, so it grows with the configured upload and
 duration limits. At the default configuration both paths stay under 128 MiB, which is the
@@ -479,7 +554,9 @@ failure.
 
 | Decision | Chosen | Alternatives Considered | Rationale |
 | --- | --- | --- | --- |
-| Complete files | Core's transcription service through one gate | A stream at a long cadence; a second algorithm | The model's file path exists for this; a second code path would drift from streams |
+| Complete files | Core's transcription service through one gate; the factory's `transcribe_file` instead when the factory declares it | A stream at a long cadence; a second algorithm | The model's file path exists for this; a second code path would drift from streams. A factory whose file call runs the stream's own transition is that path, answered per utterance |
+| Session-path route response | Core's shapes built by the frontend from the transcript; `stream=true` as one event | Refuse `verbose_json` and `stream=true`; a NIM HTTP shape | OpenAI-style clients keep working; the neutral log-probability fields are the cost of core's required segment fields |
+| Session-path `Recognize` | One result per final | One joined result | Matches the per-utterance finals of streams and keeps each utterance's processed audio and words |
 | HTTP route | A route of its own, `POST /plugins/riva/v1/audio/transcriptions`, added beside core's, with in-memory parsing, gate and guard, calling core's service | Override core's `POST /v1/audio/transcriptions`; middleware that buffers and replays the body to core's route | An override changes core's own surface, so core's route would behave differently depending on which plugins are loaded; core's form parser spools large uploads to disk and a replayed body would be parsed twice; middleware also cannot refuse before core reads the form |
 | Core's file route | Untouched, outside the frontend's ingress cap, gate and guard; operators do not expose it to untrusted clients, before and after the model's own refusal takes effect | Guard or gate it from the frontend | Guarding core's route means intercepting it, which the namespace decision rules out; its traffic is core's. The model plugin's refusal will cover beam search and completion limits once core passes the request fields, but files on that route still bypass the frontend's gate and compete with streams for slots |
 | File-route response | Core's OpenAI shape | A Speech NIM HTTP shape | The tenet: core's service satisfies the contract; a NIM HTTP response is a non-goal |
@@ -521,7 +598,12 @@ failure.
    inspect finish reasons.
 2. Exact-locale transport on the route for clients that cannot name a locale in `vllm_xargs`: they
    rely on the model's language mapping, including `language_locales`.
-3. Equivalence depends on core's audio decoder returning the integer-exact 16-bit values; a decode
+3. `endpointing_config` on `Recognize` stays refused on both paths. Trigger: a client that needs
+   a non-default end-of-utterance window for complete files. Shape: pass the stream's
+   `EndpointingOptions` (ING-EOU-008) to `transcribe_file`, which takes `open`'s options.
+4. Token IDs in `verbose_json` segments on the session path. Trigger: the session's reports carry
+   their label IDs. Shape: fill `tokens` from them.
+5. Equivalence depends on core's audio decoder returning the integer-exact 16-bit values; a decode
    backend that rescales or dithers would break it. A CPU test fixes the expectation.
 
 ## References

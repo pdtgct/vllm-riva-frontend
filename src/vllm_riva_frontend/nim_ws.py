@@ -22,11 +22,20 @@ import json
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, MutableMapping
 from types import MappingProxyType
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 from urllib.parse import unquote_to_bytes
 
+import numpy as np
+
 # Modules, not names: ``lifecycle`` imports this module while it loads.
-from vllm_riva_frontend import admission, errors, frontend, lease, surfaces
+from vllm_riva_frontend import (
+    admission,
+    errors,
+    frontend,
+    lease,
+    surfaces,
+    utterances,
+)
 
 T = TypeVar("T")
 Scope = MutableMapping[str, Any]
@@ -102,11 +111,7 @@ _SECTION_KEYS: Mapping[str, frozenset[str]] = MappingProxyType(
 _CONFIG_KEYS = frozenset(
     {"modalities", "input_audio_format", "custom_configuration", *_SECTION_KEYS}
 )
-_CAPABILITY_SECTIONS = (
-    "speaker_diarization",
-    "word_boosting",
-    "endpointing_config",
-)
+_CAPABILITY_SECTIONS = ("speaker_diarization", "word_boosting")
 
 #: Codes a terminal error event closes with when the catalog row has none.
 _CLIENT_CODES = frozenset(
@@ -268,18 +273,6 @@ def bootstrap_session(
 # =============================================================== projection
 
 
-# @spec ING-CORE-019
-def suffix(previous: str, current: str) -> str:
-    """The incremental text between two cumulative hypotheses.
-
-    A hypothesis that extends the previous one yields only the new text; a
-    revised one is sent whole, since no suffix of it is true.
-    """
-    if current.startswith(previous):
-        return current[len(previous) :]
-    return current
-
-
 def project_event(event: Mapping[str, Any]) -> dict[str, Any]:
     """One server event on the wire: its ``type``, an ``event_id``, fields."""
     projected: dict[str, Any] = {
@@ -378,17 +371,20 @@ _FIELD_TYPES: Mapping[str, Callable[[Any], bool]] = MappingProxyType(
         "max_speaker_count": lambda v: _is_int(v),
         "enable_word_boosting": lambda v: isinstance(v, bool),
         "word_boosting_list": lambda v: isinstance(v, list),
-        **{
-            name: _is_number
-            for name in (
+        # Endpointing values of any JSON type pass here: the five ignored
+        # fields are ignored whatever their value, and ``stop_history`` is
+        # dispositioned as a configuration field (ING-EOU-008).
+        **dict.fromkeys(
+            (
                 "start_history",
                 "start_threshold",
                 "stop_history",
                 "stop_threshold",
                 "stop_history_eou",
                 "stop_threshold_eou",
-            )
-        },
+            ),
+            lambda v: True,
+        ),
     }
 )
 
@@ -422,6 +418,21 @@ def _structure_errors(session: Mapping[str, Any]) -> list[str]:
 def _section(session: Mapping[str, Any], name: str) -> Mapping[str, Any]:
     value = session.get(name)
     return value if isinstance(value, dict) else {}
+
+
+def _stop_history_refusal(
+    update: Mapping[str, Any],
+) -> list[errors.FrontendError]:
+    """The syntax rejection of ``endpointing_config.stop_history``, if any."""
+    endpointing = _section(update, "endpointing_config")
+    if "stop_history" not in endpointing:
+        return []
+    _, refused = utterances.resolve_endpointing(
+        {"stop_history": endpointing["stop_history"]},
+        supported=True,
+        section="endpointing_config",
+    )
+    return refused
 
 
 def _format_rejections(
@@ -472,7 +483,7 @@ def _format_error(problem: frontend.FormatError) -> errors.FrontendError:
 
 
 # @spec ING-NIMWS-007, ING-NIMWS-009, ING-NIMWS-013, ING-NIMWS-014
-# @spec ING-NIMWS-022, ING-EOU-003, ING-EP-026
+# @spec ING-NIMWS-022, ING-EP-026
 def validate_session_update(
     update: Mapping[str, Any],
     *,
@@ -480,15 +491,20 @@ def validate_session_update(
     locales: frozenset[str],
     default_locale: str | None,
     first: bool,
+    supports_endpointing: bool = False,
+    supports_word_time_offsets: bool = False,
 ) -> list[errors.FrontendError]:
     """Every rejection of one session object, each naming the dialect field.
 
     An unknown key is ``invalid_config_field`` on any update, and a named
-    locale is checked on any update. The first update also dispositions the
-    format, ``model``, ``prompt``, ``modalities`` and every section field for
-    field like the gRPC table; later updates leave changed fields to the
-    adapter (``config_change_rejected``). ``id``, ``object``,
-    ``client_secret`` and ``provenance`` are echo keys.
+    locale and the syntax of ``stop_history`` are checked on any update.
+    The first update also dispositions the format, ``model``, ``prompt``,
+    ``modalities`` and every section field for field like the gRPC table;
+    later updates leave changed fields to the adapter
+    (``config_change_rejected``). ``id``, ``object``, ``client_secret`` and
+    ``provenance`` are echo keys.
+    ``enable_word_time_offsets`` and ``endpointing_config`` are dispositioned
+    by what the session factory supports (``supports_*``).
     """
     found: list[errors.FrontendError] = []
     for key in update:
@@ -521,6 +537,9 @@ def validate_session_update(
             if locale is not None:
                 found.append(locale)
     if not first:
+        # The ING-EOU-008 syntax rule holds on every update; a well-formed
+        # change is left to ``config_change_rejected``.
+        found.extend(_stop_history_refusal(update))
         return found
     found.extend(_format_rejections(update))
     modalities = update.get("modalities", ["text"])
@@ -555,7 +574,10 @@ def validate_session_update(
                 "greedy decoding has one hypothesis",
             )
         )
-    for key in ("enable_profanity_filter", "enable_word_time_offsets"):
+    rejected = ["enable_profanity_filter"]
+    if not supports_word_time_offsets:
+        rejected.append("enable_word_time_offsets")
+    for key in rejected:
         if recognition.get(key) is True:
             found.append(
                 _rejection(
@@ -571,6 +593,12 @@ def validate_session_update(
                     f"{section.replace('_', ' ')} is not available",
                 )
             )
+    _, refused = utterances.resolve_endpointing(
+        _section(update, "endpointing_config"),
+        supported=supports_endpointing,
+        section="endpointing_config",
+    )
+    found.extend(refused)
     custom = update.get("custom_configuration")
     if custom:
         found.append(
@@ -589,13 +617,27 @@ def _section_set(name: str, section: Mapping[str, Any]) -> bool:
         return bool(section.get("enable_speaker_diarization")) or bool(
             section.get("max_speaker_count")
         )
-    if name == "word_boosting":
-        return bool(section.get("enable_word_boosting")) or bool(
-            section.get("word_boosting_list")
-        )
-    return any(
-        bool(section.get(key)) for key in _SECTION_KEYS["endpointing_config"]
+    return bool(section.get("enable_word_boosting")) or bool(
+        section.get("word_boosting_list")
     )
+
+
+def _endpointing_set(section: Mapping[str, Any]) -> tuple[tuple[str, Any], ...]:
+    """The end-of-utterance setting, comparable across updates and echoed.
+
+    Only a non-zero ``stop_history`` counts. The other five fields are
+    accepted and ignored whatever their value (ING-EOU-008), so they are
+    neither echoed nor compared: a value the session never sees is not
+    configuration, and an arbitrary JSON value (a non-finite number or a
+    deeply nested array) never reaches the echo.
+    """
+    stop = section.get("stop_history")
+    if not stop:
+        return ()
+    # A well-formed value is a whole number of milliseconds (ING-EOU-008);
+    # echo it as one, so ``800.0`` is echoed as the ``800`` that was opened.
+    whole = isinstance(stop, float) and stop.is_integer()
+    return (("stop_history", int(stop) if whole else stop),)
 
 
 def _settings(session: Mapping[str, Any], served_model: str) -> dict[str, Any]:
@@ -626,6 +668,11 @@ def _settings(session: Mapping[str, Any], served_model: str) -> dict[str, Any]:
     for section in _CAPABILITY_SECTIONS:
         if section in session:
             values[section] = _section_set(section, _section(session, section))
+    endpointing = _section(session, "endpointing_config")
+    if "stop_history" in endpointing:
+        # Only ``stop_history`` is configuration (ING-EOU-008); a section
+        # that holds only ignored fields leaves it unchanged.
+        values["endpointing_config"] = _endpointing_set(endpointing)
     if "custom_configuration" in session:
         values["custom_configuration"] = bool(session["custom_configuration"])
     return values
@@ -647,7 +694,7 @@ def _default_settings(served_model: str) -> dict[str, Any]:
             },
             "speaker_diarization": {},
             "word_boosting": {},
-            "endpointing_config": {},
+            "endpointing_config": {"stop_history": 0},
             "custom_configuration": {},
         },
         served_model,
@@ -688,7 +735,21 @@ class RealtimeAdapter:
         self._closed = False
         self._item_id = _hex_id("item")
         self._session_id = _hex_id("sess")
-        self._hypothesis = ""
+        self._projection = utterances.SegmentProjection()
+        self._options: dict[str, Any] = {}
+        self._words = False
+        self._punctuation = False
+        # Before the first ``commit``: the held 16 kHz audio, its sample
+        # count and the force offsets (held-sample counts, increasing).
+        self._started = False
+        self._held: list[np.ndarray] = []
+        self._held_samples = 0
+        self._held_input = 0
+        self._forces: list[int] = []
+        # The per-utterance transcripts sent so far, and their UTF-8 size.
+        self._transcripts: list[str] = []
+        self._transcript_bytes = 0
+        self._endpointing: dict[str, Any] = {}
         self._format = "pcm16"
         self._rate = 16_000
         self._channels = 1
@@ -776,6 +837,7 @@ class RealtimeAdapter:
 
     # @spec ING-NIMWS-017, ING-NIMWS-023, ING-ERR-005, ING-ERR-011
     # @spec ING-ERR-027, ING-ERR-033, ING-ERR-034, ING-ERR-062
+    # @spec ING-LIFE-002
     async def _serve(self) -> None:
         try:
             await self._send_bounded({"type": "websocket.accept"})
@@ -788,16 +850,13 @@ class RealtimeAdapter:
             )
             await self._configure()
             client = await self._stream()
-            text = await self._finalize(client=client)
+            if not self._started:
+                await self._end_uncommitted(client=client)
+                return
+            reports = await self._finalize(client=client)
             shutdown = self._owner.finalization == "shutdown"
             # The final's send begins here: it is irrevocable from now on.
-            await self._emit(
-                _COMPLETED,
-                item_id=self._item_id,
-                content_index=0,
-                transcript=text,
-                is_last_result=True,
-            )
+            await self._project(reports, interims=False)
             await self._close(1001 if shutdown else 1000)
         except errors.FrontendError as error:
             await self._terminate(error)
@@ -906,6 +965,90 @@ class RealtimeAdapter:
         text = json.dumps(project_event(event))
         await self._send_bounded({"type": "websocket.send", "text": text})
 
+    # @spec ING-NIMWS-023, ING-NIMWS-032, ING-LIFE-002
+    async def _project(self, reports: list[Any], *, interims: bool) -> None:
+        """Send the events of ``reports`` in the session's order.
+
+        An open segment whose text changed is one ``delta`` of its item,
+        carrying the segment's whole text so far. Each final with text is
+        one ``completed`` of its item with ``is_last_result: false``, after
+        which the next segment takes a new item ID; the terminal report then
+        ends the stream with one cumulative ``completed`` with
+        ``is_last_result: true``. ``usage`` is the real audio processed so
+        far; ``words_info`` is sent when the stream asked for word times.
+        """
+        for event in self._projection.project(reports):
+            if isinstance(event, utterances.Interim):
+                if interims and event.changed:
+                    await self._emit(
+                        _DELTA,
+                        item_id=self._item_id,
+                        content_index=0,
+                        delta=event.text,
+                    )
+                continue
+            if not event.empty:
+                await self._utterance(event)
+            if event.last:
+                await self._cumulative(event)
+
+    # @spec ING-NIMWS-023, ING-NIMWS-032
+    async def _utterance(self, event: utterances.Final) -> None:
+        """One per-utterance ``completed``; past the transcript bound, none.
+
+        The text joins the cumulative transcript first. A text that would
+        take it past ``realtime_transcript_max_bytes`` is not sent: the
+        connection ends with ``buffer_overflow``.
+        """
+        limit = int(self._plugin.config.realtime_transcript_max_bytes)
+        size = len(event.text.encode("utf-8"))
+        if self._transcript_bytes + size > limit:
+            raise await self._terminal(
+                errors.FrontendError(
+                    "buffer_overflow",
+                    f"the transcript would exceed {limit} bytes",
+                ),
+                "input",
+            )
+        self._transcripts.append(event.text)
+        self._transcript_bytes += size
+        fields = self._completed_fields(event.text, event.seconds, last=False)
+        if self._words:
+            fields["words_info"] = {
+                "words": [
+                    {
+                        "word": word,
+                        "start_time": float(start),
+                        "end_time": float(end),
+                        "confidence": confidence,
+                        "speaker_tag": 0,
+                    }
+                    for word, start, end, confidence in event.words or ()
+                ]
+            }
+        await self._emit(_COMPLETED, **fields)
+        self._item_id = _hex_id("item")
+
+    async def _cumulative(self, event: utterances.Final) -> None:
+        """The terminal ``completed``: every utterance's text, no words."""
+        fields = self._completed_fields(
+            "".join(self._transcripts), event.seconds, last=True
+        )
+        if self._words:
+            fields["words_info"] = {"words": []}
+        await self._emit(_COMPLETED, **fields)
+
+    def _completed_fields(
+        self, transcript: str, seconds: float, *, last: bool
+    ) -> dict[str, Any]:
+        return {
+            "item_id": self._item_id,
+            "content_index": 0,
+            "transcript": transcript,
+            "is_last_result": last,
+            "usage": {"type": "duration", "seconds": seconds},
+        }
+
     async def _emit_error(self, kind: str, error: errors.FrontendError) -> None:
         """A non-terminal error event; the session continues."""
         await self._send_event(self._error_event(kind, error))
@@ -955,7 +1098,8 @@ class RealtimeAdapter:
         try:
             body = raw.decode("utf-8") if raw is not None else (text or "")
             event = json.loads(body)
-        except (UnicodeDecodeError, ValueError):
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            # Nesting past the parser's depth limit is malformed input too.
             return errors.FrontendError(
                 "invalid_event", "the message is not a JSON object"
             )
@@ -971,6 +1115,16 @@ class RealtimeAdapter:
         if event_type == APPEND and not isinstance(event.get("audio"), str):
             return _rejection(
                 "invalid_event", "audio", "audio must be a base64 string"
+            )
+        # The container is structure; its values are configuration, so a
+        # ``force_eou`` that is not "true" or "false" is a field error.
+        if event_type == APPEND and not isinstance(
+            event.get("runtime_config", {}), dict
+        ):
+            return _rejection(
+                "invalid_event",
+                "runtime_config",
+                "runtime_config must be an object",
             )
         if event_type == UPDATE:
             session = event.get("session")
@@ -1060,6 +1214,10 @@ class RealtimeAdapter:
                 locales=frozenset(factory.locales),
                 default_locale=factory.default_locale,
                 first=True,
+                supports_endpointing=lease.supports(factory, "endpointing"),
+                supports_word_time_offsets=lease.supports(
+                    factory, "word_time_offsets"
+                ),
             )
             if rejections:
                 for rejection in rejections:
@@ -1067,7 +1225,9 @@ class RealtimeAdapter:
                 continue
             audio = self._adopt(session)
             try:
-                await self._call(owner.open(locale=self._locale))
+                await self._call(
+                    owner.open(locale=self._locale, **self._options)
+                )
             except errors.FrontendError as refused:
                 # A locale refusal leaves the owner unconfigured with no
                 # cause (ING-ERR-063): an ``error`` with no close, and a
@@ -1094,6 +1254,24 @@ class RealtimeAdapter:
         self._locale = str(
             transcription.get("language") or factory.default_locale
         )
+        recognition = _section(session, "recognition_config")
+        self._words = recognition.get("enable_word_time_offsets") is True
+        self._punctuation = (
+            recognition.get("enable_automatic_punctuation") is True
+        )
+        section = _section(session, "endpointing_config")
+        endpointing, _ = utterances.resolve_endpointing(
+            section,
+            supported=lease.supports(factory, "endpointing"),
+            section="endpointing_config",
+        )
+        self._endpointing = dict(_endpointing_set(section))
+        self._options = utterances.open_options(
+            factory,
+            endpointing=endpointing,
+            word_time_offsets=self._words,
+            automatic_punctuation=self._punctuation,
+        )
         served = self._plugin.served_model
         self._baseline = {
             **_default_settings(served),
@@ -1115,11 +1293,17 @@ class RealtimeAdapter:
             "sample_rate_hz": self._rate,
             "num_channels": self._channels,
         }
+        if self._words:
+            session["recognition_config"]["enable_word_time_offsets"] = True
+        if self._punctuation:
+            session["recognition_config"]["enable_automatic_punctuation"] = True
+        session["endpointing_config"] = dict(self._endpointing)
         return session
 
     # ----------------------------------------------------------- stream
 
     # @spec ING-NIMWS-005, ING-NIMWS-018, ING-NIMWS-024, ING-LIFE-009
+    # @spec ING-NIMWS-030
     async def _stream(self) -> bool:
         """Serve client events until ``done`` (``True``) or the trigger."""
         owner = self._owner
@@ -1131,26 +1315,45 @@ class RealtimeAdapter:
             if kind == DONE:
                 return True
             if kind == APPEND:
-                await self._append(event["audio"])
+                await self._append(
+                    event["audio"], event.get("runtime_config", {})
+                )
             elif kind == COMMIT:
-                await self._emit(_COMMITTED, item_id=self._item_id)
+                await self._commit()
             elif kind == CLEAR:
                 if owner.frontend is not None:
                     owner.frontend.reset()
                 if self._riff is not None:
                     self._riff = bytearray()
+                self._drop_held()
                 await self._emit(_CLEARED, item_id=self._item_id)
             else:
                 await self._update(event["session"])
         return False
 
-    # @spec ING-NIMWS-018, ING-LIFE-065
-    async def _append(self, payload: str) -> None:
+    # @spec ING-NIMWS-018, ING-LIFE-065, ING-NIMWS-023, ING-FE-023
+    async def _append(
+        self, payload: str, runtime_config: Mapping[str, Any]
+    ) -> None:
         """Decode one append in bounded slices and feed each in turn.
 
         Every slice of an already-read append is fed, also once the
         shutdown trigger is observed, before shutdown finalization.
+        ``runtime_config`` ``{"force_eou": "true"}`` forces an
+        end-of-utterance with a ``feed`` of its own after the append's
+        audio, carrying the resampler's flushed lookahead (no samples at
+        16 kHz); a factory without endpointing ignores it, so it is not
+        passed. Any other key or value
+        is an ``invalid_config_field`` error that feeds none of the append.
         """
+        force, refused = utterances.force_eou(
+            runtime_config, field_name="runtime_config"
+        )
+        if refused:
+            for rejection in refused:
+                await self._emit_error(_ERROR, rejection)
+            return
+        force = force and lease.supports(self._plugin.factory, "endpointing")
         try:
             data = base64.b64decode(payload, validate=True)
         except (binascii.Error, ValueError):
@@ -1170,25 +1373,130 @@ class RealtimeAdapter:
             self._remaining -= len(data)
         owner = self._owner
         audio = owner.frontend
-        if audio is None or not data:
+        if audio is None or (not data and not force):
+            return
+        if not self._started:
+            await self._hold(audio, data, force=force)
             return
         bound = int(self._plugin.config.pre_submit_max_samples)
         for piece in audio.decode(data, max_samples=bound):
-            if not len(piece):
-                continue
-            hypotheses = await self._call(owner.feed(piece))
-            for text in hypotheses:
-                if text == self._hypothesis:
-                    continue
-                delta = suffix(self._hypothesis, text)
-                self._hypothesis = text
-                if delta:
-                    await self._emit(
-                        _DELTA,
-                        item_id=self._item_id,
-                        content_index=0,
-                        delta=delta,
+            reports = await self._call(owner.feed(piece))
+            await self._project(reports, interims=True)
+        if force:
+            reports = await self._call(
+                owner.feed(audio.end_segment(), force_segment=True)
+            )
+            await self._project(reports, interims=True)
+
+    # @spec ING-NIMWS-030
+    async def _hold(
+        self,
+        audio: frontend.StreamingAudioFrontend,
+        data: bytes,
+        *,
+        force: bool,
+    ) -> None:
+        """Decode one append before the first ``commit`` and hold it.
+
+        The held total counts the append's whole input samples at 16 kHz,
+        those the resampler still delays included, and is checked against
+        ``realtime_precommit_max_samples`` before anything is decoded: an
+        append that would take it past the bound ends the connection with
+        ``buffer_overflow``, holding none of it. A force records the count
+        of held output samples after the append's audio and the resampler's
+        flushed lookahead as a force offset; a force at the previous offset
+        coalesces with it.
+        """
+        config = self._plugin.config
+        limit = int(config.realtime_precommit_max_samples)
+        bound = int(config.pre_submit_max_samples)
+        whole = (audio.residual_bytes + len(data)) // audio.bytes_per_sample
+        # Rounded up, so a rate above 16 kHz still counts every sample.
+        incoming = -(-whole * 16_000 // audio.sample_rate_hz)
+        if self._held_input + incoming > limit:
+            raise await self._terminal(
+                errors.FrontendError(
+                    "buffer_overflow",
+                    f"more than {limit} samples arrived before the first "
+                    "input_audio_buffer.commit",
+                ),
+                "input",
+            )
+        # The append's audio is decoded before a force flushes the
+        # resampler's lookahead, so the forced segment holds all of it.
+        pieces = [p for p in audio.decode(data, max_samples=bound) if len(p)]
+        if force:
+            tail = audio.end_segment()
+            if len(tail):
+                pieces.append(tail)
+        if incoming:
+            self._owner.audio_held()
+        self._held_input += incoming
+        self._held.extend(pieces)
+        self._held_samples += sum(len(p) for p in pieces)
+        total = self._held_samples
+        if force and (not self._forces or self._forces[-1] != total):
+            self._forces.append(total)
+
+    def _drop_held(self) -> None:
+        """Discard the audio and force offsets held before the commit."""
+        self._held, self._forces = [], []
+        self._held_samples = self._held_input = 0
+
+    # @spec ING-NIMWS-005, ING-NIMWS-030
+    async def _commit(self) -> None:
+        """Answer a ``commit``; the first one with audio starts the session.
+
+        A ``commit`` before any audio is not answered and starts nothing;
+        audio the resampler still delays counts as audio. The first answered
+        one feeds the held audio in order, in slices of at most
+        ``pre_submit_max_samples``, split at each force offset with
+        ``force_segment=True`` on the slice that ends there. A later
+        ``commit`` is answered and has no further effect.
+        """
+        if not self._started and not self._held_input:
+            return
+        await self._emit(_COMMITTED, item_id=self._item_id)
+        if self._started:
+            return
+        self._started = True
+        held, forces, total = self._held, self._forces, self._held_samples
+        self._drop_held()
+        samples = np.concatenate(held) if held else np.zeros(0, np.float32)
+        del held
+        bound = int(self._plugin.config.pre_submit_max_samples)
+        points = list(forces)
+        if total and (not points or points[-1] != total):
+            points.append(total)
+        forced = set(forces)
+        start = 0
+        for point in points:
+            while True:
+                end = min(start + bound, point)
+                reports = await self._call(
+                    self._owner.feed(
+                        samples[start:end],
+                        force_segment=end == point and point in forced,
                     )
+                )
+                await self._project(reports, interims=True)
+                start = end
+                if end == point:
+                    break
+
+    # @spec ING-NIMWS-031
+    async def _end_uncommitted(self, *, client: bool) -> None:
+        """End a session that never committed: no flush, no final.
+
+        ``done`` closes 1000 and the shutdown trigger 1001, each after the
+        lease's release and with no transcription event. After ``done`` the
+        receive observer reads, as during a finalization, until the close.
+        """
+        self._drop_held()
+        if self._riff is not None:
+            self._riff = None
+        await self._observed_while(self._owner.end_unflushed(), client=client)
+        await self._close(1000 if client else 1001)
 
     async def _resolve_header(self, data: bytes) -> bytes | None:
         """Buffer deferred-header bytes; return the audio once resolved."""
@@ -1227,11 +1535,20 @@ class RealtimeAdapter:
             locales=frozenset(factory.locales),
             default_locale=factory.default_locale,
             first=False,
+            supports_endpointing=lease.supports(factory, "endpointing"),
+            supports_word_time_offsets=lease.supports(
+                factory, "word_time_offsets"
+            ),
         )
+        # A malformed ``stop_history`` already has its field error; it is
+        # not also a change of the section. An unknown key that happens to
+        # be named ``stop_history`` elsewhere does not mask a real change.
+        malformed = bool(_stop_history_refusal(session))
         changed = [
             name
             for name, value in _settings(session, plugin.served_model).items()
             if self._baseline.get(name) != value
+            and not (malformed and name == "endpointing_config")
         ]
         rejections.extend(
             _rejection(
@@ -1266,8 +1583,11 @@ class RealtimeAdapter:
     # ------------------------------------------------------- finalization
 
     # @spec ING-ERR-057, ING-ERR-058, ING-NIMWS-023, ING-LIFE-024
-    async def _finalize(self, *, client: bool) -> str:
+    async def _finalize(self, *, client: bool) -> list[Any]:
         """The one finalization; after ``done`` an observer keeps reading.
+
+        Returns the reports of the drained tail's ``feed`` and the terminal
+        report, in order.
 
         The observer holds at most one message, under the finalization
         bound, until the final's send begins: the owner stops its read when
@@ -1283,13 +1603,22 @@ class RealtimeAdapter:
                 ),
                 "protocol",
             )
+        report = await self._observed_while(owner.finalize(), client=client)
+        return [*owner.tail_reports, report]
+
+    async def _observed_while(self, ending: Awaitable[T], *, client: bool) -> T:
+        """Await the stream's ``ending``; after ``done`` an observer reads.
+
+        The observer's classified message, or the client's departure, takes
+        precedence over the ending's own failure.
+        """
         observer = (
             surfaces.child(self._record, self._observe()) if client else None
         )
         failure: errors.FrontendError | None = None
-        text = ""
+        result: Any = None
         try:
-            text = await owner.finalize()
+            result = await ending
         except errors.FrontendError as raised:
             failure = raised
         if observer is not None:
@@ -1298,12 +1627,12 @@ class RealtimeAdapter:
         if observed is not None:
             if self._gone:
                 raise _Gone
-            raise surfaces.selected_error(owner, observed)
+            raise surfaces.selected_error(self._owner, observed)
         if failure is not None:
             if self._gone:
                 raise _Gone
             raise failure
-        return text
+        return cast(T, result)
 
     async def _observe(self) -> None:
         """Read one message after ``done`` and classify it."""
@@ -1340,6 +1669,5 @@ __all__ = [
     "bootstrap_endpoint",
     "bootstrap_session",
     "project_event",
-    "suffix",
     "validate_session_update",
 ]

@@ -269,8 +269,9 @@ class _Resampler:
     down=1``: 41 taps, Kaiser window with beta 5.0, cutoff at the input's
     Nyquist frequency, gain 2. Zero-stuffing and filtering with carried
     state, discarding the 20-sample delay once per segment and draining the
-    20-sample lookahead once at finalization, reproduces ``resample_poly``
-    of the whole segment for any split into pieces.
+    20-sample lookahead once at the segment's end (finalization or a forced
+    end-of-utterance), reproduces ``resample_poly`` of the whole segment for
+    any split into pieces.
     """
 
     _HALF = 20
@@ -352,6 +353,11 @@ class StreamingAudioFrontend:
         self._residual = b""
 
     @property
+    def bytes_per_sample(self) -> int:
+        """Bytes of one input sample of the bound cell."""
+        return self._width
+
+    @property
     def residual_bytes(self) -> int:
         """Bytes of an incomplete trailing sample held for the next message."""
         return len(self._residual)
@@ -392,6 +398,17 @@ class StreamingAudioFrontend:
         A residual that is not a whole sample is discarded.
         """
         self._residual = b""
+        if self._resampler is None:
+            return np.zeros(0, dtype=np.float32)
+        return self._resampler.drain()
+
+    # @spec ING-FE-023
+    def end_segment(self) -> FloatSamples:
+        """A forced end-of-utterance: the resampler's lookahead, flushed once.
+
+        The resampler then starts a new segment. A byte residual that is not
+        a whole sample stays for the next message, which completes it.
+        """
         if self._resampler is None:
             return np.zeros(0, dtype=np.float32)
         return self._resampler.drain()

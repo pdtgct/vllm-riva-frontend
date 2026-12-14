@@ -20,8 +20,9 @@ One `vllm serve` process, with this plugin and a streaming model plugin installe
 Every HTTP and WebSocket route is under `/plugins/riva/v1/`; core's routes, including `/v1/realtime`
 and `POST /v1/audio/transcriptions`, are unchanged.
 
-Streams run on the session factory the model plugin publishes; complete files run on core's
-transcription service. The plugin creates no second engine and adds no code to vLLM. It does not
+Streams run on the session factory the model plugin publishes. Complete files run on the factory's
+`transcribe_file` when the factory offers it (one input-driven stream per file, answered per
+utterance), and on core's transcription service otherwise. The plugin creates no second engine and adds no code to vLLM. It does not
 define transport security: under core's `--api-key`, the frontend applies core's token check to
 every HTTP and WebSocket request under `/plugins/riva/`, and the gRPC listener is secured at the
 network layer.
@@ -29,11 +30,13 @@ network layer.
 ## Requirements
 
 - A vLLM build carrying RFC 2 (endpoint plugins, `vllm-project/vllm#65546`; readiness and drain,
-  `#67294`, when present) and RFC 1's persistent state as on `pdtgct/vllm` at `9503e3b878`
-  (`vllm/v1/engine/async_llm.py`, `StreamAdmissionError` in `vllm/v1/engine/exceptions.py`), which
-  the model plugin needs. A core with stream deadlines (the stream admission of `#67375`) is outside
-  the support boundary. The package declares no dependency on vLLM: the host environment supplies
-  it, and startup checks the capabilities it needs.
+  `#67294`, when present) and the core the model plugin needs: RFC 1's persistent state, D4
+  input-driven streams and `token_values` (`vllm-project/vllm#74077`), as on `pdtgct/vllm`
+  `stage2-d4-token-values-20261214` at `19abffca4f` (`vllm/v1/engine/async_llm.py`,
+  `StreamAdmissionError` in `vllm/v1/engine/exceptions.py`). A core with stream deadlines (the
+  stream admission of `#67375`) is outside the support boundary. The package declares no
+  dependency on vLLM: the host environment supplies it, and startup checks the capabilities it
+  needs.
 - A model plugin that publishes a session factory in the `vllm_riva_frontend.session_factories`
   entry-point group, such as `pdtgct/vllm-nemotron-asr-streaming-plugin`.
 - A Python version vLLM supports (below).
@@ -48,7 +51,7 @@ This repository is a development preview and is not published to PyPI. Install a
 from git:
 
 ```bash
-pip install "git+https://github.com/pdtgct/vllm-riva-frontend.git@v0.4.0b4"
+pip install "git+https://github.com/pdtgct/vllm-riva-frontend.git@v0.5.0rc1"
 ```
 
 A model plugin's tests install the seam conformance suite, the separate distribution
@@ -98,13 +101,42 @@ name; the file route validates `model` as core's route does.
 
 The streaming and `Recognize` surfaces accept mono PCM16 at 8 or 16 kHz and mono G.711 μ-law and
 A-law at 8 kHz; 8 kHz input is resampled to 16 kHz with a pinned resampler whose identifier
-`/plugins/riva/v1/metadata` reports. Other formats, translation, diarization, word boosting, word offsets,
-endpointing and multi-utterance session reuse are refused explicitly, naming the field.
+`/plugins/riva/v1/metadata` reports. Other formats, translation, diarization and word boosting are
+refused explicitly, naming the field.
 
-`enable_automatic_punctuation` and `verbatim_transcripts` (`enable_verbatim_transcripts` in the
-Realtime dialect) are accepted under either value and do not change the output: punctuation and
-normalization follow the checkpoint. Complete files decode greedily, so the file route refuses
+Streams carry one final per utterance when the model plugin's session factory serves endpointing:
+`endpointing_config.stop_history` sets the end-of-utterance window, rounded half-up to 80 ms
+frames and refused from 5160 ms (0 means the server default); the other endpointing fields are
+accepted and ignored. `runtime_config` `{"force_eou": "true"}` on an audio message or Realtime
+`append` closes the utterance at once, `{"force_eou": "false"}` forces nothing, and
+`enable_word_time_offsets` adds word times and confidences to each final. A factory that does not
+serve an option refuses it, naming the field. Every stream ends with one terminal final, empty when
+no text remains.
+
+On the Realtime WebSocket, transcription starts at the first `input_audio_buffer.commit`: audio
+appended before it is held, at most `realtime_precommit_max_samples`, and a session that ends
+before it sends no transcription event. Each delta carries the open utterance's whole text and is
+sent when that text changed; each utterance ends with its own `completed`, and the last
+`completed`, with `is_last_result: true`, carries the stream's whole transcript.
+
+On streams, `enable_automatic_punctuation` is honoured when the model plugin's factory can strip
+punctuation: false, the default of both dialects, gives text without punctuation and lowercased.
+`verbatim_transcripts` (`enable_verbatim_transcripts` in the Realtime dialect), and
+`enable_automatic_punctuation` on `Recognize`, are accepted under either value and do not change
+the output: punctuation and normalization follow the checkpoint. Complete files decode greedily, so the file route refuses
 beam search, completion limits and non-default sampling fields.
+
+When the model plugin's factory transcribes complete files itself (`supports_transcribe_file`),
+`Recognize` answers one result per utterance, with word times when `enable_word_time_offsets` is
+set and the factory serves them; `endpointing_config` stays refused on `Recognize`. The file route
+then refuses `prompt`, `hotwords`, `to_language`, `srt`, `vtt` and `diarized_json`, and a
+`language` that does not match the locale (with no `vllm_xargs.locale`, a `language` selects the
+served locale with that language). An unserved `model` answers 400 here, where core's route
+answers 404. Its `verbose_json` has one segment per utterance, whose `seek` is the segment's
+start in whole seconds, as core's own `verbose_json` counts it, not OpenAI's 10 ms frames;
+`avg_logprob`, `temperature` (0.0), `tokens` (empty) and `no_speech_prob` (null) are not
+computed on this stream-packed file path. `stream=true` answers one event with the whole text,
+then usage when asked, then `[DONE]`; token counts in usage are 0.
 
 Every failure the frontend raises carries a stable error code: in the gRPC status details, in the
 Realtime `error` event, and in core's HTTP error shape on the file route. Some refusals carry no

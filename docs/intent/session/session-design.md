@@ -67,12 +67,13 @@ The frontend uses the following surface and nothing else.
 | --- | --- | --- |
 | factory | `locales: frozenset[str]` | locale validation on every surface |
 | factory | `default_locale: str \| None` | default when the client names none |
-| factory | `open(*, locale)` | opens a lease at the server's cadence; may raise a refusal or failure |
+| factory | `supports_endpointing`, `supports_word_time_offsets`, `supports_punctuation_cleanup`, `supports_strip_punctuation: bool` | which `open` options the factory serves; an absent attribute, or one that is not `True`, is false |
+| factory | `open(*, locale, endpointing=None, word_time_offsets=False, punctuation_cleanup=False, strip_punctuation=False, leading_space=True)` | opens a lease at the server's cadence; the frontend passes an option only when its flag is true, and never passes `leading_space`; may raise a refusal (reason `endpointing` with the refused field's name in `field`) or failure |
 | factory | `drain(deadline) -> list` | await orphan cleanup until an absolute `time.monotonic()` deadline (`math.inf` in the vehicle's factory settlement); returns the retained task faults (Factory obligations 3 and 4), each exactly once, clearing them |
 | factory | `teardown_all() -> set[Task]` | terminal close, called after `drain(math.inf)`; cancels and returns every task the factory owns (generation and cleanup tasks), which the vehicle awaits without reading their exceptions |
-| lease | `feed(samples, *, on_accepted) -> list[str]` | one call per piece; returns cumulative transcripts, one per unit whose text changed |
+| lease | `feed(samples, *, on_accepted, force_segment=False) -> list[SegmentReport]` | one call per piece; returns one segment report per unit after which the open segment has text, whether or not it changed, and one per closed segment, in unit order; `force_segment=True` closes the open segment at the end of `samples` |
 | lease | `update_locale(locale) -> None` | locale change |
-| lease | `flush() -> str` | final tail; returns the final cumulative transcript or raises |
+| lease | `flush() -> SegmentReport` | final tail; returns the terminal report (`reason="terminal"`, text possibly empty) or raises |
 | lease | `finish()`, `abort()`, `release()` | terminal calls (`release` returns once the session's generation task has ended, Factory obligation 9) |
 | lease | `teardown()` | synchronous, engine-free; not called by the frontend, whose owners end a session through `abort` and `release` in every path, including `stop` |
 
@@ -320,25 +321,40 @@ a pending `open`, releases its registration and creates no lease. It calls neith
 `release` for a lease it never received; a cancelled `open` is the factory's to clean up
 (`SESS-OPEN-006`). The bootstrap POST creates no owner and starts no timer.
 
-### Hypotheses
+### Segment reports
 
-Each cumulative transcript string a `feed` call returns is projected by the surface:
+A segment report has `generation` (the segment's 0-based index in the stream), `text` (the
+segment's own text), `reason` (`None` while the segment is open; `model`, `forced` or `terminal`
+once closed), `processed_samples` (the real 16 kHz samples in the units the model has completed,
+padding excluded) and, on closed reports of a stream opened with `word_time_offsets=True`, `words`
+(each with `word`, `start_ms`, `end_ms` and `confidence`). Every segment's text after the stream's
+first final with text keeps its leading space, so the finals concatenate into the stream's
+transcript. The
+owner checks each report it receives and fails the lease as an internal engine failure when a value
+is missing or of the wrong type, when `reason` is unknown, or when an open report carries words.
+Each surface projects the reports in the order the session returned them (streaming leaf):
 
-- Riva emits a changed cumulative hypothesis as a non-final result only when `interim_results` is
-  true.
-- Realtime emits the true incremental suffix between consecutive cumulative hypotheses.
-- A `feed` that returns no transcript (no unit completed, or no unit changed the text) emits
-  nothing.
+- An open report whose text is not whitespace only is an interim: Riva sends every one, changed or
+  not, when `interim_results` is true; Realtime sends the segment's whole text as a delta when it
+  changed.
+- A `model` or `forced` report whose text is not whitespace only is one final; one whose text is
+  empty or whitespace only sends nothing.
+- A `feed` that returns no report emits nothing.
 
 ### Finalization
 
 Three triggers select a finalization: client half-close (Riva), `input_audio_buffer.done`
 (Realtime), and **shutdown finalization**, which the vehicle leaf raises at the drain settle point.
-Each produces exactly one dialect final, after normal finish and release succeed; multi-utterance reuse
-is not part of this design. The surface then closes. A finalization with zero audio is a valid
-degenerate stream: it calls `flush`, which sends the zero-sample final tail, then `finish` and
-`release`, and yields one empty final. A finalization while a deferred RIFF header is still
-unresolved is split: if zero bytes were received, it is a zero-audio stream with a valid empty
+Each sends, after normal finish and release succeed, the finals of the segments the finalization
+tail closed and then the terminal report's final (Riva: always one `is_final` result, empty when no
+text remains; Realtime: the terminal segment's `completed` when it has text, then the cumulative
+`completed` with `is_last_result: true`). A Realtime session that ends before its first `commit`
+sends neither and calls no `flush` (ING-NIMWS-031). The surface then closes;
+no second session opens on the stream. A finalization with zero audio is a valid degenerate stream:
+it calls `flush`, which sends the zero-sample final tail, then `finish` and `release`, and yields
+one empty final. A finalization while a deferred RIFF header is still
+unresolved, outside a Realtime session that ends before its first `commit` (held audio, a
+partial header included, is discarded with no event, ING-NIMWS-031), is split: if zero bytes were received, it is a zero-audio stream with a valid empty
 final; if a partial header was received, the stream ends with `unsupported_format` naming the
 fields, with `abort` and `release` and no final.
 
@@ -346,10 +362,10 @@ For every streaming surface, normal finalization is one sequence, derived at one
 all surfaces:
 
 0. Feed the audio frontend's drained tail (the resampler's lookahead and any byte residual, audio
-   leaf) to the lease, under the finalization bound. A residual that is not a whole sample is
-   discarded.
-1. `flush`, always, including for zero audio. Its return value must be a string; that string is the
-   final transcript. Any other return is a failed `flush`.
+   leaf) to the lease, under the finalization bound, keeping the segment reports it returns. A
+   residual that is not a whole sample is discarded.
+1. `flush`, always, including for zero audio. Its return value must be a segment report with reason
+   `terminal`; that report is the terminal final. Any other return is a failed `flush`.
 2. After a successful `flush`: `finish` exactly once, then `release`.
 3. Only after both succeed does the surface expose the dialect final. A failure of either emits no
    final; its projection is in the errors leaf.
@@ -664,7 +680,7 @@ every engine-facing task of its sessions, including the cleanup of a session who
 | Cadence | Owned by the model plugin; `open` takes only the locale | A frontend constant; the factory's default read and passed back | The lookahead is the model's setting and no Riva request field selects it; a constant fails on a deployment that serves another, and a value passed back is one the frontend never uses |
 | Conformance suite delivery | A second distribution, `vllm-riva-frontend-dev`, released at the frontend's version and pinning it exactly | The suite under `tests/`, run by the model plugin from a checkout of the frontend at a tag; the suite inside the frontend's wheel, with its test dependencies in an extra | A checkout needs the frontend's test tree and its `pythonpath`, which no installed distribution carries; inside the frontend's wheel, test code would reach every deployment, and test code is not held to the frontend's runtime review |
 | Default locale | The factory's `default_locale`; client must name one when `None` | A frontend-chosen default; always `auto` | The locale table is the model's; a guessed default changes transcripts silently |
-| Final transcript | Taken from `flush`'s string at one shared point | Per-surface accumulation of `feed` results | A transcript is final only after a normal close; one derivation point cannot diverge between surfaces |
+| Final transcript | Taken from `flush`'s terminal report, after the tail's reports, at one shared point | Per-surface accumulation of `feed` results | A transcript is final only after a normal close; one derivation point cannot diverge between surfaces |
 | Final delivery | Only after `finish` and `release` succeed | After `flush` | A wire terminal that precedes resource cleanup lets a client reconnect into a slot that is still held |
 | Cleanup after a flushed lease | `release` only | `abort` then `release` | A flushed lease rejects `abort`, and the stream has already ended at `flush`; `abort` would be a failure that hides the real outcome |
 | Cleanup budget | One bound for the whole cleanup, `release` always reached | A bound per call | A per-call bound lets a slow `abort` multiply the wait; reaching `release` with no budget hands the session to the factory's tracked cleanup, which the vehicle's factory settlement awaits at shutdown |
@@ -690,9 +706,9 @@ every engine-facing task of its sessions, including the cleanup of a session who
 ## Open Questions & Future Decisions
 
 ### Deferred
-1. **Per-utterance finals.** The model plugin binds no endpoint policy and its lease reports no
-   segment completions. A stream's one final at the end is the behaviour until both are designed
-   together with the frontend; then multi-utterance reuse of a session is revisited.
+1. **Second end-of-utterance pass and non-default thresholds.** The session serves `stop_history`
+   only; trigger: the model plugin's session serves the rest, and the frontend's dispositions
+   follow (streaming leaf, End-of-utterance).
 2. Outside shutdown, a cleanup that expires while its `abort` is cancelled mid-flight leaves the
    session with the factory's cleanup through the cancelled `release`; the factory's cleanup task has
    no deadline of its own, so a stuck engine call holds that session until shutdown, where the

@@ -21,6 +21,8 @@ from typing import Any
 
 from support.clock import Clock
 from support.fake_session import (
+    FRAME_MS,
+    UNIT_SAMPLES,
     Block,
     FakeLease,
     FakeSessionFactory,
@@ -77,6 +79,25 @@ class FakeSeam:
         block = Block()
         self.factory.next_open_engine_abort = block
         return block
+
+    #: The session model's frame duration in milliseconds.
+    frame_ms = FRAME_MS
+
+    def unit_samples(self, lease: FakeLease) -> int:
+        """The real samples that complete the lease's next unit."""
+        return UNIT_SAMPLES
+
+    def script_unit(
+        self,
+        lease: FakeLease,
+        labels: list[tuple[str, int, float]],
+        *,
+        eou: bool = False,
+    ) -> None:
+        lease.script_unit(labels, eou=eou)
+
+    def script_misaligned_unit(self, lease: FakeLease) -> None:
+        lease.script_misaligned_unit()
 
     def abandoned(self) -> FakeLease | None:
         """The session the last cancelled ``open`` gave up, if any."""

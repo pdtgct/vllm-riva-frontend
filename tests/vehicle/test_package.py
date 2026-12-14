@@ -1618,7 +1618,7 @@ AUTH_MIDDLEWARE = re.compile(r"Auth\w*Middleware$")
 #: The complete-file path: the module of the frontend's file route and of
 #: ``Recognize``'s call to core's transcription service, and the
 #: ``Recognize`` servicer method itself.
-COMPLETE_FILE_MODULES = frozenset({"files.py"})
+COMPLETE_FILE_MODULES = frozenset({"files.py", "file_session.py"})
 COMPLETE_FILE_METHODS = frozenset({"Recognize"})
 _DYNAMIC_IMPORTS = frozenset({"import_module", "__import__"})
 

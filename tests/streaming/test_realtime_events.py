@@ -92,7 +92,9 @@ async def test_first_update_opens_with_the_locale_then_acknowledges(served):
 
 # @spec ING-NIMWS-023
 # @spec ING-CORE-019
-async def test_append_done_streams_true_deltas_and_one_completed(served):
+async def test_deltas_carry_changed_text_and_the_last_completed_is_cumulative(
+    served,
+):
     client = RealtimeClient(served.app, served.clock)
     await client.open_session()
     lease = served_lease(served)
@@ -103,18 +105,23 @@ async def test_append_done_streams_true_deltas_and_one_completed(served):
         Return([]),
         Return(["hello wor"]),
     )
-    for _ in range(4):
+    await client.send(append_event(AUDIO))
+    await client.send({"type": "input_audio_buffer.commit"})
+    for _ in range(3):
         await client.send(append_event(AUDIO))
     await until(lambda: len(lease.accepted) >= 4, what="four feeds")
     await client.send(DONE)
     before = await client.assert_closes(1000)
+    # A delta carries the open segment's whole text, sent only on a change.
     deltas = [e["delta"] for e in before if e["type"] == DELTA]
-    assert deltas == ["hel", "lo", " wor"]
+    assert deltas == ["hel", "hello", "hello wor"]
     completed = [e for e in before if e["type"] == COMPLETED]
-    assert len(completed) == 1
-    assert before[-1] is completed[0]
-    assert completed[0]["is_last_result"] is True
-    assert completed[0]["transcript"] == "hello world"
+    # The terminal segment's own completed, then the cumulative one.
+    assert [(e["transcript"], e["is_last_result"]) for e in completed] == [
+        ("hello world", False),
+        ("hello world", True),
+    ]
+    assert before[-1] is completed[-1]
     names = lease_names(served)
     assert names[-3:] == ["flush", "finish", "release"]
 
@@ -127,6 +134,8 @@ async def test_completed_is_sent_only_after_release(served):
     gate = Block()
     lease.script("release", gate)
     await client.send(append_event(AUDIO))
+    await client.send({"type": "input_audio_buffer.commit"})
+    await client.until_type("input_audio_buffer.committed")
     await until(lambda: lease.accepted, what="feed")
     await client.send(DONE)
     await asyncio.wait_for(gate.entered.wait(), 2.0)
@@ -146,6 +155,7 @@ async def test_transcription_failure_is_a_failed_event_without_completed(
     lease = served_lease(served)
     lease.script("flush", Raise(failed("abnormal_end")))
     await client.send(append_event(AUDIO))
+    await client.send({"type": "input_audio_buffer.commit"})
     await until(lambda: lease.accepted, what="feed")
     await client.send(DONE)
     before = await client.assert_closes(1011)
@@ -178,10 +188,20 @@ MALFORMED = [
     ("json", {"type": "input_audio_buffer.append", "audio": 12}),
     ("json", {"type": "input_audio_buffer.append"}),
     ("json", {"type": "transcription_session.update", "session": "x"}),
+    # Nesting past the JSON parser's depth limit, well under the size cap.
+    (
+        "text",
+        '{"type": "input_audio_buffer.append", "audio": '
+        + "[" * 200_000
+        + "]" * 200_000
+        + "}",
+    ),
 ]
 
 
-@pytest.mark.parametrize(("kind", "payload"), MALFORMED, ids=repr)
+@pytest.mark.parametrize(
+    ("kind", "payload"), MALFORMED, ids=lambda value: repr(value)[:48]
+)
 @pytest.mark.parametrize("configured", [False, True])
 # @spec ING-NIMWS-023
 # @spec ING-ERR-033
@@ -217,6 +237,7 @@ async def test_traffic_after_done_fails_the_session_with_no_second_feed(served):
     gate = Block()
     lease.script("flush", gate)
     await client.send(append_event(AUDIO))
+    await client.send({"type": "input_audio_buffer.commit"})
     await until(lambda: lease.accepted, what="feed")
     await client.send(DONE)
     await asyncio.wait_for(gate.entered.wait(), 2.0)
@@ -252,12 +273,17 @@ async def test_a_later_locale_update_is_applied_then_acknowledged_truthfully(
 
 
 # @spec ING-NIMWS-005
-async def test_commit_is_acknowledged_and_never_forces_an_engine_step(served):
+async def test_a_later_commit_is_acknowledged_and_forces_no_engine_step(
+    served,
+):
     client = RealtimeClient(served.app, served.clock)
     await client.open_session()
     lease = served_lease(served)
     await client.send(append_event(AUDIO))
-    await until(lambda: lease.accepted, what="feed")
+    await client.send({"type": "input_audio_buffer.commit"})
+    await client.until_type("input_audio_buffer.committed")
+    await client.send(append_event(AUDIO))
+    await until(lambda: len(lease.accepted) >= 2, what="feed")
     names = lease_names(served)
     await client.send({"type": "input_audio_buffer.commit"})
     ack = await client.until_type("input_audio_buffer.committed")
@@ -275,7 +301,10 @@ async def test_clear_waits_for_appends_ahead_of_it_and_never_rewinds(served):
     await client.open_session()
     lease = served_lease(served)
     gate = Block()
-    lease.script("feed", gate)
+    lease.script("feed", Return([]), gate)
+    await client.send(append_event(AUDIO))
+    await client.send({"type": "input_audio_buffer.commit"})
+    await client.until_type("input_audio_buffer.committed")
     await client.send(append_event(AUDIO))
     await client.send({"type": "input_audio_buffer.clear"})
     await asyncio.wait_for(gate.entered.wait(), 2.0)
@@ -283,10 +312,11 @@ async def test_clear_waits_for_appends_ahead_of_it_and_never_rewinds(served):
     gate.release()
     ack = await client.until_type("input_audio_buffer.cleared")
     assert ack["type"] == "input_audio_buffer.cleared"
-    assert lease.accepted == [320]
+    assert lease.accepted == [320, 320]
     assert "abort" not in lease.names()
+    once = float_from_pcm16(np.frombuffer(AUDIO, "<i2"))
     np.testing.assert_array_equal(
-        lease.fed_samples, float_from_pcm16(np.frombuffer(AUDIO, "<i2"))
+        lease.fed_samples, np.concatenate([once, once])
     )
 
 
@@ -301,6 +331,7 @@ async def test_clear_discards_the_byte_residual(served):
     await client.until_type("input_audio_buffer.cleared")
     kept = len(lease.fed)
     await client.send(append_event(pcm16_bytes(samples)))
+    await client.send({"type": "input_audio_buffer.commit"})
     await client.send(DONE)
     await client.assert_closes(1000)
     after = np.concatenate([np.asarray(p) for p in lease.fed[kept:]])
@@ -317,6 +348,7 @@ async def _fed_after_clear(served, session, before: bytes, after: bytes):
         await client.until_type("input_audio_buffer.cleared")
     kept = len(lease.fed)
     await client.send(append_event(after))
+    await client.send({"type": "input_audio_buffer.commit"})
     await client.send(DONE)
     await client.assert_closes(1000)
     pieces = [np.asarray(p) for p in lease.fed[kept:]]
@@ -354,6 +386,7 @@ async def test_clearing_a_partial_riff_header_restarts_the_scan(served):
     await client.send({"type": "input_audio_buffer.clear"})
     await client.until_type("input_audio_buffer.cleared")
     await client.send(append_event(data))
+    await client.send({"type": "input_audio_buffer.commit"})
     await client.send(DONE)
     before = await client.assert_closes(1000)
     assert not [e for e in before if e["type"] == "error"]
@@ -373,17 +406,20 @@ async def test_a_large_append_is_split_into_bounded_feeds_while_reads_pause(
     await client.open_session()
     lease = served_lease(served)
     gate = Block()
-    lease.script("feed", gate)
+    lease.script("feed", Return([]), gate)
+    await client.send(append_event(AUDIO))
+    await client.send({"type": "input_audio_buffer.commit"})
+    await client.until_type("input_audio_buffer.committed")
     await client.send(append_event(pcm16_bytes(samples)))
     await client.send({"type": "input_audio_buffer.commit"})
     await asyncio.wait_for(gate.entered.wait(), 2.0)
     assert await _no_event(client), "commit handled while feeding"
     gate.release()
     await client.until_type("input_audio_buffer.committed")
-    await until(lambda: sum(lease.accepted) >= count, what="all slices")
+    await until(lambda: sum(lease.accepted) >= 320 + count, what="all slices")
     assert all(n <= PRE_SUBMIT for n in lease.accepted), lease.accepted
     np.testing.assert_array_equal(
-        lease.fed_samples[:count], float_from_pcm16(samples)
+        lease.fed_samples[320 : 320 + count], float_from_pcm16(samples)
     )
     await client.send(DONE)
     before = await client.assert_closes(1000)
@@ -557,21 +593,26 @@ async def test_shutdown_finalization_sends_completed_then_closes_1001(
     await client.open_session()
     lease = served_lease(served)
     await client.send(append_event(AUDIO))
+    await client.send({"type": "input_audio_buffer.commit"})
     await until(lambda: lease.accepted, what="feed")
     drain = asyncio.create_task(drain_plugin(served.plugin, served.state, 60.0))
     await served.clock.advance(49.5)
     before = await client.assert_closes(1001)
     completed = [e for e in before if e["type"] == COMPLETED]
-    assert len(completed) == 1 and before[-1] is completed[0]
-    assert completed[0]["is_last_result"] is True
-    assert completed[0]["transcript"] == "hello world"
+    assert before[-1] is completed[-1]
+    assert [(e["transcript"], e["is_last_result"]) for e in completed] == [
+        ("hello world", False),
+        ("hello world", True),
+    ]
     await served.clock.advance(10)
     await asyncio.wait_for(drain, 5.0)
 
 
 @pytest.mark.parametrize("final_text", ["", "only text"])
 # @spec ING-NIMWS-023
-async def test_no_interim_completed_events_are_emitted(clock, final_text):
+async def test_completed_events_come_only_from_closed_segments(
+    clock, final_text
+):
     factory = FakeSessionFactory(final_text=final_text)
     async with serving(clock=clock, factory=factory) as served:
         client = RealtimeClient(served.app, served.clock)
@@ -579,10 +620,18 @@ async def test_no_interim_completed_events_are_emitted(clock, final_text):
         lease = served_lease(served)
         lease.script("feed", Return(["a"]), Return(["a b"]))
         await client.send(append_event(AUDIO))
+        await client.send({"type": "input_audio_buffer.commit"})
         await client.send(append_event(AUDIO))
         await until(lambda: len(lease.accepted) >= 2, what="feeds")
         await client.send(DONE)
         before = await client.assert_closes(1000)
-    assert [e["type"] for e in before].count(COMPLETED) == 1
-    assert [e["delta"] for e in before if e["type"] == DELTA] == ["a", " b"]
+    # Open reports give deltas only; the terminal segment gives its own
+    # completed when it has text, then the cumulative one.
+    completed = [e for e in before if e["type"] == COMPLETED]
+    expected = [(final_text, False)] if final_text else []
+    assert [(e["transcript"], e["is_last_result"]) for e in completed] == [
+        *expected,
+        (final_text, True),
+    ]
+    assert [e["delta"] for e in before if e["type"] == DELTA] == ["a", "a b"]
     assert CLOSE not in [e["type"] for e in before]

@@ -137,10 +137,11 @@ async def test_none_format_resolves_and_strips_the_header_after_open(served):
     lease = served_lease(served)
     data = wav_pcm16(SAMPLES)
     await client.send(append_event(data[:30]))
+    await client.send(append_event(data[30:]))
+    await client.settle()
+    assert "feed" not in lease_names(served)  # held until the commit
     await client.send({"type": "input_audio_buffer.commit"})
     await client.until_type("input_audio_buffer.committed")
-    assert "feed" not in lease_names(served)
-    await client.send(append_event(data[30:]))
     await client.send(DONE)
     before = await client.assert_closes(1000)
     assert not [e for e in before if e["type"] == "error"]
@@ -156,6 +157,7 @@ async def test_none_format_resolves_a_g711_header(served):
     await client.send(
         append_event(wav_bytes(payload, encoding="alaw", rate=8_000))
     )
+    await client.send({"type": "input_audio_buffer.commit"})
     await client.send(DONE)
     await client.assert_closes(1000)
     assert sum(lease.accepted) > 0
@@ -193,6 +195,7 @@ async def test_a_declared_format_is_never_overridden_by_a_header(served):
     lease = served_lease(served)
     data = wav_pcm16(SAMPLES)
     await client.send(append_event(data))
+    await client.send({"type": "input_audio_buffer.commit"})
     await client.send(DONE)
     await client.assert_closes(1000)
     expected = float_from_pcm16(np.frombuffer(data, dtype="<i2"))
@@ -267,15 +270,10 @@ REJECTED_FIELDS: list[tuple[str, Any, str, tuple[str, ...]]] = [
         "unsupported_capability",
         ("word_boosting",),
     ),
+    # The served factory has no endpointing: a stop_history is refused.
     (
         "endpointing_config",
-        {"start_history": 100},
-        "unsupported_capability",
-        ("endpointing_config",),
-    ),
-    (
-        "endpointing_config",
-        {"stop_threshold_eou": 0.5},
+        {"stop_history": 800},
         "unsupported_capability",
         ("endpointing_config",),
     ),
@@ -302,7 +300,7 @@ REJECTED_FIELDS: list[tuple[str, Any, str, tuple[str, ...]]] = [
 )
 # @spec ING-NIMWS-022
 # @spec ING-NIMWS-014
-# @spec ING-EOU-003
+# @spec ING-EOU-008
 async def test_rejected_session_fields_name_the_dialect_field(
     served, path, value, code, names
 ):
@@ -325,6 +323,10 @@ ACCEPTED_FIELDS: list[tuple[str, Any]] = [
     ("speaker_diarization.max_speaker_count", 0),
     ("word_boosting.word_boosting_list", []),
     ("endpointing_config", {}),
+    # Accepted and ignored, even by a factory without endpointing.
+    ("endpointing_config", {"start_history": 100}),
+    ("endpointing_config", {"stop_threshold_eou": 0.5}),
+    ("endpointing_config", {"stop_history": 0, "stop_threshold": 0.5}),
 ]
 
 

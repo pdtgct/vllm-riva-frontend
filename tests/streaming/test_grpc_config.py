@@ -81,7 +81,21 @@ ACCEPTED: dict[str, list[dict[str, Any]]] = {
         {"diarization_config": rasr.SpeakerDiarizationConfig()}
     ],
     "custom_configuration": [{"custom_configuration": {}}],
-    "endpointing_config": [{"endpointing_config": _endpointing()}],
+    # Only stop_history reaches the session; the other fields are accepted
+    # and ignored, even by a factory without endpointing.
+    "endpointing_config": [
+        {"endpointing_config": _endpointing()},
+        *(
+            {"endpointing_config": _endpointing(**{name: value})}
+            for name, value in (
+                ("start_history", 100),
+                ("start_threshold", 0.5),
+                ("stop_threshold", 0.25),
+                ("stop_history_eou", 300),
+                ("stop_threshold_eou", 0.75),
+            )
+        ),
+    ],
 }
 
 #: (field, configuration, status, catalog code); the field is named
@@ -170,22 +184,13 @@ REJECTED: list[tuple[str, dict[str, Any], grpc.StatusCode, str]] = [
         INVALID,
         "invalid_config_field",
     ),
-    *[
-        (
-            "endpointing_config",
-            {"endpointing_config": _endpointing(**{name: value})},
-            UNIMPLEMENTED,
-            "unsupported_capability",
-        )
-        for name, value in (
-            ("start_history", 100),
-            ("start_threshold", 0.5),
-            ("stop_history", 200),
-            ("stop_threshold", 0.25),
-            ("stop_history_eou", 300),
-            ("stop_threshold_eou", 0.75),
-        )
-    ],
+    # The served factory has no endpointing: a stop_history is refused.
+    (
+        "endpointing_config",
+        {"endpointing_config": _endpointing(stop_history=200)},
+        UNIMPLEMENTED,
+        "unsupported_capability",
+    ),
 ]
 
 
@@ -230,7 +235,7 @@ def test_every_recognition_config_field_of_the_pinned_stubs_has_a_disposition():
 # @spec ING-GRPC-006
 # @spec ING-GRPC-017
 # @spec ING-GRPC-024
-# @spec ING-EOU-003
+# @spec ING-EOU-008
 async def test_honoured_and_model_intrinsic_values_open_the_session(
     served, name, case
 ):
@@ -246,7 +251,7 @@ async def test_honoured_and_model_intrinsic_values_open_the_session(
 # @spec ING-GRPC-022
 # @spec ING-GRPC-023
 # @spec ING-GRPC-024
-# @spec ING-EOU-003
+# @spec ING-EOU-008
 async def test_rejected_values_name_the_field_before_open(
     served, name, case, status, code
 ):
@@ -432,3 +437,30 @@ async def test_empty_runtime_config_is_not_a_rejection(served):
     )
     assert call.status == grpc.StatusCode.OK, call.details
     assert len(opens(served)) == 1
+
+
+# @spec ING-GRPC-023
+@pytest.mark.parametrize(
+    ("fields", "refused"),
+    [
+        ({}, False),
+        ({"stop_history": 0}, False),
+        ({"stop_history": 800}, True),
+        ({"stop_threshold": 0.5}, True),
+    ],
+)
+def test_recognize_refuses_any_non_zero_endpointing_field(fields, refused):
+    from vllm_riva_frontend.grpc import validate_recognition_config
+
+    config = recognition_config(endpointing_config=_endpointing(**fields))
+    errors = validate_recognition_config(
+        config,
+        served_model=SERVED,
+        locales=frozenset({"en-US", "auto"}),
+        default_locale="auto",
+        supports_endpointing=True,
+        streaming=False,
+    )
+    named = [(e.code, e.fields) for e in errors]
+    expected = [("unsupported_capability", ("endpointing_config",))]
+    assert named == (expected if refused else [])

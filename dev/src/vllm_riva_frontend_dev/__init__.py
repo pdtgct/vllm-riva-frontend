@@ -85,8 +85,28 @@ The factory has no other wait a hook could hold.
 * ``foreign_cancellations()``: cancellations of a factory task that the
   factory did not request (the vehicle must cause none, ``ING-EP-098``).
 
+The segment-report tests (``ING-EOU-006``) open a lease with the factory's
+declared options and script the engine's completion reports:
+
+* ``frame_ms``: the model's frame duration in milliseconds (a frame is
+  ``16 * frame_ms`` samples at 16 kHz).
+* ``unit_samples(lease)``: the real samples that complete the next unit the
+  lease will form (a stream's first unit may be shorter than later ones).
+* ``script_unit(lease, labels, *, eou=False)``: make the next completed unit
+  of the lease emit ``labels``, each ``(piece, frame, confidence)`` with
+  ``piece`` a tokenizer piece (``"▁we"``), ``frame`` its frame within the
+  unit and ``confidence`` its per-label value, followed by the
+  end-of-utterance token when ``eou`` is true.
+* ``script_misaligned_unit(lease)``: make the next completed unit's
+  per-label values fail the session's report check (a values row count that
+  differs from the token count).
+
 The exported values:
 
+* ``Report`` and ``Word``: a segment report and one word of it, with the
+  attributes the session protocol names (``SegmentReport``, ``WordTiming``);
+  a fake session returns them, and the suite reads a real factory's reports
+  only by those attribute names.
 * ``Return(value)``, ``Raise(exc)`` and ``Block()``: what a hook's
   suspended call does. ``Block.park()`` waits for ``release(then)``, then
   the caller performs ``then``.
@@ -103,17 +123,19 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-__version__ = "0.4.0b4"
+__version__ = "0.5.0rc1"
 
 __all__ = [
     "Block",
     "Raise",
+    "Report",
     "Return",
     "SeamError",
     "__version__",
     "failed",
     "refused",
     "settle",
+    "Word",
 ]
 
 #: The default of ``Return``: "the operation's own default", compared by
@@ -122,6 +144,32 @@ _DEFAULT: Any = object()
 
 #: The most loop turns ``settle`` spends waiting for the loop to go idle.
 SETTLE_LIMIT = 2_000
+
+
+@dataclass(frozen=True)
+class Word:
+    """One word of a closed segment (the protocol's ``WordTiming``)."""
+
+    word: str
+    start_ms: int
+    end_ms: int
+    confidence: float
+
+
+@dataclass(frozen=True)
+class Report:
+    """One segment report (the protocol's ``SegmentReport``).
+
+    ``reason`` is ``None`` for an open segment, else ``"model"``,
+    ``"forced"`` or ``"terminal"``; ``words`` is set on closed reports of a
+    stream that asked for word times.
+    """
+
+    generation: int
+    text: str
+    reason: str | None
+    processed_samples: int
+    words: tuple[Word, ...] | None = None
 
 
 class SeamError(Exception):

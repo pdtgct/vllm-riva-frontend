@@ -18,7 +18,11 @@ The suite checks the seam the session design states (``SESS-OWN-003`` to
 the owner relies on, the error attributes, each factory obligation (Factory
 obligations 1 to 11, ``ING-CORE-023`` to ``ING-CORE-029``, ``ING-CORE-034``
 and ``ING-CORE-037`` to ``ING-CORE-039``) and the tests ``ING-CORE-030``
-lists.
+lists, and the segment reports the surfaces project as utterance finals
+(``ING-CORE-033``, ``ING-EOU-006``): the adapter scripts the engine's
+completion reports, labels with their ``token_values`` rows and the model's
+end-of-utterance token, through ``script_unit`` and
+``script_misaligned_unit``.
 """
 
 from __future__ import annotations
@@ -148,7 +152,9 @@ async def _abandon_open(seam: Any) -> tuple[Any, Any]:
 async def _break(seam: Any, lease: Any) -> None:
     """Fail an open lease by cancelling a suspended ``feed``."""
     block = seam.slow(lease, "feed")
-    samples = np.zeros(1600, dtype=np.float32)
+    # One whole unit, so the suspended feed awaits its unit's outcome at any
+    # geometry.
+    samples = np.zeros(seam.unit_samples(lease), dtype=np.float32)
     feed = asyncio.create_task(lease.feed(samples, on_accepted=lambda n: None))
     await asyncio.wait_for(block.entered.wait(), LIMIT)
     await _cancelled(feed)
@@ -235,7 +241,8 @@ async def test_normal_call_order_feed_flush_finish_release(seam):
     assert credits == [1600]
     assert await lease.update_locale(_locale(seam.factory)) is None
     final = await lease.flush()
-    assert isinstance(final, str)
+    assert isinstance(final.text, str)
+    assert final.reason == "terminal"
     await lease.finish()
     await lease.release()
 
@@ -955,3 +962,283 @@ async def test_the_release_hand_over_runs_through_the_owners_cancellation(
     assert faults == [] and still_running == []
     assert seam.late_cancellations() == []
     assert seam.foreign_cancellations() == []
+
+
+# ------------------------------------------------------- segment reports
+
+#: The pieces the segment-report cases script: each is one piece of the
+#: served model's tokenizer, so an adapter maps it to one token ID.
+WE, GO, TO, WORK, ING, DOT, IT, IS, TIME, SPACE = (
+    "\u2581we",
+    "\u2581go",
+    "\u2581to",
+    "\u2581work",
+    "ing",
+    ".",
+    "\u2581it",
+    "\u2581is",
+    "\u2581time",
+    "\u2581",
+)
+
+
+def _require(factory: Any, option: str) -> None:
+    """Skip a test of ``option`` on a factory that does not declare it.
+
+    A factory without the flag closes segments only at ``flush`` (or gives
+    no words), so the test does not apply to it.
+    """
+    if getattr(factory, f"supports_{option}", False) is not True:
+        pytest.skip(f"the factory does not declare supports_{option}")
+
+
+def _at(seam: Any, lease: Any, frame: int) -> int:
+    """In-unit ``frame``, clamped to the lease's next unit.
+
+    A later unit holds ``unit_samples / (16 * frame_ms)`` frames (one at an
+    80 ms cadence, more at longer ones); a stream's first unit may hold one
+    fewer, so the clamp errs low. The segment cases place labels on later
+    frames where the unit has them and on its last frame otherwise.
+    """
+    frames = max(1, int(seam.unit_samples(lease)) // (16 * int(seam.frame_ms)))
+    return min(frame, frames - 1)
+
+
+async def _open_with(factory: Any, **options: Any) -> Any:
+    lease = await factory.open(locale=_locale(factory), **options)
+    await settle()
+    return lease
+
+
+async def _feed(
+    lease: Any, samples: int, *, force_segment: bool = False
+) -> list[Any]:
+    audio = np.zeros(samples, dtype=np.float32)
+    if force_segment:
+        reports = await lease.feed(
+            audio, on_accepted=lambda n: None, force_segment=True
+        )
+    else:
+        reports = await lease.feed(audio, on_accepted=lambda n: None)
+    return list(reports)
+
+
+def _shape(report: Any) -> tuple[int, str, str | None]:
+    return (report.generation, report.text, report.reason)
+
+
+async def _end(lease: Any) -> Any:
+    terminal = await lease.flush()
+    await lease.finish()
+    await lease.release()
+    return terminal
+
+
+# @spec ING-CORE-033, ING-EOU-006
+@pytest.mark.asyncio
+async def test_factory_declares_its_session_options(seam):
+    """Each declared flag is a ``bool``; an absent one reads as false."""
+    factory = seam.factory
+    for flag in (
+        "supports_endpointing",
+        "supports_word_time_offsets",
+        "supports_punctuation_cleanup",
+        "supports_strip_punctuation",
+    ):
+        assert isinstance(getattr(factory, flag, False), bool), flag
+
+
+# @spec ING-CORE-033, ING-EOU-006, ING-LIFE-002
+@pytest.mark.asyncio
+async def test_a_model_eou_closes_the_segment_and_the_next_opens(seam):
+    _require(seam.factory, "endpointing")
+    lease = await _open_with(seam.factory)
+    unit = seam.unit_samples(lease)
+    seam.script_unit(lease, [(WE, 0, 0.9), (GO, _at(seam, lease, 1), 0.8)])
+    first = await _feed(lease, unit)
+    late = _at(seam, lease, 1)
+    seam.script_unit(
+        lease,
+        [(TO, 0, 0.9), (WORK, late, 0.9), (ING, late, 0.9), (DOT, late, 0.9)],
+        eou=True,
+    )
+    second = await _feed(lease, seam.unit_samples(lease))
+    seam.script_unit(lease, [(IT, 0, 0.9)])
+    third = await _feed(lease, seam.unit_samples(lease))
+
+    assert [_shape(r) for r in first] == [(0, "we go", None)]
+    assert first[0].words is None
+    assert _shape(second[-1]) == (0, "we go to working.", "model")
+    assert all(r.reason is None for r in second[:-1])
+    assert second[-1].words is None, "no words unless the stream asks"
+    # Every report after the stream's first final keeps its leading space,
+    # so the finals concatenate into the stream's transcript.
+    assert [_shape(r) for r in third] == [(1, " it", None)]
+    counts = [r.processed_samples for r in (*first, *second, *third)]
+    assert counts == sorted(counts)
+    terminal = await _end(lease)
+    assert _shape(terminal) == (1, " it", "terminal")
+    assert terminal.processed_samples >= counts[-1]
+
+
+# @spec ING-CORE-033, ING-EOU-006, ING-GRPC-002
+@pytest.mark.asyncio
+async def test_every_unit_reports_an_open_segment_with_text(seam):
+    """A unit with no new label still reports the segment, its audio on."""
+    _require(seam.factory, "endpointing")
+    lease = await _open_with(seam.factory)
+    unit = seam.unit_samples(lease)
+    silent = await _feed(lease, unit)
+    seam.script_unit(lease, [(WE, 0, 0.9)])
+    spoken = await _feed(lease, seam.unit_samples(lease))
+    again = await _feed(lease, seam.unit_samples(lease))
+
+    assert silent == []
+    assert [_shape(r) for r in spoken] == [(0, "we", None)]
+    assert [_shape(r) for r in again] == [(0, "we", None)]
+    assert again[0].processed_samples > spoken[0].processed_samples
+    await _end(lease)
+
+
+# @spec ING-CORE-033, ING-EOU-006, ING-EOU-009
+@pytest.mark.asyncio
+async def test_strip_punctuation_removes_marks_and_lowercases(seam):
+    _require(seam.factory, "endpointing")
+    _require(seam.factory, "strip_punctuation")
+    lease = await _open_with(seam.factory, strip_punctuation=True)
+    seam.script_unit(lease, [(WE, 0, 0.9), (GO, 0, 0.9), (DOT, 0, 0.9)])
+    await _feed(lease, seam.unit_samples(lease))
+    terminal = await _end(lease)
+
+    assert _shape(terminal) == (0, "we go", "terminal")
+
+
+# @spec ING-CORE-033, ING-EOU-006
+@pytest.mark.asyncio
+async def test_an_eou_on_an_empty_segment_closes_nothing(seam):
+    _require(seam.factory, "endpointing")
+    lease = await _open_with(seam.factory)
+    seam.script_unit(lease, [], eou=True)
+    silent = await _feed(lease, seam.unit_samples(lease))
+    seam.script_unit(lease, [(SPACE, 0, 0.9)], eou=True)
+    blank = await _feed(lease, seam.unit_samples(lease))
+    seam.script_unit(lease, [(WE, 0, 0.9)])
+    spoken = await _feed(lease, seam.unit_samples(lease))
+
+    assert all(r.reason is None for r in (*silent, *blank))
+    assert not [r for r in (*silent, *blank) if r.text.strip()]
+    # The dropped boundary kept its labels, so the text may keep a space.
+    last = spoken[-1]
+    assert (last.generation, last.text.strip(), last.reason) == (0, "we", None)
+    terminal = await _end(lease)
+    assert (terminal.generation, terminal.text.strip()) == (0, "we")
+
+
+# @spec ING-CORE-033, ING-EOU-006, ING-GRPC-016, ING-NIMWS-023
+@pytest.mark.asyncio
+async def test_a_forced_eou_pads_closes_and_counts_only_real_audio(seam):
+    factory = seam.factory
+    _require(factory, "endpointing")
+    lease = await _open_with(factory)
+    unit = seam.unit_samples(lease)
+    seam.script_unit(lease, [(WE, 0, 0.9)])
+    opened = await _feed(lease, unit)
+    # Half a frame of real audio is left over, so the padded unit keeps the
+    # labels of its first frame only; a label on a later frame, where the
+    # unit has one, is dropped.
+    remainder = 8 * seam.frame_ms
+    labels = [(GO, 0, 0.9)]
+    if _at(seam, lease, 1) == 1:
+        labels.append((TIME, 1, 0.9))
+    seam.script_unit(lease, labels)
+    forced = await _feed(lease, remainder, force_segment=True)
+    # A force with nothing left still closes the (empty) segment.
+    empty = await _feed(lease, 0, force_segment=True)
+    seam.script_unit(lease, [(IT, 0, 0.9)])
+    later = seam.unit_samples(lease)
+    after = await _feed(lease, later)
+
+    assert [_shape(r) for r in opened] == [(0, "we", None)]
+    assert _shape(forced[-1]) == (0, "we go", "forced")
+    assert forced[-1].processed_samples == unit + remainder
+    assert [_shape(r) for r in empty] == [(1, "", "forced")]
+    assert [_shape(r) for r in after] == [(2, " it", None)]
+    assert after[-1].processed_samples == unit + remainder + later
+    terminal = await _end(lease)
+    assert _shape(terminal) == (2, " it", "terminal")
+
+
+# @spec ING-CORE-033, ING-EOU-006, ING-GRPC-022, ING-NIMWS-023
+@pytest.mark.asyncio
+async def test_word_times_and_confidence_come_on_closed_reports_only(seam):
+    factory = seam.factory
+    _require(factory, "endpointing")
+    _require(factory, "word_time_offsets")
+    lease = await _open_with(factory, word_time_offsets=True)
+    seam.script_unit(lease, [(WE, 0, 0.5)])
+    opened = await _feed(lease, seam.unit_samples(lease))
+    # Frame 0 of a later unit: only a session that adds the stream origin
+    # gives the word a later time than the first unit's word.
+    seam.script_unit(lease, [(GO, 0, 1.0)])
+    opened += await _feed(lease, seam.unit_samples(lease))
+    # The mark arrives a unit later, on a later frame than its word at any
+    # geometry, so only a session that moves it to its word's frame passes.
+    seam.script_unit(lease, [(DOT, 0, 0.75)], eou=True)
+    closed = await _feed(lease, seam.unit_samples(lease))
+
+    assert opened and all(r.words is None for r in opened)
+    report = closed[-1]
+    assert report.reason == "model"
+    words = report.words
+    assert [w.word for w in words] == ["we", "go."]
+    assert "".join(w.word for w in words) == "".join(report.text.split())
+    d = seam.frame_ms
+    for word in words:
+        assert word.start_ms % d == 0 and word.end_ms % d == 0
+        assert word.start_ms <= word.end_ms
+        assert 0.0 < word.confidence <= 1.0
+    # Words are in order and do not overlap (adjacent words may share a
+    # frame), and none ends after the real audio the report covers.
+    for previous, word in zip(words, words[1:], strict=False):
+        assert previous.start_ms <= word.start_ms
+        assert previous.end_ms <= word.start_ms
+    assert words[0].end_ms < words[1].start_ms
+    assert words[-1].end_ms <= report.processed_samples * 1000 // 16000
+    # The mark takes its word's frame; the word's value is the labels' mean.
+    assert words[1].start_ms == words[1].end_ms
+    assert words[0].confidence == pytest.approx(0.5, abs=1e-6)
+    assert words[1].confidence == pytest.approx(0.875, abs=1e-6)
+    terminal = await _end(lease)
+    assert terminal.reason == "terminal"
+    assert isinstance(terminal.words, tuple)
+
+
+# @spec ING-CORE-033, ING-EOU-006, ING-LIFE-017
+@pytest.mark.asyncio
+async def test_the_final_tail_never_closes_a_model_segment(seam):
+    _require(seam.factory, "endpointing")
+    lease = await _open_with(seam.factory)
+    # The stream's first unit, which may be shorter than later ones, passes
+    # with no label.
+    first = await _feed(lease, seam.unit_samples(lease))
+    seam.script_unit(lease, [(WE, 0, 0.9)], eou=True)
+    # One sample short of the next unit: the labels arrive only with the
+    # final tail, which is long enough to hold at least one frame.
+    opened = await _feed(lease, seam.unit_samples(lease) - 1)
+    terminal = await _end(lease)
+
+    assert first == [] and opened == []
+    assert _shape(terminal) == (0, "we", "terminal")
+
+
+# @spec ING-CORE-033, ING-EOU-006
+@pytest.mark.asyncio
+async def test_a_report_whose_values_do_not_align_fails_the_lease(seam):
+    _require(seam.factory, "endpointing")
+    lease = await _open_with(seam.factory)
+    seam.script_misaligned_unit(lease)
+    with pytest.raises(BaseException) as info:
+        await _feed(lease, seam.unit_samples(lease))
+    assert _attrs(info.value)[0] == "failed"
+    await lease.abort()
+    await lease.release()

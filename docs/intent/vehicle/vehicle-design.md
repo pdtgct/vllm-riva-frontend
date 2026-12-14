@@ -754,10 +754,11 @@ shutdown request. A cleanup bound that expires on one session is not a trigger: 
 waiting, the session is handed to the factory's own cleanup, and any resulting retained fault
 reaches the collector like any other (session leaf).
 
-Engine death on the file path is covered by core's own engine watchdog and error handling, not by
-the frontend's escalation: a file request ends in core's serving, which core already reports as an
-error and which starts core's own shutdown. The frontend's triggers concern the stream path and its
-own listener.
+Engine death on core's file path is covered by core's own engine watchdog and error handling, not
+by the frontend's escalation: such a file request ends in core's serving, which core already
+reports as an error and which starts core's own shutdown. A file on the session path (files leaf)
+runs on the factory's file call, outside core's serving, so its engine death escalates as a
+stream's does. The frontend's other triggers concern the stream path and its own listener.
 
 ## Configuration
 
@@ -798,6 +799,8 @@ The set is deliberately the set of options with an operator-visible effect; prot
 | `max_session_duration` | off | cap on a streaming session from `open`; no limit unless set |
 | `ws_receive_max_bytes` | 16,777,216 | one received WebSocket message; at least `ws_event_envelope_max_bytes` |
 | `ws_event_envelope_max_bytes` | 8,388,608 | one JSON event before decode |
+| `realtime_precommit_max_samples` | 480,000 | 16 kHz samples a Realtime connection holds before its first `commit` (30 s) |
+| `realtime_transcript_max_bytes` | 1,048,576 | UTF-8 bytes of a Realtime connection's cumulative transcript |
 | `http_multipart_envelope_max_bytes` | 33,816,576 | whole file-route body; at least core's upload limit plus 262,144 bytes of framing |
 | `http_content_type_max_bytes` | 4,096 | `Content-Type` value |
 | `http_multipart_boundary_max_bytes` | 200 | boundary token |
@@ -953,7 +956,7 @@ The guide also sets:
 | Memory bound | `max_file_owners` times the body bound plus per-stream bounds, default file sub-cap modest | Unbounded waiters | The bound is stated so operators can size memory; the defaults keep it near half a gigabyte |
 | Data parallel | Refused when above 1 | Support per-rank ports | The model requires parallel sizes of 1; slots and active limit are per engine |
 | Tiny deployments | Files disabled with a warning when no cap is configured and capacity is below 2; the route stays registered and refuses with 501; an explicit failing cap fails startup | Always fail; remove the route | A one-slot server is valid for streams only; an operator who configured files expects them |
-| File-path engine death | Core's watchdog | Frontend escalation | The file request lives in core's serving, which already reports it |
+| File-path engine death | Core's watchdog on core's file path; frontend escalation on the session path | Frontend escalation on both | A file request on core's path lives in core's serving, which already reports it; the session path's file call does not |
 | `pin` provenance | May be a commit SHA | Refuse all bare hex | The rule exists to keep registry identities out; a commit SHA is the deployment's own identifier |
 | Interpreter range | The range vLLM declares, with a fail-closed gate | A range chosen by the frontend | The plugin runs in vLLM's interpreter; a narrower range excludes supported hosts |
 | Served identity | `model_name()` once, primary identity only on Riva and Realtime | Accept every alias | Riva clients read one name from the listing; the registry is the sole authority for it |

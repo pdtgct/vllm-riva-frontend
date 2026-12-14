@@ -24,7 +24,7 @@ vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b \
     --max-model-len 77000 \
     --shutdown-timeout 60 \
     --endpoint-plugin-drain-timeout 50 \
-    --additional-config '{"riva_frontend": {"grpc_bind": "0.0.0.0:50051", "deployment_image": "registry.example/riva-frontend:0.4.0b4", "pin": "unspecified"}}'
+    --additional-config '{"riva_frontend": {"grpc_bind": "0.0.0.0:50051", "deployment_image": "registry.example/riva-frontend:0.5.0rc1", "pin": "unspecified"}}'
 ```
 
 One process serves:
@@ -165,6 +165,14 @@ that smaller value is below 2, complete files are disabled with a startup warnin
 `max_concurrent_files` is set. The multipart body bound (`http_multipart_envelope_max_bytes`)
 must be at least core's upload limit (`VLLM_MAX_AUDIO_CLIP_FILESIZE_MB`) plus 262,144 bytes, and
 `unary_max_decoded_duration_seconds` at most core's `VLLM_MAX_AUDIO_DECODE_DURATION_S`.
+
+When the model plugin's session factory declares `supports_transcribe_file`, both file entries
+run on it instead of core's transcription service, and startup logs which path is active. Each
+file is then one stream: it holds one state slot and counts against the active-request limit like
+a stream, under the same file gate. The file route decodes uploads with core's decoder and builds
+core's response shapes itself. In `verbose_json`, `avg_logprob`, `temperature` (0.0), `tokens`
+(empty) and `no_speech_prob` (null) are not computed on this stream-packed file path;
+`stream=true` returns the whole text as one event. `Recognize` answers one result per utterance.
 
 ## Authentication and exposure
 

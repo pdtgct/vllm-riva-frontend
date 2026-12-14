@@ -19,8 +19,9 @@ How a surface drives an owner:
    reads nothing and raises ``ShutdownObserved``; or by reading ``bounds``
    and handing an expiry to ``fail``.
 3. ``open``, ``attach_frontend``, then ``feed`` each decoded slice and
-   ``update_locale`` as the dialect asks.
-4. End the stream with ``finalize()`` (the final transcript, only after
+   ``update_locale`` as the dialect asks; ``feed`` returns the session's
+   segment reports.
+4. End the stream with ``finalize()`` (the terminal report, only after
    ``finish`` and ``release`` succeeded) or ``fail(cause)``.
 5. A surface sets ``record.held_by_handler``, so the record outlives the
    owner's cleanup while the handler still sends. When the handler ends, a
@@ -40,7 +41,8 @@ import asyncio
 import contextlib
 import enum
 import inspect
-from collections.abc import Awaitable, Callable, Iterable
+import math
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol, TypeVar, runtime_checkable
 
@@ -59,6 +61,54 @@ SESSION_FACTORIES_GROUP = "vllm_riva_frontend.session_factories"
 
 # @spec ING-CORE-033
 @runtime_checkable
+class WordTiming(Protocol):
+    """One word of a closed segment, as the session reports it."""
+
+    word: str
+    start_ms: int
+    end_ms: int
+    confidence: float
+
+
+# @spec ING-CORE-033
+@runtime_checkable
+class SegmentReport(Protocol):
+    """The session's view of one segment after a completion report.
+
+    ``reason`` is ``None`` while the segment is open and ``"model"``,
+    ``"forced"`` or ``"terminal"`` once it is closed; ``text`` is the
+    segment's own text, not the stream's (every final after the stream's
+    first keeps its leading space, so the finals concatenate into the
+    stream's transcript); ``processed_samples`` counts the real 16 kHz
+    samples of every completed unit; ``words`` is set on closed reports
+    only, when the stream asked for word times.
+    """
+
+    generation: int
+    text: str
+    reason: str | None
+    processed_samples: int
+    words: tuple[WordTiming, ...] | None
+
+
+@dataclass(frozen=True)
+class EndpointingOptions:
+    """The end-of-utterance options the frontend hands to ``open``.
+
+    Each field is in milliseconds or a fraction; ``None`` means the server
+    default. The model plugin reads them by attribute name.
+    """
+
+    start_history_ms: int | None = None
+    start_threshold: float | None = None
+    stop_history_ms: int | None = None
+    stop_threshold: float | None = None
+    early_stop_history_ms: int | None = None
+    early_stop_threshold: float | None = None
+
+
+# @spec ING-CORE-033
+@runtime_checkable
 class SessionLease(Protocol):
     """One engine stream the model plugin's factory opened."""
 
@@ -67,14 +117,19 @@ class SessionLease(Protocol):
         samples: npt.NDArray[np.float32],
         *,
         on_accepted: Callable[[int], object],
-    ) -> list[str]:
-        """Hand over one piece; returns the changed cumulative transcripts."""
+        force_segment: bool = False,
+    ) -> list[SegmentReport]:
+        """Hand over one piece; returns its segment reports in unit order.
+
+        One report per unit after which the open segment has text, changed
+        or not, and one per segment the piece closes.
+        """
 
     async def update_locale(self, locale: str) -> None:
         """Apply a locale to every unit packed after the call."""
 
-    async def flush(self) -> str:
-        """Send the final tail; returns the final cumulative transcript."""
+    async def flush(self) -> SegmentReport:
+        """Send the final tail; returns the terminal report."""
 
     async def finish(self) -> None:
         """End the engine stream normally."""
@@ -89,19 +144,113 @@ class SessionLease(Protocol):
 # @spec ING-CORE-033
 @runtime_checkable
 class SessionFactory(Protocol):
-    """What the frontend uses of the model plugin's session factory."""
+    """What the frontend uses of the model plugin's session factory.
+
+    A factory may also declare ``supports_endpointing``,
+    ``supports_word_time_offsets``, ``supports_punctuation_cleanup`` and
+    ``supports_strip_punctuation``, which say which ``open`` options it
+    takes. They are not protocol members, because a factory may omit them:
+    the frontend reads them only through ``supports``, which takes an absent
+    flag as false, and passes an option only when its flag is true, so it
+    never passes an option a factory lacks.
+
+    A factory that declares ``supports_transcribe_file`` also offers
+    ``async transcribe_file(samples, *, locale, endpointing=None,
+    word_time_offsets=False, punctuation_cleanup=False)``: one complete file
+    as one stream, returning a transcript with ``finals`` (the closed,
+    non-empty reports in order), ``text``, ``words`` and
+    ``processed_samples``. It refuses and fails as ``open`` and the lease
+    do, and a cancellation of the awaiting task ends its stream. Both
+    complete-file entries call it when declared (files leaf); it is not a
+    protocol member either.
+    """
 
     locales: frozenset[str]
     default_locale: str | None
 
-    async def open(self, *, locale: str) -> SessionLease:
-        """Open one lease; may raise a refusal or a failure."""
+    async def open(
+        self,
+        *,
+        locale: str,
+        endpointing: EndpointingOptions | None = None,
+        word_time_offsets: bool = False,
+        punctuation_cleanup: bool = False,
+        strip_punctuation: bool = False,
+        leading_space: bool = True,
+    ) -> SessionLease:
+        """Open one lease; may raise a refusal or a failure.
+
+        The frontend never passes ``leading_space``: every final after the
+        stream's first keeps its leading space.
+        """
 
     async def drain(self, deadline: float) -> list[BaseException]:
         """Await orphan cleanup until ``deadline``; return faults once."""
 
     def teardown_all(self) -> set[asyncio.Task[Any]]:
         """Terminal close; returns the cancelled tasks."""
+
+
+# @spec ING-CORE-033
+def supports(factory: Any, option: str) -> bool:
+    """Whether ``factory`` declares ``supports_<option>`` true."""
+    return getattr(factory, f"supports_{option}", False) is True
+
+
+#: What a closed report's ``reason`` may be.
+CLOSED_REASONS = frozenset({"model", "forced", "terminal"})
+
+
+# @spec ING-CORE-033, ING-LIFE-017
+def check_report(report: Any, *, terminal: bool = False) -> str | None:
+    """What is wrong with one report of the session, or ``None``.
+
+    The owner reads only the attributes of ``SegmentReport``; a report that
+    lacks one or carries a wrong type is a failed call. A terminal report
+    (``flush``'s) must have ``reason`` ``"terminal"``, and only it may.
+    """
+    generation = getattr(report, "generation", None)
+    if not _count(generation):
+        return "a report has no generation"
+    if not isinstance(getattr(report, "text", None), str):
+        return "a report has no text"
+    reason = getattr(report, "reason", "missing")
+    if terminal and reason != "terminal":
+        return "flush returned no terminal report"
+    if not terminal and reason == "terminal":
+        return "feed returned a terminal report"
+    if reason is not None and reason not in CLOSED_REASONS:
+        return f"a report has an unknown reason {reason!r}"
+    if not _count(getattr(report, "processed_samples", None)):
+        return "a report has no processed_samples"
+    words = getattr(report, "words", None)
+    if words is None:
+        return None
+    if reason is None:
+        return "an open report carries words"
+    if not isinstance(words, Sequence) or isinstance(words, str | bytes):
+        return "a report's words are not a sequence"
+    for word in words:
+        if not isinstance(getattr(word, "word", None), str):
+            return "a word has no text"
+        if not (
+            _count(getattr(word, "start_ms", None))
+            and _count(getattr(word, "end_ms", None))
+        ):
+            return "a word has no times"
+        confidence = getattr(word, "confidence", None)
+        if (
+            isinstance(confidence, bool)
+            or not isinstance(confidence, float | int)
+            or not math.isfinite(confidence)
+        ):
+            return "a word has no confidence"
+    return None
+
+
+def _count(value: Any) -> bool:
+    """Whether ``value`` is a non-negative ``int`` (``bool`` is not one)."""
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
 # ----------------------------------------------------------------- discovery
@@ -505,10 +654,12 @@ class StreamOwner:
         self._trigger_taken: asyncio.Future[None] | None = None
         self._shutdown = False
         self._finalization: str | None = None
-        self._transcript: str | None = None
+        self._transcript: Any = None
         self._rpc_deadline: float | None = None
         self._clients_suspended = False
         self._handed_over = False
+        #: Reports the ``feed`` of finalization's drained tail returned.
+        self.tail_reports: list[Any] = []
         # The record names this owner as its shutdown observer, so the
         # vehicle can raise the trigger on it.
         attach = getattr(registry, "attach_owner", None)
@@ -615,27 +766,33 @@ class StreamOwner:
 
     # @spec ING-CORE-011, ING-LIFE-022, ING-LIFE-032, ING-LIFE-036
     # @spec ING-CORE-014
-    async def open(self, locale: str) -> None:
+    async def open(self, locale: str, **options: Any) -> None:
         """Open the lease under the preconfiguration bound.
 
-        On success the owner is ``configured`` and the first-audio and
-        duration bounds start. A refusal or failure ends the stream with its
-        projected code; a bound that expires cancels ``open``, and a lease
-        the owner never received is the factory's to clean up.
+        ``options`` are the further ``open`` keywords the surface resolved
+        (``endpointing``, ``word_time_offsets``, ``punctuation_cleanup``),
+        passed unchanged. On success the owner is ``configured`` and the
+        first-audio and duration bounds start. A refusal or failure ends the
+        stream with its projected code; a bound that expires cancels
+        ``open``, and a lease the owner never received is the factory's to
+        clean up.
         """
-        await self._guarded(self._open(locale))
+        await self._guarded(self._open(locale, options))
 
     # @spec ING-FE-007, ING-FE-015, ING-LIFE-040, ING-LIFE-041
     # @spec ING-LIFE-042, ING-LIFE-021
-    async def feed(self, samples: npt.ArrayLike) -> list[str]:
-        """Hand one decoded piece to the lease; returns changed hypotheses.
+    async def feed(
+        self, samples: npt.ArrayLike, *, force_segment: bool = False
+    ) -> list[Any]:
+        """Hand one decoded piece to the lease; returns its segment reports.
 
-        The piece's credit is taken when ``feed`` is called and released
+        ``force_segment`` goes with the last ``feed`` call of the piece
+        only. The piece's credit is taken when ``feed`` is called and released
         once, by that call's ``on_accepted``, which also resets the idle
         bound; client-idle timing is suspended while the call is outstanding
         and the call runs under ``lease_call_timeout``.
         """
-        return await self._guarded(self._feed(samples))
+        return await self._guarded(self._feed(samples, force_segment))
 
     # @spec ING-LIFE-007, ING-LIFE-042
     async def update_locale(self, locale: str) -> None:
@@ -649,16 +806,43 @@ class StreamOwner:
     # @spec ING-LIFE-002, ING-LIFE-003, ING-LIFE-017, ING-LIFE-025, ING-FE-009
     # @spec ING-LIFE-027, ING-LIFE-028, ING-LIFE-029, ING-LIFE-044
     # @spec ING-ERR-023
-    async def finalize(self) -> str:
-        """Run the one finalization sequence and return the final transcript.
+    async def finalize(self) -> Any:
+        """Run the one finalization sequence and return the terminal report.
 
         The audio frontend's drained tail is fed, then ``flush`` (always,
-        zero audio included; a non-string result is a failed ``flush``),
-        then ``finish`` and ``release``. The transcript is returned only
+        zero audio included; a result that is not a terminal report is a
+        failed ``flush``), then ``finish`` and ``release``. Reports the tail's
+        ``feed`` returned are kept in ``tail_reports``. The report is returned
+        only
         after both succeeded and no cause was selected meanwhile; otherwise
         the selected cause is raised as ``FrontendError``.
         """
         return await self._guarded(self._finalize())
+
+    # @spec ING-NIMWS-031
+    async def end_unflushed(self) -> None:
+        """End a stream that fed no audio, with no ``flush`` and no final.
+
+        The open lease takes ``abort`` then ``release`` under the cleanup
+        bound, as any lease that was never flushed does, with no cause
+        selected, so no final-tail unit runs. A cause selected before or
+        meanwhile is raised as ``FrontendError``, as ``finalize`` raises it;
+        so is a failed ``abort`` or ``release`` (``service_unavailable`` for
+        ``engine_dead``, else ``internal``), a cancelled ``abort`` or a
+        cleanup-bound expiry (``internal``), as on any otherwise normal end,
+        the first one observed standing.
+        """
+        await self._guarded(self._end_unflushed())
+
+    # @spec ING-NIMWS-030
+    def audio_held(self) -> None:
+        """Count audio the surface holds unfed as accepted audio.
+
+        A Realtime connection holds its audio until its first ``commit``;
+        the held audio ends the first-audio bound and restarts the idle
+        bound as audio handed to ``feed`` would.
+        """
+        self._audio_accepted()
 
     # @spec ING-LIFE-026, ING-LIFE-035, ING-LIFE-036, ING-LIFE-038
     # @spec ING-ERR-014, ING-LIFE-064
@@ -714,14 +898,14 @@ class StreamOwner:
 
     # -- operation bodies ---------------------------------------------------
 
-    async def _open(self, locale: str) -> None:
+    async def _open(self, locale: str, options: dict[str, Any]) -> None:
         await self._check_live()
         if self._lease is not None or self._call is not None:
             raise RuntimeError("a stream owner opens exactly one lease")
         if self._trigger is not None:
             await self._end_with(Cause("service_unavailable", "shutdown"))
         task = await self._invoke(
-            "open", "open", lambda: self._opener(locale=locale)
+            "open", "open", lambda: self._opener(locale=locale, **options)
         )
         if self._cause is None and task.cancelled():
             self._select(Cause("service_unavailable", "shutdown"))
@@ -744,31 +928,40 @@ class StreamOwner:
         self.bounds.duration.arm(now)
         self._notify()
 
-    # @spec ING-ERR-063
+    # @spec ING-ERR-063, ING-NIMWS-022
     def _retryable_refusal(self, error: BaseException) -> bool:
-        """A Realtime ``open`` refused for its locale: no cause, retry open.
+        """A Realtime ``open`` refused for its configuration: retry open.
 
-        On the Realtime adapter the client may correct the locale with a
+        A refusal of the locale or of an end-of-utterance option leaves no
+        cause: on the Realtime adapter the client may correct it with a
         further ``transcription_session.update``; on gRPC the refusal ends
         the stream like any other.
         """
-        return self.surface == "realtime" and seam_error(error) == (
-            "refused",
-            "locale",
+        return self.surface == "realtime" and seam_error(error) in (
+            ("refused", "locale"),
+            ("refused", "endpointing"),
         )
 
-    async def _feed(self, samples: npt.ArrayLike) -> list[str]:
+    async def _feed(self, samples: npt.ArrayLike, force: bool) -> list[Any]:
         await self._check_streaming()
         pieces = np.asarray(samples, dtype=np.float32)
         if pieces.ndim != 1:
             pieces = pieces.reshape(-1)
         limit = int(self._config.pre_submit_max_samples)
-        transcripts: list[str] = []
-        for start in range(0, pieces.size, limit):
-            transcripts.extend(
-                await self._feed_piece(pieces[start : start + limit], "call")
+        reports: list[Any] = []
+        starts = list(range(0, pieces.size, limit))
+        if force and not starts:
+            starts = [0]  # a force with no audio still reaches the session
+        for index, start in enumerate(starts):
+            last = index == len(starts) - 1
+            reports.extend(
+                await self._feed_piece(
+                    pieces[start : start + limit],
+                    "call",
+                    force=force and last,
+                )
             )
-        return transcripts
+        return reports
 
     async def _update_locale(self, locale: str) -> None:
         await self._check_streaming()
@@ -779,7 +972,7 @@ class StreamOwner:
                 raise project_seam_error(error)
         await self._raise_on_failure(task)
 
-    async def _finalize(self) -> str:
+    async def _finalize(self) -> Any:
         if self._transcript is not None and self._cause is None:
             return self._transcript
         await self._check_live()
@@ -794,19 +987,19 @@ class StreamOwner:
         if self._frontend is not None:
             tail = np.asarray(self._frontend.drain(), dtype=np.float32)
             if tail.size:
-                await self._feed_piece(tail, "final")
+                self.tail_reports.extend(await self._feed_piece(tail, "final"))
 
         task = await self._lease_call("flush", "final")
         await self._raise_on_failure(task)
-        text = task.result()
-        if not isinstance(text, str):
+        report = task.result()
+        problem = check_report(report, terminal=True)
+        if problem is not None:
             await self._end_with(
                 Cause(
                     "internal",
                     "engine",
                     error=FrontendError(
-                        "internal",
-                        detail="the session's flush returned no transcript",
+                        "internal", detail=f"the session's {problem}"
                     ),
                 )
             )
@@ -822,8 +1015,23 @@ class StreamOwner:
         if self._lease_state is not LeaseState.released:
             self._select(Cause("internal", "cleanup"))
             raise self._error()
-        self._transcript = text
-        return str(text)
+        self._transcript = report
+        return report
+
+    async def _end_unflushed(self) -> None:
+        await self._check_live()
+        if self._lease is None:
+            raise RuntimeError("the stream has no open lease")
+        if self._finalization is None:
+            self._begin_finalization()
+        await self._join_cleanup()
+        if self._cause is None and self._lease_state is not LeaseState.released:
+            # An unreleased lease is the stream's cause (a cleanup-bound
+            # expiry, a failed or cancelled ``abort`` and a failed
+            # ``release`` selected their own as they were observed).
+            self._select(Cause("internal", "cleanup"))
+        if self._cause is not None:
+            raise self._error()
 
     async def _receive(self, awaitable: Awaitable[T]) -> T:
         if self._cause is not None:
@@ -864,10 +1072,19 @@ class StreamOwner:
             if not task.cancelled():
                 task.exception()  # unread traffic is not classified
             await self._shutdown_receive()
+        if task.cancelled() and self._has_ended():
+            # The stream ended normally while the read was pending (the
+            # receive observer's read at the end of a finalization): no
+            # cause, as for a read that starts after the end.
+            raise RuntimeError("the stream has ended; nothing is read")
         message = task.result()
         if self._state is OwnerState.configured:
             self._state = OwnerState.streaming
         return message
+
+    def _has_ended(self) -> bool:
+        """Whether the stream is terminal now (it may change at any await)."""
+        return self._state is OwnerState.terminal
 
     async def _shutdown_receive(self) -> Any:
         if self._lease is None:
@@ -877,10 +1094,10 @@ class StreamOwner:
     # -- lease calls ----------------------------------------------------------
 
     async def _feed_piece(
-        self, piece: npt.NDArray[np.float32], kind: str
-    ) -> list[str]:
+        self, piece: npt.NDArray[np.float32], kind: str, *, force: bool = False
+    ) -> list[Any]:
         count = int(piece.size)
-        if count == 0:
+        if count == 0 and not force:
             return []
         self._outstanding += count
         credited = True
@@ -890,11 +1107,15 @@ class StreamOwner:
             if credited:
                 credited = False
                 self._outstanding -= count
-                self._audio_accepted()
+                # An empty forced feed carries no audio: it neither arms
+                # nor resets the audio timers.
+                if count:
+                    self._audio_accepted()
 
+        extra = {"force_segment": True} if force else {}
         try:
             task = await self._lease_call(
-                "feed", kind, piece, on_accepted=on_accepted
+                "feed", kind, piece, on_accepted=on_accepted, **extra
             )
         finally:
             if credited:
@@ -902,8 +1123,20 @@ class StreamOwner:
                 self._outstanding -= count
         await self._raise_on_failure(task)
         self._fed += count
-        result = task.result()
-        return [str(text) for text in result] if result else []
+        reports = list(task.result() or ())
+        for report in reports:
+            problem = check_report(report)
+            if problem is not None:
+                await self._end_with(
+                    Cause(
+                        "internal",
+                        "engine",
+                        error=FrontendError(
+                            "internal", detail=f"the session's {problem}"
+                        ),
+                    )
+                )
+        return reports
 
     async def _lease_call(
         self, name: str, kind: str, *args: Any, **kwargs: Any
@@ -1262,14 +1495,23 @@ class StreamOwner:
                 break
             await self._shielded(self._until({task}, deadline))
         if not task.done():
+            # The expiry is the cause as it is observed, so a later cleanup
+            # failure never replaces it; an already selected cause stands.
+            self._select(Cause("internal", "cleanup"))
             task.cancel()
             await self._settle_cancelled(task)
         error = None if task.cancelled() else task.exception()
         if error is not None:
             self.cleanup_errors.append(error)
-            if name == "release":
-                projected = project_seam_error(error, call="release")
-                self._select(Cause(projected.code, "engine", error=projected))
+        if name in ("release", "abort") and error is not None:
+            # Selected as it is observed, so a later cleanup failure never
+            # replaces it; an already selected cause stands.
+            projected = project_seam_error(error, call=name)
+            self._select(Cause(projected.code, "engine", error=projected))
+        elif name == "abort" and task.cancelled():
+            # An abort cancelled from outside the owner did not end the
+            # session (one the cleanup bound cut short selected above).
+            self._select(Cause("internal", "cleanup"))
 
     def _cleanup_deadline(self) -> float | None:
         """The cleanup bound fixed at its start; never clipped afterwards."""

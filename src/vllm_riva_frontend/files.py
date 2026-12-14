@@ -38,6 +38,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import grpc
+import numpy as np
 from fastapi import Request
 from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, ValidationError
@@ -46,12 +47,14 @@ from starlette.requests import ClientDisconnect
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.types import Message, Receive, Scope, Send
 
-from vllm_riva_frontend import surfaces
+from vllm_riva_frontend import file_session, surfaces
 from vllm_riva_frontend.admission import OwnerKind
 from vllm_riva_frontend.errors import (
     FrontendError,
     classify_core_exception,
     project_error_response,
+    project_seam_error,
+    seam_error,
 )
 from vllm_riva_frontend.errors import catalog as default_catalog
 from vllm_riva_frontend.multipart import (
@@ -72,6 +75,7 @@ __all__ = [
     "FileRequestOwner",
     "Permit",
     "RequestGuard",
+    "SessionFile",
     "TranscriptionCall",
     "build_raw_request",
     "file_route",
@@ -703,6 +707,30 @@ def _event_stream_headers() -> tuple[tuple[bytes, bytes], ...]:
     return tuple(response.raw_headers)
 
 
+@dataclass
+class SessionFile:
+    """One file on the factory's ``transcribe_file`` (the session path).
+
+    ``audio`` is the decoded 16 kHz mono samples (``Recognize``) or a
+    function that decodes them (the route's upload, decoded inside the
+    call after the permit), ``options`` the call's keywords and ``render``
+    the route's response for the returned transcript (``None`` for
+    ``Recognize``, whose caller builds it). The owner takes ``audio`` once,
+    when it builds the call, so the call alone holds the upload.
+    """
+
+    factory: Any
+    audio: np.ndarray | Callable[[], np.ndarray] | None
+    options: dict[str, Any]
+    render: Callable[[Any], Response] | None = None
+
+    def take_audio(self) -> np.ndarray | Callable[[], np.ndarray]:
+        """Hand the audio over, keeping no reference."""
+        audio, self.audio = self.audio, None
+        assert audio is not None
+        return audio
+
+
 # @spec ING-FILE-007, ING-FILE-077, ING-FILE-035, ING-FILE-064, ING-FILE-089
 # @spec ING-FILE-068, ING-FILE-069, ING-FILE-078, ING-FILE-079, ING-FILE-091
 # @spec ING-FILE-080, ING-FILE-087, ING-ERR-056
@@ -733,6 +761,13 @@ class FileRequestOwner:
     ``None``), whose caller projects ``cause``. On the route a raised core
     exception that decides the response is re-raised for core's exception
     handlers.
+
+    With ``session`` the owner calls the factory's ``transcribe_file``
+    instead (``SessionFileCall``): the call has no engine request ID, its
+    abort is the cancellation of its task (the factory frees the stream on
+    it), its failures are projected as the session's, and the route's
+    response is ``session.render`` of the transcript. Every other rule is
+    the same.
     """
 
     def __init__(
@@ -750,15 +785,17 @@ class FileRequestOwner:
         gone: asyncio.Future[Any] | None = None,
         lifecycle: Any = None,
         state: Any = None,
+        session: SessionFile | None = None,
     ) -> None:
         """Bind the owner to its service, engine, record and accounting.
 
         ``gate`` is the file gate, ``accounting`` what the request holds,
         ``gone`` a future that completes when the client leaves (the route's
         disconnect watcher or the RPC's cancellation), ``lifecycle`` the
-        plugin (its drain deadline and teardown state) and ``state`` core's
-        app state.
+        plugin (its drain deadline and teardown state), ``state`` core's
+        app state and ``session`` the file on the session path.
         """
+        self._session = session
         self._service = service
         self._engine = engine_client
         self._config = config
@@ -776,7 +813,9 @@ class FileRequestOwner:
         self._asgi_send: Send | None = None
         self._rpc_deadline: float | None = None
         self._request_id = ""
-        self._call: TranscriptionCall | None = None
+        self._call: TranscriptionCall | file_session.SessionFileCall | None = (
+            None
+        )
         self._execution_deadline = 0.0
         self._cause: FileCause | None = None
         self._cleanup_by = 0.0
@@ -834,7 +873,7 @@ class FileRequestOwner:
         self,
         audio: bytes,
         request: Any,
-        raw_request: Request,
+        raw_request: Request | None,
         *,
         send: Send | None = None,
         deadline: float | None = None,
@@ -842,11 +881,14 @@ class FileRequestOwner:
         """Run the request from the permit to its last send.
 
         ``send`` is the route's ASGI send (``None`` for ``Recognize``);
-        ``deadline`` is the RPC's absolute deadline, if any.
+        ``deadline`` is the RPC's absolute deadline, if any. On the session
+        path ``audio``, ``request`` and ``raw_request`` are unused.
         """
         self._asgi_send = send
         self._rpc_deadline = deadline
-        self._request_id = _engine_request_id(self._service, raw_request)
+        if self._session is None:
+            assert raw_request is not None
+            self._request_id = _engine_request_id(self._service, raw_request)
         try:
             if not self._boundary():
                 permit = await self._take_permit()
@@ -863,11 +905,16 @@ class FileRequestOwner:
             raise
 
     async def _execute(
-        self, audio: bytes, request: Any, raw_request: Request
+        self, audio: bytes, request: Any, raw_request: Request | None
     ) -> None:
         self._execution_deadline = (
             self._clock.monotonic() + self._config.file_execution_timeout
         )
+        session = self._session
+        if session is not None:
+            await self._execute_session(session)
+            return
+        assert raw_request is not None
         self._call = TranscriptionCall(
             self._request_id,
             service=self._service,
@@ -901,6 +948,57 @@ class FileRequestOwner:
         else:
             await self._deliver(_complete_response(result))
 
+    # @spec ING-FILE-097
+    async def _execute_session(self, session: SessionFile) -> None:
+        call = file_session.SessionFileCall(
+            factory=session.factory,
+            audio=session.take_audio(),
+            options=session.options,
+            spawn=self._spawn,
+        )
+        self._call = call
+        # An engine death escalates whichever cause decides the response
+        # (a disconnect or deadline may win the boundary).
+        call.start().add_done_callback(self._escalate_engine_death)
+        await self._await_call()
+        if self._cause is not None:
+            return
+        transcript = call.result
+        if self._asgi_send is None:
+            self._result = transcript
+            return
+        assert session.render is not None
+        try:
+            response = session.render(transcript)
+        except Exception:
+            _LOG.warning("building the file response failed", exc_info=True)
+            self._select(FileCause("failure", _internal()))
+            return
+        await self._deliver(response)
+
+    def _session_error(self, error: BaseException) -> FrontendError:
+        """Project a session-path failure.
+
+        A decode failure arrives projected; the factory's refusals and
+        failures are projected as the session seam's.
+        """
+        if isinstance(error, FrontendError):
+            return error
+        return project_seam_error(error)
+
+    # @spec ING-EP-111
+    def _escalate_engine_death(self, task: asyncio.Task[Any]) -> None:
+        """Escalate a file call that ended in ``engine_dead``, as streams do."""
+        if task.cancelled():
+            return
+        error = task.exception()
+        if error is None or seam_error(error)[1] != "engine_dead":
+            return
+        escalate = getattr(self._registry, "escalate", None)
+        if callable(escalate):
+            with contextlib.suppress(Exception):
+                escalate(error)
+
     # -- causes ----------------------------------------------------------------
 
     # @spec ING-FILE-089, ING-FILE-078
@@ -926,7 +1024,9 @@ class FileRequestOwner:
             self._accounting.permit is not None
             and call is not None
             and (
-                not call.returned
+                not call.settled
+                if isinstance(call, file_session.SessionFileCall)
+                else not call.returned
                 or (call.generator is not None and not call.exhausted)
             )
         )
@@ -1254,12 +1354,22 @@ class FileRequestOwner:
                     FileCause(
                         "failure",
                         FrontendError(
-                            "internal", "core's service call was cancelled"
+                            "internal",
+                            "core's service call was cancelled"
+                            if self._session is None
+                            else "the file call was cancelled",
                         ),
                     )
                 )
             elif task.exception() is not None:
-                self._select(FileCause("failure", exception=task.exception()))
+                error = task.exception()
+                assert error is not None
+                if self._session is not None:
+                    self._select(
+                        FileCause("failure", self._session_error(error))
+                    )
+                else:
+                    self._select(FileCause("failure", exception=error))
         elif outcome == _TIMEOUT:
             if rpc is not None and rpc < execution:
                 self._select(self._rpc_timeout(rpc))
@@ -1410,7 +1520,7 @@ class FileRequestOwner:
 
     async def _stream(self) -> None:
         call = self._call
-        assert call is not None
+        assert isinstance(call, TranscriptionCall)
         start = _start(200, list(_event_stream_headers()))
         if not await self._send([start], phase=True):
             return
@@ -1570,10 +1680,36 @@ class FileRequestOwner:
     async def _abort_until_settled(self) -> None:
         """Abort every ``ABORT_PERIOD`` until the call settles, then once more.
 
-        Each period is a registered timer child (ING-EP-106).
+        Each period is a registered timer child (ING-EP-106). On the session
+        path the abort is the cancellation of the call's task, whose end the
+        factory does not delay.
         """
         call = self._call
         assert call is not None
+        if isinstance(call, file_session.SessionFileCall):
+            call.cancel()
+            pending = call.pending()
+            if pending:
+                timer = self._timer(self._cleanup_by)
+                try:
+                    await asyncio.wait(
+                        {*pending, timer}, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    while not timer.done() and call.pending():
+                        await asyncio.wait(
+                            {*call.pending(), timer},
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                finally:
+                    timer.cancel()
+                late = call.pending()
+                if late:
+                    _LOG.warning(
+                        "the file call has not ended by the cleanup bound; "
+                        "the request keeps its permit until it does"
+                    )
+                    await asyncio.wait(late)
+            return
         await self._abort()
         while not call.settled:
             timer = self._timer(self._clock.monotonic() + ABORT_PERIOD)
@@ -1857,6 +1993,47 @@ async def _ingest(
     return request, audio
 
 
+# @spec ING-FILE-093, ING-FILE-094
+def _session_file(plugin: Any, request: Any, audio: bytes) -> SessionFile:
+    """The route's file on the session path, checked, with its decode.
+
+    Runs before the permit, after the guard. The upload is decoded inside
+    the call, after the permit, on a worker thread with core's decoder,
+    within the file duration bound (``SessionFileCall``).
+
+    Raises:
+        FrontendError: A refusal of the request.
+    """
+    factory = plugin.factory
+    service = getattr(plugin, "transcription", None)
+    models = getattr(
+        getattr(plugin, "state", None), "openai_serving_models", None
+    )
+    is_base = getattr(models, "is_base_model", None)
+    options = file_session.route_options(
+        request,
+        factory=factory,
+        served_model=getattr(plugin, "served_model", None),
+        locale_language=locale_language,
+        is_served=is_base if callable(is_base) else None,
+        force_usage=bool(getattr(service, "enable_force_include_usage", False)),
+    )
+    decode = functools.partial(
+        file_session.decode_upload,
+        audio,
+        max_duration_s=float(plugin.config.unary_max_decoded_duration_seconds),
+        max_decode_bytes=getattr(service, "max_audio_decode_bytes", None),
+    )
+    return SessionFile(
+        factory=factory,
+        audio=decode,
+        options=file_session.call_options(
+            factory, locale=options.locale, word_time_offsets=options.words
+        ),
+        render=functools.partial(file_session.route_response, options),
+    )
+
+
 async def _watch_disconnect(receive: Receive) -> None:
     """Complete when the client disconnects (after the body was read)."""
     while True:
@@ -1918,8 +2095,14 @@ async def _serve_file_request(
     owner: FileRequestOwner | None = None
     watcher: asyncio.Future[None] | None = None
     try:
+        session: SessionFile | None = None
         try:
             request, audio = await _ingest(plugin, raw_request, receive, record)
+            if getattr(plugin, "file_path", None) == file_session.SESSION:
+                session = _session_file(plugin, request, audio)
+                # Only the call's decode keeps the upload: the request (with
+                # its upload object) and this reference go now.
+                request, audio = None, b""
         except FrontendError as error:
             await _refuse(plugin, send, error, record=record)
             return
@@ -1954,6 +2137,7 @@ async def _serve_file_request(
             gone=watcher,
             lifecycle=plugin,
             state=state,
+            session=session,
         )
         await owner.run(
             audio, request, build_raw_request(raw_request.scope), send=send
@@ -2091,19 +2275,25 @@ def _resolve_locale(plugin: Any, locale: str) -> str:
 # @spec ING-FILE-050, ING-FILE-065, ING-FILE-085, ING-FILE-088
 async def recognize_file(
     plugin: Any,
-    audio_wav: bytes,
+    audio: np.ndarray | bytes,
     locale: str,
     *,
+    word_time_offsets: bool = False,
     context: Any,
     deadline: float | None,
     admission: Any,
     record: Any,
 ) -> Any:
-    """Run one ``Recognize`` file on core's transcription service.
+    """Run one ``Recognize`` file on the server's file path.
 
-    ``audio_wav`` is the request's audio as an in-memory 16 kHz mono 16-bit
-    WAV and ``locale`` the validated client locale. The call takes a gate
-    permit, sends core the WAV with a plain request (``response_format``
+    ``audio`` is the request's audio decoded to 16 kHz mono samples on the
+    session path, and that audio as an in-memory 16 kHz mono 16-bit WAV on
+    core's path (``plugin.file_path``); ``locale`` is the validated client
+    locale. On the session path the call
+    takes a gate permit, calls the factory's ``transcribe_file`` (with word
+    offsets when ``word_time_offsets``) and returns one result per final
+    (``file_session.recognize_response``). On core's path it sends core the
+    WAV with a plain request (``response_format``
     ``json``, no streaming, no beam search, no completion limit), the exact
     locale in ``vllm_xargs`` and ``language`` only for a supported language,
     over a minimal request that fixes the engine request ID, and returns one
@@ -2131,12 +2321,36 @@ async def recognize_file(
     try:
         service = plugin.transcription
         gate = plugin.file_gate
-        if not plugin.files_enabled or service is None or gate is None:
+        path = getattr(plugin, "file_path", file_session.CORE)
+        if (
+            not plugin.files_enabled
+            or gate is None
+            or path is None
+            or (path == file_session.CORE and service is None)
+        ):
             raise FrontendError(
                 "unsupported_capability", "complete files are not served"
             )
         locale = _resolve_locale(plugin, locale)
-        request = _recognize_request(audio_wav, locale, service)
+        session: SessionFile | None = None
+        audio_wav = b""
+        request = None
+        if path == file_session.SESSION:
+            assert isinstance(audio, np.ndarray)
+            session = SessionFile(
+                factory=plugin.factory,
+                audio=audio,
+                options=file_session.call_options(
+                    plugin.factory,
+                    locale=locale,
+                    word_time_offsets=word_time_offsets,
+                ),
+            )
+        else:
+            assert isinstance(audio, bytes)
+            audio_wav = audio
+            request = _recognize_request(audio_wav, locale, service)
+        del audio
         owner = FileRequestOwner(
             service=service,
             engine_client=plugin.engine_client,
@@ -2150,15 +2364,27 @@ async def recognize_file(
             gone=_rpc_cancellation(context),
             lifecycle=plugin,
             state=plugin.state,
+            session=session,
         )
     except BaseException:
         accounting.release()
         raise
     result = await owner.run(
-        audio_wav, request, build_raw_request(), deadline=deadline
+        audio_wav,
+        request,
+        build_raw_request() if session is None else None,
+        deadline=deadline,
     )
     cause = owner.cause
     if cause is None:
+        if session is not None:
+            try:
+                return file_session.recognize_response(result)
+            except Exception:
+                _LOG.warning(
+                    "building the Recognize response failed", exc_info=True
+                )
+                raise _internal() from None
         return _recognize_response(result, wav_seconds(audio_wav))
     if cause.kind == "transport":
         if owner.cancelled_by_task:
