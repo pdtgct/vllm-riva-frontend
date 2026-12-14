@@ -420,6 +420,21 @@ def _section(session: Mapping[str, Any], name: str) -> Mapping[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def _stop_history_refusal(
+    update: Mapping[str, Any],
+) -> list[errors.FrontendError]:
+    """The syntax rejection of ``endpointing_config.stop_history``, if any."""
+    endpointing = _section(update, "endpointing_config")
+    if "stop_history" not in endpointing:
+        return []
+    _, refused = utterances.resolve_endpointing(
+        {"stop_history": endpointing["stop_history"]},
+        supported=True,
+        section="endpointing_config",
+    )
+    return refused
+
+
 def _format_rejections(
     session: Mapping[str, Any],
 ) -> list[errors.FrontendError]:
@@ -522,16 +537,9 @@ def validate_session_update(
             if locale is not None:
                 found.append(locale)
     if not first:
-        endpointing = _section(update, "endpointing_config")
-        if "stop_history" in endpointing:
-            # The ING-EOU-008 syntax rule holds on every update; a
-            # well-formed change is left to ``config_change_rejected``.
-            _, refused = utterances.resolve_endpointing(
-                {"stop_history": endpointing["stop_history"]},
-                supported=True,
-                section="endpointing_config",
-            )
-            found.extend(refused)
+        # The ING-EOU-008 syntax rule holds on every update; a well-formed
+        # change is left to ``config_change_rejected``.
+        found.extend(_stop_history_refusal(update))
         return found
     found.extend(_format_rejections(update))
     modalities = update.get("modalities", ["text"])
@@ -1526,8 +1534,9 @@ class RealtimeAdapter:
             ),
         )
         # A malformed ``stop_history`` already has its field error; it is
-        # not also a change of the section.
-        malformed = any("stop_history" in r.fields for r in rejections)
+        # not also a change of the section. An unknown key that happens to
+        # be named ``stop_history`` elsewhere does not mask a real change.
+        malformed = bool(_stop_history_refusal(session))
         changed = [
             name
             for name, value in _settings(session, plugin.served_model).items()

@@ -713,6 +713,59 @@ async def test_a_malformed_stop_history_on_a_later_update_is_a_field_error(
             assert len(opens(served)) == 1
 
 
+# @spec ING-NIMWS-022, ING-EOU-008
+async def test_an_unknown_key_named_stop_history_does_not_mask_a_change(
+    clock,
+):
+    # An unknown key that happens to be called ``stop_history`` is its own
+    # ``invalid_config_field``; a real endpointing change still answers
+    # ``config_change_rejected``.
+    strays = (
+        {"stop_history": 1},
+        {
+            "recognition_config": {
+                **default_session()["recognition_config"],
+                "stop_history": 1,
+            }
+        },
+    )
+    for stray in strays:
+        factory = _factory(clock)
+        async with serving(clock=clock, factory=factory) as served:
+            client = await _client(served)
+            later = default_session()
+            later.update(stray)
+            later["endpointing_config"] = {"stop_history": 1600}
+            await client.update(later)
+            unknown = await client.next()
+            assert error_code(unknown) == "invalid_config_field", stray
+            assert error_fields(unknown) == ["stop_history"], stray
+            change = await client.next()
+            assert error_code(change) == "config_change_rejected", stray
+            assert error_fields(change) == ["endpointing_config"], stray
+            ack = await client.next()
+            assert ack["type"] == "transcription_session.updated", stray
+            assert len(opens(served)) == 1
+
+
+# @spec ING-NIMWS-022, ING-EOU-008
+async def test_a_malformed_stop_history_is_not_also_a_change(clock):
+    factory = _factory(clock)
+    async with serving(clock=clock, factory=factory) as served:
+        client = await _client(served)
+        later = default_session()
+        later["endpointing_config"] = {
+            "stop_history": "800",
+            "stop_threshold": 0.9,
+        }
+        await client.update(later)
+        event = await client.next()
+        assert error_code(event) == "invalid_config_field"
+        assert error_fields(event) == ["stop_history"]
+        ack = await client.next()
+        assert ack["type"] == "transcription_session.updated"
+
+
 # @spec ING-LIFE-020, ING-NIMWS-031
 async def test_a_release_that_swallows_the_cleanup_bound_sends_no_final(clock):
     options = riva_options(
