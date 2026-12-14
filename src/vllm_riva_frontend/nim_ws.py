@@ -354,13 +354,6 @@ def _is_number(value: Any) -> bool:
     return isinstance(value, int | float) and not isinstance(value, bool)
 
 
-def _string_map(value: Any) -> bool:
-    return isinstance(value, dict) and all(
-        isinstance(key, str) and isinstance(item, str)
-        for key, item in value.items()
-    )
-
-
 #: The JSON type of every known field inside a session section.
 _FIELD_TYPES: Mapping[str, Callable[[Any], bool]] = MappingProxyType(
     {
@@ -1095,13 +1088,15 @@ class RealtimeAdapter:
             return _rejection(
                 "invalid_event", "audio", "audio must be a base64 string"
             )
-        if event_type == APPEND and not _string_map(
-            event.get("runtime_config", {})
+        # The container is structure; its values are configuration, so a
+        # ``force_eou`` that is not "true" or "false" is a field error.
+        if event_type == APPEND and not isinstance(
+            event.get("runtime_config", {}), dict
         ):
             return _rejection(
                 "invalid_event",
                 "runtime_config",
-                "runtime_config must be an object of strings",
+                "runtime_config must be an object",
             )
         if event_type == UPDATE:
             session = event.get("session")
@@ -1310,7 +1305,7 @@ class RealtimeAdapter:
 
     # @spec ING-NIMWS-018, ING-LIFE-065, ING-NIMWS-023, ING-FE-023
     async def _append(
-        self, payload: str, runtime_config: Mapping[str, str]
+        self, payload: str, runtime_config: Mapping[str, Any]
     ) -> None:
         """Decode one append in bounded slices and feed each in turn.
 
@@ -1388,7 +1383,8 @@ class RealtimeAdapter:
         limit = int(config.realtime_precommit_max_samples)
         bound = int(config.pre_submit_max_samples)
         whole = (audio.residual_bytes + len(data)) // audio.bytes_per_sample
-        incoming = whole * (16_000 // audio.sample_rate_hz)
+        # Rounded up, so a rate above 16 kHz still counts every sample.
+        incoming = -(-whole * 16_000 // audio.sample_rate_hz)
         if self._held_input + incoming > limit:
             raise await self._terminal(
                 errors.FrontendError(

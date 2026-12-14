@@ -368,18 +368,19 @@ def project_seam_error(
 ) -> FrontendError:
     """Map a factory or lease exception to its catalog code, reason by reason.
 
-    ``call`` names the lease call that failed; a ``release`` failure is
-    ``service_unavailable`` for ``engine_dead`` and ``internal`` otherwise.
+    ``call`` names the lease call that failed; a ``release`` or ``abort``
+    failure is ``service_unavailable`` for ``engine_dead`` and ``internal``
+    otherwise.
     An exception without ``session_error`` or with an unknown reason is
     ``internal``.
     """
     session_error, reason = seam_error(exc)
     if session_error is None or reason is None:
         return FrontendError("internal", f"unexpected {type(exc).__name__}")
-    if call == "release":
+    if call in ("release", "abort"):
         if reason == "engine_dead":
             return FrontendError("service_unavailable", "the engine is dead")
-        return FrontendError("internal", f"release failed: {reason}")
+        return FrontendError("internal", f"{call} failed: {reason}")
     if session_error == "refused" and reason == "endpointing":
         # The session refused an end-of-utterance option it cannot serve
         # (a ``stop_history`` past its window); the frontend has already

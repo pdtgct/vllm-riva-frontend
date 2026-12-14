@@ -132,10 +132,6 @@ async def test_a_stop_history_that_is_not_a_number_is_a_field_rejection(
     session["endpointing_config"] = {"stop_history": value}
     await client.update(session)
     event = await client.next()
-    if value is None:  # JSON null: the server default
-        assert event["type"] == "transcription_session.updated"
-        assert "endpointing" not in opens(finals)[0]
-        return
     assert error_code(event) == "invalid_config_field"
     assert error_fields(event) == ["stop_history"]
     assert opens(finals) == []
@@ -346,11 +342,32 @@ async def test_another_runtime_config_is_an_error_and_feeds_nothing(finals):
     assert len(lease.fed) == 1
 
 
-# @spec ING-NIMWS-023
-async def test_a_runtime_config_that_is_not_strings_is_an_invalid_event(finals):
+# @spec ING-NIMWS-023, ING-EOU-009
+async def test_a_force_eou_that_is_not_a_string_is_a_field_error(finals):
     client = await _client(finals)
+    lease = served_lease(finals)
     event = _append(AUDIO)
     event["runtime_config"] = {"force_eou": True}
+    await client.send(event)
+    error = await client.next()
+    assert error_code(error) == "invalid_config_field"
+    assert error_fields(error) == ["runtime_config"]
+    assert lease.fed == []
+    await client.send(_append(AUDIO))
+    await client.send(COMMIT)
+    await client.send(DONE)
+    await client.outcome()
+    assert client.close_code == 1000
+    assert lease.forces == [False]
+
+
+# @spec ING-NIMWS-023
+async def test_a_runtime_config_that_is_not_an_object_is_an_invalid_event(
+    finals,
+):
+    client = await _client(finals)
+    event = _append(AUDIO)
+    event["runtime_config"] = ["force_eou"]
     await client.send(event)
     await client.outcome()
     assert error_code(client.terminal) == "invalid_event"

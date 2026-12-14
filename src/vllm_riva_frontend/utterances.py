@@ -66,9 +66,11 @@ def resolve_endpointing(
     endpointing refuses a positive ``stop_history`` as
     ``unsupported_capability`` naming ``section``.
     """
-    stop = values.get("stop_history")
+    if "stop_history" not in values:
+        return None, []
+    stop = values["stop_history"]
     plain = isinstance(stop, int | float) and not isinstance(stop, bool)
-    if stop is None or (plain and stop == 0):
+    if plain and stop == 0:
         return None, []
     number = _as_float(stop)
     if (

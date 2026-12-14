@@ -629,6 +629,7 @@ class StreamOwner:
         self.on_escalation: Callable[[BaseException], object] | None = None
         #: Secondary failures recorded during cleanup.
         self.cleanup_errors: list[BaseException] = []
+        self._cleanup_expired = False
         self._state = OwnerState.awaiting_configuration
         self._lease: Any = None
         self._lease_state: LeaseState | None = None
@@ -822,7 +823,10 @@ class StreamOwner:
         The open lease takes ``abort`` then ``release`` under the cleanup
         bound, as any lease that was never flushed does, with no cause
         selected, so no final-tail unit runs. A cause selected before or
-        meanwhile is raised as ``FrontendError``, as ``finalize`` raises it.
+        meanwhile is raised as ``FrontendError``, as ``finalize`` raises it;
+        so is a failed ``abort`` (``service_unavailable`` for
+        ``engine_dead``, else ``internal``) and a cleanup-bound expiry
+        (``internal``), as on any otherwise normal end.
         """
         await self._guarded(self._end_unflushed())
 
@@ -1017,6 +1021,19 @@ class StreamOwner:
         if self._finalization is None:
             self._begin_finalization()
         await self._join_cleanup()
+        if self._cause is None:
+            # An otherwise normal end: a failed ``abort``, a cleanup-bound
+            # expiry or an unreleased lease is the stream's cause.
+            if self.cleanup_errors:
+                projected = project_seam_error(
+                    self.cleanup_errors[0], call="abort"
+                )
+                self._select(Cause(projected.code, "engine", error=projected))
+            elif (
+                self._cleanup_expired
+                or self._lease_state is not LeaseState.released
+            ):
+                self._select(Cause("internal", "cleanup"))
         if self._cause is not None:
             raise self._error()
 
@@ -1482,6 +1499,7 @@ class StreamOwner:
                 break
             await self._shielded(self._until({task}, deadline))
         if not task.done():
+            self._cleanup_expired = True
             task.cancel()
             await self._settle_cancelled(task)
         error = None if task.cancelled() else task.exception()

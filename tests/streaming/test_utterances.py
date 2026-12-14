@@ -54,7 +54,18 @@ def test_only_stop_history_reaches_the_session():
 # @spec ING-EOU-008
 @pytest.mark.parametrize(
     "value",
-    [-80, 80.5, float("inf"), float("nan"), 2**31, 10**400, True, False, "800"],
+    [
+        -80,
+        80.5,
+        float("inf"),
+        float("nan"),
+        2**31,
+        10**400,
+        True,
+        False,
+        "800",
+        None,
+    ],
 )
 def test_a_stop_history_outside_positive_int32_ms_is_invalid(value):
     for supported in (True, False):

@@ -69,20 +69,20 @@ leaf.)
 
 Response messages are `StreamingRecognizeResponse` with one result holding one alternative whose
 `transcript` is the text of one segment (see End-of-utterance below). `feed` returns segment
-reports in unit order; an open segment's changed text is sent with `is_final=false` when
-`interim_results` is true, and each segment the session closes with text that is not whitespace
-only is sent as one result with `is_final=true`. Client half-close maps to `flush` (session leaf):
-after `finish` and `release` succeed and before the server closes the stream, the servicer sends
-the finals of the segments the finalization tail closed and then the terminal report's final, which
-it sends when its text is not whitespace only or when the stream has sent no final. The same finals,
+reports in unit order; when `interim_results` is true, every report of an open segment with text is
+sent with `is_final=false`, one per unit, whether or not its text changed, and each segment the
+session closes with text that is not whitespace only is sent as one result with `is_final=true`.
+Client half-close maps to `flush` (session leaf): after `finish` and `release` succeed and before
+the server closes the stream, the servicer sends the finals of the segments the finalization tail
+closed and then exactly one terminal final, the terminal report's text, empty when it has none. The same finals,
 then gRPC `OK`, are what a shutdown finalization produces at drain (vehicle and session leaves). A
 final result also carries `audio_processed`: the report's `processed_samples` (the real 16 kHz
-samples in the units the model has completed, padding excluded) divided by 16000. With
-`enable_word_time_offsets`, a final carries one `WordInfo` per word of the report: `word`,
-`start_time` and `end_time` in whole milliseconds, and `confidence`. The frontend sets no other
-field (no stability, channel tag or speaker tag), leaves the alternative's `confidence` at 0.0,
-which the proto defines as unset, and puts neither words nor `audio_processed` on an interim
-result. When cancellation, a deadline or an abort during shutdown wins before the final,
+samples in the units the model has completed, padding excluded) divided by 16000; an interim
+carries it too. The alternative's `confidence` is 1.0 on an interim and on a final with text and
+0.0 on an empty final, as the public Speech NIM sends them. With `enable_word_time_offsets`, a final
+carries one `WordInfo` per word of the report: `word`, `start_time` and `end_time` in whole
+milliseconds, and `confidence`; an interim carries no words. The frontend sets no other field (no
+stability, channel tag or speaker tag). When cancellation, a deadline or an abort during shutdown wins before the final,
 the servicer emits no fabricated final response; a cleanup failure never replaces the
 already-selected cancellation or deadline status, and on an otherwise normal path follows the
 session leaf's cleanup rules. Transcript text is the model's output relayed unchanged.

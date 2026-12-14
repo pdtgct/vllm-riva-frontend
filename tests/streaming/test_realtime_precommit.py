@@ -445,3 +445,140 @@ async def test_a_changed_automatic_punctuation_is_config_change_rejected(
         assert error_code(event) == "config_change_rejected"
         assert "enable_automatic_punctuation" in event["error"]["message"]
         assert len(opens(served)) == 1
+
+
+# ------------------------------------------- cleanup of an uncommitted done
+
+
+async def _uncommitted_done(served, call: str, behaviour) -> RealtimeClient:
+    client = await _client(served)
+    served_lease(served).script(call, behaviour)
+    await client.send(_append(AUDIO))
+    await client.send(DONE)
+    return client
+
+
+# @spec ING-NIMWS-031, ING-ERR-005, ING-LIFE-020
+async def test_a_failed_abort_at_an_uncommitted_done_is_the_streams_cause(
+    clock,
+):
+    from support.fake_session import Raise, failed
+
+    async with serving(clock=clock, factory=_factory(clock)) as served:
+        client = await _uncommitted_done(
+            served, "abort", Raise(failed("engine_dead"))
+        )
+        await client.outcome()
+        assert error_code(client.terminal) == "service_unavailable"
+        assert client.close_code != 1000
+        assert lease_names(served) == ["abort", "release"]
+
+
+# @spec ING-NIMWS-031, ING-ERR-005, ING-LIFE-020
+async def test_a_release_failure_at_an_uncommitted_done_is_internal(clock):
+    from support.fake_session import Raise, failed
+
+    async with serving(clock=clock, factory=_factory(clock)) as served:
+        client = await _uncommitted_done(
+            served, "release", Raise(failed("other"))
+        )
+        await client.outcome()
+        assert error_code(client.terminal) == "internal"
+        assert client.close_code != 1000
+
+
+# @spec ING-NIMWS-031, ING-ERR-005, ING-LIFE-020
+async def test_an_abort_past_the_cleanup_bound_at_an_uncommitted_done(clock):
+    from support.fake_session import Block
+
+    # The cleanup bound passes first; the finalization bound would select
+    # finalization_timeout instead.
+    options = riva_options(
+        session_cleanup_timeout=5, session_finalization_timeout=60
+    )
+    factory = _factory(clock)
+    async with serving(clock=clock, factory=factory, options=options) as served:
+        block = Block()
+        client = await _uncommitted_done(served, "abort", block)
+        await until(block.entered.is_set, what="abort")
+        bound = served.plugin.config.session_cleanup_timeout
+        await served.clock.advance(bound + 1)
+        await client.outcome()
+        assert error_code(client.terminal) == "internal"
+        assert client.close_code != 1000
+        assert lease_names(served) == ["abort", "release"]
+
+
+# ------------------------------------------------ held forces, more cases
+
+
+# @spec ING-NIMWS-030, ING-FE-023
+async def test_a_held_force_at_8_khz_includes_the_flushed_lookahead(clock):
+    session = default_session(
+        input_audio_params={"sample_rate_hz": 8_000, "num_channels": 1}
+    )
+    async with serving(clock=clock, factory=_factory(clock)) as served:
+        client = await _client(served, session)
+        lease = served_lease(served)
+        await client.send(_append(AUDIO, force_eou="true"))
+        await client.send(COMMIT)
+        await client.send(DONE)
+        await client.assert_closes(1000)
+        # 320 samples at 8 kHz are 640 at 16 kHz, all before the force.
+        assert lease.forces[0] is True
+        assert lease.fed[0].size == 640
+        assert sum(piece.size for piece in lease.fed) == 640
+
+
+# @spec ING-NIMWS-030
+async def test_a_held_force_past_the_pre_submit_bound_rides_its_own_slice(
+    clock,
+):
+    count = 2 * PRE_SUBMIT + 7
+    async with serving(clock=clock, factory=_factory(clock)) as served:
+        client = await _client(served)
+        lease = served_lease(served)
+        data = pcm16_bytes(pcm16_ramp(count))
+        await client.send(_append(data, force_eou="true"))
+        await client.send(COMMIT)
+        await client.send(DONE)
+        await client.assert_closes(1000)
+        assert [piece.size for piece in lease.fed] == [
+            PRE_SUBMIT,
+            PRE_SUBMIT,
+            7,
+        ]
+        assert lease.forces == [False, False, True]
+
+
+# @spec ING-NIMWS-005, ING-NIMWS-030
+async def test_the_committed_answer_does_not_wait_for_the_held_feed(clock):
+    from support.fake_session import Block
+
+    async with serving(clock=clock, factory=_factory(clock)) as served:
+        client = await _client(served)
+        block = Block()
+        served_lease(served).script("feed", block)
+        await client.send(_append(AUDIO))
+        await client.send(COMMIT)
+        await client.until_type(COMMITTED)
+        assert not block.released.is_set()
+        block.release()
+        await client.send(DONE)
+        await client.assert_closes(1000)
+
+
+# @spec ING-NIMWS-032
+async def test_the_cumulative_completed_has_an_item_id_of_its_own(clock):
+    async with serving(clock=clock, factory=_factory(clock)) as served:
+        client = await _client(served)
+        lease = served_lease(served)
+        lease.script("feed", Return([Report(0, "we go.", "model", 320)]))
+        lease.script("flush", Return(Report(1, " now.", "terminal", 640)))
+        await client.send(_append(AUDIO))
+        await client.send(COMMIT)
+        await client.send(DONE)
+        await client.assert_closes(1000)
+        ids = [c["item_id"] for c in client.of_type(COMPLETED)]
+        assert len(ids) == 3
+        assert len(set(ids)) == 3

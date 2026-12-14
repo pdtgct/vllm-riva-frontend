@@ -67,8 +67,8 @@ The frontend uses the following surface and nothing else.
 | --- | --- | --- |
 | factory | `locales: frozenset[str]` | locale validation on every surface |
 | factory | `default_locale: str \| None` | default when the client names none |
-| factory | `supports_endpointing`, `supports_word_time_offsets`, `supports_punctuation_cleanup: bool` | which `open` options the factory serves; an absent attribute, or one that is not `True`, is false |
-| factory | `open(*, locale, endpointing=None, word_time_offsets=False, punctuation_cleanup=False)` | opens a lease at the server's cadence; the frontend passes an option only when its flag is true; may raise a refusal (reason `endpointing` with the refused field's name in `field`) or failure |
+| factory | `supports_endpointing`, `supports_word_time_offsets`, `supports_punctuation_cleanup`, `supports_strip_punctuation: bool` | which `open` options the factory serves; an absent attribute, or one that is not `True`, is false |
+| factory | `open(*, locale, endpointing=None, word_time_offsets=False, punctuation_cleanup=False, strip_punctuation=False, leading_space=True)` | opens a lease at the server's cadence; the frontend passes an option only when its flag is true, and never passes `leading_space`; may raise a refusal (reason `endpointing` with the refused field's name in `field`) or failure |
 | factory | `drain(deadline) -> list` | await orphan cleanup until an absolute `time.monotonic()` deadline (`math.inf` in the vehicle's factory settlement); returns the retained task faults (Factory obligations 3 and 4), each exactly once, clearing them |
 | factory | `teardown_all() -> set[Task]` | terminal close, called after `drain(math.inf)`; cancels and returns every task the factory owns (generation and cleanup tasks), which the vehicle awaits without reading their exceptions |
 | lease | `feed(samples, *, on_accepted, force_segment=False) -> list[SegmentReport]` | one call per piece; returns one segment report per unit that changed the open segment's text or closed the segment, in unit order; `force_segment=True` closes the open segment at the end of `samples` |
