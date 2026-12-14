@@ -12,6 +12,7 @@ import asyncio
 import base64
 
 import numpy as np
+import pytest
 from support.app import drain_plugin
 from support.audio import float_from_pcm16, pcm16_bytes, pcm16_ramp
 from support.fake_session import FakeSessionFactory, Report, Return
@@ -838,11 +839,44 @@ async def test_ignored_fields_are_neither_echoed_nor_compared(clock):
 
 
 # @spec ING-NIMWS-022, ING-EOU-008
-async def test_a_set_stop_history_is_echoed_alone(clock):
+async def test_ignored_fields_alone_leave_a_set_stop_history_unchanged(clock):
+    # A field absent from a later update is unchanged, ``stop_history``
+    # inside ``endpointing_config`` included; an explicit zero is a change.
     session = default_session()
-    session["endpointing_config"] = {"stop_history": 800, "stop_threshold": 0.5}
+    session["endpointing_config"] = {"stop_history": 800}
+    async with serving(clock=clock, factory=_factory(clock)) as served:
+        client = RealtimeClient(served.app, served.clock)
+        await client.open_session(session)
+        for section in ({"stop_threshold": 0.9}, {}):
+            later = default_session()
+            later["endpointing_config"] = section
+            await client.update(later)
+            ack = await client.next()
+            assert ack["type"] == "transcription_session.updated", ack
+            assert ack["session"]["endpointing_config"] == {"stop_history": 800}
+        later = default_session()
+        later["endpointing_config"] = {"stop_history": 0}
+        await client.update(later)
+        change = await client.next()
+        assert error_code(change) == "config_change_rejected"
+        assert error_fields(change) == ["endpointing_config"]
+        assert (await client.next())["type"] == "transcription_session.updated"
+        assert len(opens(served)) == 1
+
+
+# @spec ING-NIMWS-022, ING-EOU-008
+@pytest.mark.parametrize("stop", [800, 800.0])
+async def test_a_set_stop_history_is_echoed_alone(clock, stop):
+    session = default_session()
+    session["endpointing_config"] = {
+        "stop_history": stop,
+        "stop_threshold": 0.5,
+    }
     async with serving(clock=clock, factory=_factory(clock)) as served:
         client = RealtimeClient(served.app, served.clock)
         await client.open_session(session)
         updated = client.of_type("transcription_session.updated")[-1]
-        assert updated["session"]["endpointing_config"] == {"stop_history": 800}
+        echoed = updated["session"]["endpointing_config"]
+        assert echoed == {"stop_history": 800}
+        # A whole number of milliseconds is echoed as an integer.
+        assert type(echoed["stop_history"]) is int

@@ -400,7 +400,7 @@ keeps its leading space, and the finals concatenate into the stream's transcript
 
 A factory that does not declare `supports_endpointing` answers a positive `stop_history` with
 `unsupported_capability` naming the section. The Realtime adapter echoes the accepted `endpointing_config`
-in `transcription_session.updated` (its `stop_history` when not zero, the ignored fields left out); a later update that changes it to another well-formed value, or
+in `transcription_session.updated` (its `stop_history` when not zero, the ignored fields left out); a later update that changes `stop_history` to another well-formed value (a section without `stop_history` leaves it unchanged), or
 changes `enable_word_time_offsets` or `enable_automatic_punctuation`, answers
 `config_change_rejected`, since options hold for the stream's life; a malformed `stop_history`
 gets its field error alone. `turn_detection` stays
@@ -457,9 +457,6 @@ a black-box run against the public Speech NIM 1.5.1 (2026-12-13), not a merge ga
    clients need it.
 3. A Realtime `provenance` object in `transcription_session.updated`: its contents are the
    deployment's own identifiers (operations leaf); whether stock clients need it is unconfirmed.
-4. An interim `audio_processed`, now that open reports carry `processed_samples`; trigger: a run
-   against the public Speech NIM shows interims carry it.
-5. Alternative-level `confidence`, `stability` and words on interims; trigger: the same run.
 
 ## References
 

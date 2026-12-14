@@ -632,7 +632,12 @@ def _endpointing_set(section: Mapping[str, Any]) -> tuple[tuple[str, Any], ...]:
     deeply nested array) never reaches the echo.
     """
     stop = section.get("stop_history")
-    return (("stop_history", stop),) if stop else ()
+    if not stop:
+        return ()
+    # A well-formed value is a whole number of milliseconds (ING-EOU-008);
+    # echo it as one, so ``800.0`` is echoed as the ``800`` that was opened.
+    whole = isinstance(stop, float) and stop.is_integer()
+    return (("stop_history", int(stop) if whole else stop),)
 
 
 def _settings(session: Mapping[str, Any], served_model: str) -> dict[str, Any]:
@@ -663,10 +668,11 @@ def _settings(session: Mapping[str, Any], served_model: str) -> dict[str, Any]:
     for section in _CAPABILITY_SECTIONS:
         if section in session:
             values[section] = _section_set(section, _section(session, section))
-    if "endpointing_config" in session:
-        values["endpointing_config"] = _endpointing_set(
-            _section(session, "endpointing_config")
-        )
+    endpointing = _section(session, "endpointing_config")
+    if "stop_history" in endpointing:
+        # Only ``stop_history`` is configuration (ING-EOU-008); a section
+        # that holds only ignored fields leaves it unchanged.
+        values["endpointing_config"] = _endpointing_set(endpointing)
     if "custom_configuration" in session:
         values["custom_configuration"] = bool(session["custom_configuration"])
     return values
@@ -688,7 +694,7 @@ def _default_settings(served_model: str) -> dict[str, Any]:
             },
             "speaker_diarization": {},
             "word_boosting": {},
-            "endpointing_config": {},
+            "endpointing_config": {"stop_history": 0},
             "custom_configuration": {},
         },
         served_model,
@@ -1092,7 +1098,8 @@ class RealtimeAdapter:
         try:
             body = raw.decode("utf-8") if raw is not None else (text or "")
             event = json.loads(body)
-        except (UnicodeDecodeError, ValueError):
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            # Nesting past the parser's depth limit is malformed input too.
             return errors.FrontendError(
                 "invalid_event", "the message is not a JSON object"
             )

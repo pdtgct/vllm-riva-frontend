@@ -188,10 +188,20 @@ MALFORMED = [
     ("json", {"type": "input_audio_buffer.append", "audio": 12}),
     ("json", {"type": "input_audio_buffer.append"}),
     ("json", {"type": "transcription_session.update", "session": "x"}),
+    # Nesting past the JSON parser's depth limit, well under the size cap.
+    (
+        "text",
+        '{"type": "input_audio_buffer.append", "audio": '
+        + "[" * 200_000
+        + "]" * 200_000
+        + "}",
+    ),
 ]
 
 
-@pytest.mark.parametrize(("kind", "payload"), MALFORMED, ids=repr)
+@pytest.mark.parametrize(
+    ("kind", "payload"), MALFORMED, ids=lambda value: repr(value)[:48]
+)
 @pytest.mark.parametrize("configured", [False, True])
 # @spec ING-NIMWS-023
 # @spec ING-ERR-033
