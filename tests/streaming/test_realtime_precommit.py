@@ -654,3 +654,39 @@ async def test_an_abort_failing_after_the_trigger_is_the_shutdown_row(
         assert lease_names(served) == ["abort", "release"]
         await served.clock.advance(10)
         await asyncio.wait_for(drain, 5.0)
+
+
+# @spec ING-NIMWS-031, ING-LIFE-020
+async def test_an_expiry_stands_over_a_later_release_failure(clock):
+    from support.fake_session import failed
+
+    options = riva_options(
+        session_cleanup_timeout=5, session_finalization_timeout=60
+    )
+    factory = _factory(clock)
+    async with serving(clock=clock, factory=factory, options=options) as served:
+        client = await _client(served)
+        lease = served_lease(served)
+        parked = asyncio.Event()
+
+        async def abort_that_swallows_its_cancellation() -> None:
+            # A non-conforming abort: cut short by the cleanup bound, it
+            # returns instead of propagating the cancellation.
+            parked.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                return
+
+        async def release_of_a_dead_engine() -> None:
+            raise failed("engine_dead")
+
+        lease.abort = abort_that_swallows_its_cancellation
+        lease.release = release_of_a_dead_engine
+        await client.send(_append(AUDIO))
+        await client.send(DONE)
+        await until(parked.is_set, what="abort")
+        await served.clock.advance(6)
+        await client.outcome()
+        assert error_code(client.terminal) == "internal"
+        assert client.close_code == 1011

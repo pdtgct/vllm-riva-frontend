@@ -629,7 +629,6 @@ class StreamOwner:
         self.on_escalation: Callable[[BaseException], object] | None = None
         #: Secondary failures recorded during cleanup.
         self.cleanup_errors: list[BaseException] = []
-        self._cleanup_expired = False
         self._state = OwnerState.awaiting_configuration
         self._lease: Any = None
         self._lease_state: LeaseState | None = None
@@ -824,9 +823,10 @@ class StreamOwner:
         bound, as any lease that was never flushed does, with no cause
         selected, so no final-tail unit runs. A cause selected before or
         meanwhile is raised as ``FrontendError``, as ``finalize`` raises it;
-        so is a failed ``abort`` (``service_unavailable`` for
-        ``engine_dead``, else ``internal``) and a cleanup-bound expiry
-        (``internal``), as on any otherwise normal end.
+        so is a failed ``abort`` or ``release`` (``service_unavailable`` for
+        ``engine_dead``, else ``internal``), a cancelled ``abort`` or a
+        cleanup-bound expiry (``internal``), as on any otherwise normal end,
+        the first one observed standing.
         """
         await self._guarded(self._end_unflushed())
 
@@ -1021,13 +1021,10 @@ class StreamOwner:
         if self._finalization is None:
             self._begin_finalization()
         await self._join_cleanup()
-        if self._cause is None and (
-            self._cleanup_expired
-            or self._lease_state is not LeaseState.released
-        ):
-            # An otherwise normal end: a cleanup-bound expiry or an
-            # unreleased lease is the stream's cause (a failed or cancelled
-            # ``abort`` or ``release`` selected its own as it was observed).
+        if self._cause is None and self._lease_state is not LeaseState.released:
+            # An unreleased lease is the stream's cause (a cleanup-bound
+            # expiry, a failed or cancelled ``abort`` and a failed
+            # ``release`` selected their own as they were observed).
             self._select(Cause("internal", "cleanup"))
         if self._cause is not None:
             raise self._error()
@@ -1493,9 +1490,10 @@ class StreamOwner:
             if deadline is not None and self._clock.monotonic() >= deadline:
                 break
             await self._shielded(self._until({task}, deadline))
-        expired = not task.done()
-        if expired:
-            self._cleanup_expired = True
+        if not task.done():
+            # The expiry is the cause as it is observed, so a later cleanup
+            # failure never replaces it; an already selected cause stands.
+            self._select(Cause("internal", "cleanup"))
             task.cancel()
             await self._settle_cancelled(task)
         error = None if task.cancelled() else task.exception()
@@ -1507,8 +1505,8 @@ class StreamOwner:
             projected = project_seam_error(error, call=name)
             self._select(Cause(projected.code, "engine", error=projected))
         elif name == "abort" and task.cancelled():
-            # An abort the cleanup bound cut short, or one cancelled by
-            # anything but the owner, did not end the session.
+            # An abort cancelled from outside the owner did not end the
+            # session (one the cleanup bound cut short selected above).
             self._select(Cause("internal", "cleanup"))
 
     def _cleanup_deadline(self) -> float | None:

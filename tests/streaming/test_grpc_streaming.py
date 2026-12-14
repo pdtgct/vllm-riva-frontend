@@ -115,7 +115,7 @@ async def test_session_opens_with_the_validated_locale(served):
     assert opens(served) == [{"locale": "de-DE"}]
 
 
-# @spec ING-GRPC-002
+# @spec ING-GRPC-002, ING-CORE-019
 async def test_every_report_with_text_is_an_interim_changed_or_not(
     served,
 ):

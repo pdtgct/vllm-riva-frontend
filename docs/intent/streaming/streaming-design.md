@@ -317,7 +317,8 @@ a later one is the first. `clear` before the first `commit` also discards the he
 force offsets. A session that ends before its first `commit`, by `done` or the shutdown trigger,
 sends no transcription event: the lease takes `abort` and `release` with no `flush`, the receive
 observer reads after `done` as after any accepted `done`, and the connection closes 1000 (`done`)
-or 1001 (shutdown). The cumulative `completed` takes an item id of its own, after the items of the
+or 1001 (shutdown); a cleanup failure or a cleanup-bound expiry there is instead the stream's cause
+(ING-NIMWS-031). The cumulative `completed` takes an item id of its own, after the items of the
 per-utterance events. The owner holds the cumulative transcript, at
 most `realtime_transcript_max_bytes` of UTF-8 (default 1,048,576); a per-utterance `completed`
 that would pass it is not sent, and the connection ends with `buffer_overflow`, close 1011. Malformed JSON, a non-object or malformed envelope, an unknown
