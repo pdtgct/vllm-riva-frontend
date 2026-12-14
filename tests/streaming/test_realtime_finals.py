@@ -121,6 +121,29 @@ async def test_the_first_update_opens_with_the_session_options(finals):
 
 
 # @spec ING-NIMWS-022, ING-EOU-008
+@pytest.mark.parametrize("value", [True, False, "800", None])
+async def test_a_stop_history_that_is_not_a_number_is_a_field_rejection(
+    finals, value
+):
+    client = RealtimeClient(finals.app, finals.clock)
+    assert await client.connect()
+    await client.next()
+    session = default_session()
+    session["endpointing_config"] = {"stop_history": value}
+    await client.update(session)
+    event = await client.next()
+    if value is None:  # JSON null: the server default
+        assert event["type"] == "transcription_session.updated"
+        assert "endpointing" not in opens(finals)[0]
+        return
+    assert error_code(event) == "invalid_config_field"
+    assert error_fields(event) == ["stop_history"]
+    assert opens(finals) == []
+    await client.update(default_session())
+    assert (await client.next())["type"] == "transcription_session.updated"
+
+
+# @spec ING-NIMWS-022, ING-EOU-008
 async def test_endpointing_fields_other_than_stop_history_are_ignored(finals):
     client = RealtimeClient(finals.app, finals.clock)
     assert await client.connect()
@@ -130,6 +153,9 @@ async def test_endpointing_fields_other_than_stop_history_are_ignored(finals):
         "stop_threshold": 0.5,
         "stop_history_eou": 1,
         "start_history": -3,
+        # Ignored whatever their JSON type.
+        "start_threshold": "high",
+        "stop_threshold_eou": [1],
     }
     await client.update(session)
     assert (await client.next())["type"] == "transcription_session.updated"

@@ -304,17 +304,21 @@ that has `is_last_result: true`. The public Speech NIM sends the same shapes (NI
 
 Transcription starts at the first `input_audio_buffer.commit` that follows audio. Before it the
 owner decodes each `append` as usual and holds the 16 kHz samples instead of feeding them, at most
-`realtime_precommit_max_samples` (default 480,000, 30 s); an `append` past the bound is
-`buffer_overflow`, close 1011, and nothing is fed. The held audio counts as accepted audio for the
-first-audio and idle bounds. A forced end-of-utterance on a held `append` records the held-sample
+`realtime_precommit_max_samples` (default 480,000, 30 s). The bound counts each `append`'s whole
+input samples at 16 kHz, those the resampler still delays included, and is checked before the
+`append` is decoded: an `append` past it is `buffer_overflow`, close 1011, and nothing of it is
+decoded or fed. The held audio, delayed samples included, counts as audio for the `commit` rule
+below and as accepted audio for the first-audio and idle bounds. A forced end-of-utterance on a held `append` records the held-sample
 count after it as a force offset; a force at the previous offset coalesces with it. The first
 answered `commit` feeds the held audio in order, in slices of at most `pre_submit_max_samples`,
 split at each force offset with `force_segment=True` on the slice that ends there; every later
 `append` is fed as it arrives. A `commit` before any audio is not answered and starts nothing, so
 a later one is the first. `clear` before the first `commit` also discards the held audio and its
 force offsets. A session that ends before its first `commit`, by `done` or the shutdown trigger,
-sends no transcription event: the lease takes `abort` and `release` with no `flush`, and the
-connection closes 1000 (`done`) or 1001 (shutdown). The owner holds the cumulative transcript, at
+sends no transcription event: the lease takes `abort` and `release` with no `flush`, the receive
+observer reads after `done` as after any accepted `done`, and the connection closes 1000 (`done`)
+or 1001 (shutdown). The cumulative `completed` takes an item id of its own, after the items of the
+per-utterance events. The owner holds the cumulative transcript, at
 most `realtime_transcript_max_bytes` of UTF-8 (default 1,048,576); a per-utterance `completed`
 that would pass it is not sent, and the connection ends with `buffer_overflow`, close 1011. Malformed JSON, a non-object or malformed envelope, an unknown
 event type, or structurally invalid required fields or field types on a known event mutate no
@@ -388,7 +392,7 @@ keeps its leading space, and the finals concatenate into the stream's transcript
 | --- | --- |
 | `stop_history` zero or absent | the server's default (`endpointing=None`), whatever the other five fields hold; the session chooses the window |
 | `stop_history` positive | accepted as a whole number of milliseconds within the protocol's `int32` range and passed as `stop_history_ms`; the session rounds it to the nearest whole frame, halves up (80 ms frames: 100 ms is one frame, 4500 ms 56), and refuses a value past its window's capacity (from 5160 ms at 80 ms frames), which the frontend answers as `unsupported_capability` naming the field |
-| `stop_history` otherwise | negative, fractional, non-finite or larger than `int32`: `invalid_config_field` |
+| `stop_history` otherwise | negative, fractional, non-finite, larger than `int32`, or not a JSON number (a boolean or a string): `invalid_config_field`. Fractional and non-number values can arrive only on the Realtime route; the session takes whole milliseconds |
 | `stop_threshold`, `start_history`, `start_threshold`, `stop_history_eou`, `stop_threshold_eou` | accepted and ignored, whatever their value: no value reaches the session, as the public Speech NIM ignores them |
 
 A factory that does not declare `supports_endpointing` answers a positive `stop_history` with

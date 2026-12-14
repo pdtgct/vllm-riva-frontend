@@ -67,12 +67,13 @@ def resolve_endpointing(
     ``unsupported_capability`` naming ``section``.
     """
     stop = values.get("stop_history")
-    if stop is None or (_as_float(stop) == 0):
+    plain = isinstance(stop, int | float) and not isinstance(stop, bool)
+    if stop is None or (plain and stop == 0):
         return None, []
     number = _as_float(stop)
     if (
         number is None
-        or isinstance(stop, bool)
+        or not plain
         or not 0 < number <= _INT32_MAX
         or number != int(number)
     ):

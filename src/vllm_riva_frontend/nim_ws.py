@@ -22,7 +22,7 @@ import json
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, MutableMapping
 from types import MappingProxyType
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 from urllib.parse import unquote_to_bytes
 
 import numpy as np
@@ -378,17 +378,20 @@ _FIELD_TYPES: Mapping[str, Callable[[Any], bool]] = MappingProxyType(
         "max_speaker_count": lambda v: _is_int(v),
         "enable_word_boosting": lambda v: isinstance(v, bool),
         "word_boosting_list": lambda v: isinstance(v, list),
-        **{
-            name: _is_number
-            for name in (
+        # Endpointing values of any JSON type pass here: the five ignored
+        # fields are ignored whatever their value, and ``stop_history`` is
+        # dispositioned as a configuration field (ING-EOU-008).
+        **dict.fromkeys(
+            (
                 "start_history",
                 "start_threshold",
                 "stop_history",
                 "stop_threshold",
                 "stop_history_eou",
                 "stop_threshold_eou",
-            )
-        },
+            ),
+            lambda v: True,
+        ),
     }
 )
 
@@ -721,6 +724,7 @@ class RealtimeAdapter:
         self._started = False
         self._held: list[np.ndarray] = []
         self._held_samples = 0
+        self._held_input = 0
         self._forces: list[int] = []
         # The per-utterance transcripts sent so far, and their UTF-8 size.
         self._transcripts: list[str] = []
@@ -1371,57 +1375,62 @@ class RealtimeAdapter:
     ) -> None:
         """Decode one append before the first ``commit`` and hold it.
 
-        A force records the held-sample count after the append's audio and
-        the resampler's flushed lookahead as a force offset; a force at the
-        previous offset coalesces with it. An append that would take the
-        held audio past ``realtime_precommit_max_samples`` ends the
-        connection with ``buffer_overflow``, holding none of it.
+        The held total counts the append's whole input samples at 16 kHz,
+        those the resampler still delays included, and is checked against
+        ``realtime_precommit_max_samples`` before anything is decoded: an
+        append that would take it past the bound ends the connection with
+        ``buffer_overflow``, holding none of it. A force records the count
+        of held output samples after the append's audio and the resampler's
+        flushed lookahead as a force offset; a force at the previous offset
+        coalesces with it.
         """
         config = self._plugin.config
         limit = int(config.realtime_precommit_max_samples)
         bound = int(config.pre_submit_max_samples)
-        pieces: list[np.ndarray] = []
-        total = self._held_samples
+        whole = (audio.residual_bytes + len(data)) // audio.bytes_per_sample
+        incoming = whole * (16_000 // audio.sample_rate_hz)
+        if self._held_input + incoming > limit:
+            raise await self._terminal(
+                errors.FrontendError(
+                    "buffer_overflow",
+                    f"more than {limit} samples arrived before the first "
+                    "input_audio_buffer.commit",
+                ),
+                "input",
+            )
         # The append's audio is decoded before a force flushes the
         # resampler's lookahead, so the forced segment holds all of it.
-        decoded = list(audio.decode(data, max_samples=bound))
+        pieces = [p for p in audio.decode(data, max_samples=bound) if len(p)]
         if force:
-            decoded.append(audio.end_segment())
-        for piece in decoded:
-            total += len(piece)
-            if total > limit:
-                raise await self._terminal(
-                    errors.FrontendError(
-                        "buffer_overflow",
-                        f"more than {limit} samples arrived before the first "
-                        "input_audio_buffer.commit",
-                    ),
-                    "input",
-                )
-            if len(piece):
-                pieces.append(piece)
-        if total > self._held_samples:
+            tail = audio.end_segment()
+            if len(tail):
+                pieces.append(tail)
+        if incoming:
             self._owner.audio_held()
+        self._held_input += incoming
         self._held.extend(pieces)
-        self._held_samples = total
+        self._held_samples += sum(len(p) for p in pieces)
+        total = self._held_samples
         if force and (not self._forces or self._forces[-1] != total):
             self._forces.append(total)
 
     def _drop_held(self) -> None:
         """Discard the audio and force offsets held before the commit."""
-        self._held, self._held_samples, self._forces = [], 0, []
+        self._held, self._forces = [], []
+        self._held_samples = self._held_input = 0
 
     # @spec ING-NIMWS-005, ING-NIMWS-030
     async def _commit(self) -> None:
         """Answer a ``commit``; the first one with audio starts the session.
 
-        A ``commit`` before any audio is not answered and starts nothing.
-        The first answered one feeds the held audio in order, in slices of
-        at most ``pre_submit_max_samples``, split at each force offset with
+        A ``commit`` before any audio is not answered and starts nothing;
+        audio the resampler still delays counts as audio. The first answered
+        one feeds the held audio in order, in slices of at most
+        ``pre_submit_max_samples``, split at each force offset with
         ``force_segment=True`` on the slice that ends there. A later
         ``commit`` is answered and has no further effect.
         """
-        if not self._started and not self._held_samples:
+        if not self._started and not self._held_input:
             return
         await self._emit(_COMMITTED, item_id=self._item_id)
         if self._started:
@@ -1433,7 +1442,7 @@ class RealtimeAdapter:
         del held
         bound = int(self._plugin.config.pre_submit_max_samples)
         points = list(forces)
-        if not points or points[-1] != total:
+        if total and (not points or points[-1] != total):
             points.append(total)
         forced = set(forces)
         start = 0
@@ -1456,12 +1465,13 @@ class RealtimeAdapter:
         """End a session that never committed: no flush, no final.
 
         ``done`` closes 1000 and the shutdown trigger 1001, each after the
-        lease's release and with no transcription event.
+        lease's release and with no transcription event. After ``done`` the
+        receive observer reads, as during a finalization, until the close.
         """
         self._drop_held()
         if self._riff is not None:
             self._riff = None
-        await self._call(self._owner.end_unflushed())
+        await self._observed_while(self._owner.end_unflushed(), client=client)
         await self._close(1000 if client else 1001)
 
     async def _resolve_header(self, data: bytes) -> bytes | None:
@@ -1564,14 +1574,22 @@ class RealtimeAdapter:
                 ),
                 "protocol",
             )
+        report = await self._observed_while(owner.finalize(), client=client)
+        return [*owner.tail_reports, report]
+
+    async def _observed_while(self, ending: Awaitable[T], *, client: bool) -> T:
+        """Await the stream's ``ending``; after ``done`` an observer reads.
+
+        The observer's classified message, or the client's departure, takes
+        precedence over the ending's own failure.
+        """
         observer = (
             surfaces.child(self._record, self._observe()) if client else None
         )
         failure: errors.FrontendError | None = None
-        reports: list[Any] = []
+        result: Any = None
         try:
-            report = await owner.finalize()
-            reports = [*owner.tail_reports, report]
+            result = await ending
         except errors.FrontendError as raised:
             failure = raised
         if observer is not None:
@@ -1580,12 +1598,12 @@ class RealtimeAdapter:
         if observed is not None:
             if self._gone:
                 raise _Gone
-            raise surfaces.selected_error(owner, observed)
+            raise surfaces.selected_error(self._owner, observed)
         if failure is not None:
             if self._gone:
                 raise _Gone
             raise failure
-        return reports
+        return cast(T, result)
 
     async def _observe(self) -> None:
         """Read one message after ``done`` and classify it."""

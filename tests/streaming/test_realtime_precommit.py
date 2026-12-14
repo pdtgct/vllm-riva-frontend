@@ -195,6 +195,52 @@ async def test_a_force_on_an_empty_held_append_marks_the_audio_before_it(
         assert [piece.size for piece in lease.fed] == [320, 320]
 
 
+# @spec ING-NIMWS-030, ING-NIMWS-005
+async def test_audio_the_resampler_still_delays_is_held_audio(clock):
+    session = default_session(
+        input_audio_params={"sample_rate_hz": 8_000, "num_channels": 1}
+    )
+    async with serving(clock=clock, factory=_factory(clock)) as served:
+        client = await _client(served, session)
+        lease = served_lease(served)
+        # Ten samples at 8 kHz: the resampler emits none of them yet.
+        await client.send(_append(b"\x01\x00" * 10))
+        await client.send(COMMIT)
+        await client.until_type(COMMITTED)
+        await client.send(DONE)
+        await client.assert_closes(1000)
+        names = lease_names(served)
+        assert names[-3:] == ["flush", "finish", "release"]
+        # The resampler's delayed output is fed as the final tail.
+        assert sum(piece.size for piece in lease.fed) > 0
+
+
+# @spec ING-NIMWS-030
+async def test_the_bound_is_checked_before_the_append_is_decoded(
+    clock, monkeypatch
+):
+    from vllm_riva_frontend.frontend import StreamingAudioFrontend
+
+    decoded: list[int] = []
+    original = StreamingAudioFrontend.decode
+
+    def counting(self, data, *, max_samples):
+        decoded.append(len(data))
+        return original(self, data, max_samples=max_samples)
+
+    monkeypatch.setattr(StreamingAudioFrontend, "decode", counting)
+    options = riva_options(realtime_precommit_max_samples=640)
+    async with serving(
+        clock=clock, factory=_factory(clock), options=options
+    ) as served:
+        client = await _client(served)
+        await client.send(_append(b"\x00\x00" * 2000))
+        await client.outcome()
+        assert error_code(client.terminal) == "buffer_overflow"
+        assert client.close_code == 1011
+        assert decoded == []
+
+
 # ----------------------------------------------------- ending before commit
 
 
@@ -208,6 +254,29 @@ async def test_done_before_any_commit_closes_1000_with_no_event(clock):
         assert _transcription_events(client) == []
         assert client.of_type("error") == []
         assert lease_names(served) == ["abort", "release"]
+
+
+# @spec ING-NIMWS-031, ING-ERR-057
+async def test_traffic_after_an_uncommitted_done_is_session_terminal(clock):
+    from support.fake_session import Block
+
+    async with serving(clock=clock, factory=_factory(clock)) as served:
+        client = await _client(served)
+        lease = served_lease(served)
+        abort = Block()
+        lease.script("abort", abort)
+        await client.send(_append(AUDIO))
+        await client.send(DONE)
+        await asyncio.wait_for(abort.entered.wait(), 2)
+        await client.send(COMMIT)
+        await client.settle()
+        abort.release()
+        await client.outcome()
+        assert error_code(client.terminal) == "session_terminal"
+        assert client.close_code == 1008
+        assert _transcription_events(client) == []
+        assert "flush" not in lease_names(served)
+        assert lease_names(served).count("release") == 1
 
 
 # @spec ING-NIMWS-031
@@ -319,3 +388,60 @@ async def test_without_automatic_punctuation_the_text_is_stripped(clock):
         await client.assert_closes(1000)
         completed = client.of_type(COMPLETED)
         assert completed[-1]["transcript"] == "we go"
+
+
+# @spec ING-NIMWS-031, ING-NIMWS-009
+async def test_done_inside_an_unresolved_header_before_commit_is_quiet(clock):
+    from support.audio import wav_pcm16
+
+    session = default_session(
+        input_audio_format="none",
+        input_audio_params={"sample_rate_hz": 16_000, "num_channels": 1},
+    )
+    async with serving(clock=clock, factory=_factory(clock)) as served:
+        client = await _client(served, session)
+        await client.send(_append(wav_pcm16(pcm16_ramp(64))[:20]))
+        await client.send(DONE)
+        await client.assert_closes(1000)
+        assert _transcription_events(client) == []
+        assert client.of_type("error") == []
+        assert lease_names(served) == ["abort", "release"]
+
+
+# @spec ING-NIMWS-032, ING-ERR-057
+async def test_a_terminal_segment_past_the_transcript_bound_is_overflow(clock):
+    # The receive observer's read, cancelled when the stream ended normally,
+    # selects no cause: the overflow after release is the one on the wire.
+    options = riva_options(realtime_transcript_max_bytes=8)
+    factory = _factory(clock, final_text="")
+    async with serving(clock=clock, factory=factory, options=options) as served:
+        client = await _client(served)
+        lease = served_lease(served)
+        lease.script("feed", Return([Report(0, "we go.", "model", 320)]))
+        lease.script("flush", Return(Report(1, " now.", "terminal", 640)))
+        await client.send(_append(AUDIO))
+        await client.send(COMMIT)
+        await client.send(DONE)
+        await client.outcome()
+        assert [c["transcript"] for c in client.of_type(COMPLETED)] == [
+            "we go."
+        ]
+        assert error_code(client.terminal) == "buffer_overflow"
+        assert client.close_code == 1011
+        # The bound fires after release: no lease call follows it.
+        assert lease_names(served)[-3:] == ["flush", "finish", "release"]
+
+
+# @spec ING-NIMWS-022, ING-EOU-009
+async def test_a_changed_automatic_punctuation_is_config_change_rejected(
+    clock,
+):
+    async with serving(clock=clock, factory=_factory(clock)) as served:
+        client = await _client(served)
+        changed = default_session()
+        changed["recognition_config"]["enable_automatic_punctuation"] = True
+        await client.update(changed)
+        event = await client.next()
+        assert error_code(event) == "config_change_rejected"
+        assert "enable_automatic_punctuation" in event["error"]["message"]
+        assert len(opens(served)) == 1

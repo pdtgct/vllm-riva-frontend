@@ -353,6 +353,11 @@ class StreamingAudioFrontend:
         self._residual = b""
 
     @property
+    def bytes_per_sample(self) -> int:
+        """Bytes of one input sample of the bound cell."""
+        return self._width
+
+    @property
     def residual_bytes(self) -> int:
         """Bytes of an incomplete trailing sample held for the next message."""
         return len(self._residual)

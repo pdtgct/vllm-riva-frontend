@@ -1059,10 +1059,19 @@ class StreamOwner:
             if not task.cancelled():
                 task.exception()  # unread traffic is not classified
             await self._shutdown_receive()
+        if task.cancelled() and self._has_ended():
+            # The stream ended normally while the read was pending (the
+            # receive observer's read at the end of a finalization): no
+            # cause, as for a read that starts after the end.
+            raise RuntimeError("the stream has ended; nothing is read")
         message = task.result()
         if self._state is OwnerState.configured:
             self._state = OwnerState.streaming
         return message
+
+    def _has_ended(self) -> bool:
+        """Whether the stream is terminal now (it may change at any await)."""
+        return self._state is OwnerState.terminal
 
     async def _shutdown_receive(self) -> Any:
         if self._lease is None:

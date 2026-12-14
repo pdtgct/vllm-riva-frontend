@@ -19,4 +19,5 @@ def seam(fake_seam):
     factory.supports_endpointing = True
     factory.supports_word_time_offsets = True
     factory.supports_punctuation_cleanup = True
+    factory.supports_strip_punctuation = True
     return fake_seam
