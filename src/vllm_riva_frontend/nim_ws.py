@@ -19,7 +19,6 @@ import base64
 import binascii
 import contextlib
 import json
-import math
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, MutableMapping
 from types import MappingProxyType
@@ -615,36 +614,17 @@ def _section_set(name: str, section: Mapping[str, Any]) -> bool:
     )
 
 
-def _json_safe(value: Any) -> Any:
-    """``value`` with every non-finite number replaced by ``None``.
-
-    The ignored end-of-utterance fields accept any JSON value, and a JSON
-    number such as ``1e309`` parses to infinity, which strict JSON cannot
-    carry back in the echo.
-    """
-    if isinstance(value, float) and not math.isfinite(value):
-        return None
-    if isinstance(value, dict):
-        return {key: _json_safe(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_json_safe(item) for item in value]
-    return value
-
-
 def _endpointing_set(section: Mapping[str, Any]) -> tuple[tuple[str, Any], ...]:
-    """The non-zero end-of-utterance fields, comparable across updates.
+    """The end-of-utterance setting, comparable across updates and echoed.
 
-    Values are made JSON-safe first, so a non-finite ignored field is
-    absent, as a zero one is.
+    Only a non-zero ``stop_history`` counts. The other five fields are
+    accepted and ignored whatever their value (ING-EOU-008), so they are
+    neither echoed nor compared: a value the session never sees is not
+    configuration, and an arbitrary JSON value (a non-finite number or a
+    deeply nested array) never reaches the echo.
     """
-    safe = ((key, _json_safe(value)) for key, value in section.items())
-    return tuple(
-        sorted(
-            (key, value)
-            for key, value in safe
-            if key in _SECTION_KEYS["endpointing_config"] and value
-        )
-    )
+    stop = section.get("stop_history")
+    return (("stop_history", stop),) if stop else ()
 
 
 def _settings(session: Mapping[str, Any], served_model: str) -> dict[str, Any]:

@@ -95,10 +95,8 @@ async def test_the_first_update_opens_with_the_session_options(finals):
     }
     client = await _client(finals, session)
     updated = client.of_type("transcription_session.updated")[0]["session"]
-    assert updated["endpointing_config"] == {
-        "stop_history": 800,
-        "stop_threshold": 0.98,
-    }
+    # The ignored stop_threshold is not echoed.
+    assert updated["endpointing_config"] == {"stop_history": 800}
     assert updated["recognition_config"]["enable_word_time_offsets"] is True
     assert opens(finals) == [
         {

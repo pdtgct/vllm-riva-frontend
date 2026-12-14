@@ -750,25 +750,46 @@ async def test_a_release_that_swallows_the_cleanup_bound_sends_no_final(clock):
 
 
 # @spec ING-NIMWS-022, ING-EOU-008
-async def test_the_echo_of_ignored_fields_is_strict_json(clock):
+async def test_ignored_fields_are_neither_echoed_nor_compared(clock):
     import json
 
+    deep: object = 0
+    for _ in range(900):
+        deep = [deep]
     session = default_session()
     session["endpointing_config"] = {
         "stop_threshold": float("inf"),
-        "start_history": [1, float("-inf"), {"x": float("nan")}],
+        "start_history": deep,
+        "start_threshold": {"x": float("nan")},
         "stop_threshold_eou": 0.5,
     }
     async with serving(clock=clock, factory=_factory(clock)) as served:
         client = RealtimeClient(served.app, served.clock)
         await client.open_session(session)
         updated = client.of_type("transcription_session.updated")[-1]
-        # The echo must serialize without NaN or Infinity.
         json.dumps(updated, allow_nan=False)
-        echo = updated["session"]["endpointing_config"]
-        assert echo.get("stop_threshold") in (None, 0)
-        assert echo["start_history"] == [1, None, {"x": None}]
-        assert echo["stop_threshold_eou"] == 0.5
-        # Resending the same object is no change.
-        await client.update(session)
+        assert updated["session"]["endpointing_config"] == {}
+        # A later update that changes only ignored fields changes nothing.
+        later = default_session()
+        later["endpointing_config"] = {
+            "stop_threshold": 0.9,
+            "start_history": deep,
+        }
+        await client.update(later)
         assert (await client.next())["type"] == "transcription_session.updated"
+        assert len(opens(served)) == 1
+        await client.send(_append(AUDIO))
+        await client.send(COMMIT)
+        await client.send(DONE)
+        await client.assert_closes(1000)
+
+
+# @spec ING-NIMWS-022, ING-EOU-008
+async def test_a_set_stop_history_is_echoed_alone(clock):
+    session = default_session()
+    session["endpointing_config"] = {"stop_history": 800, "stop_threshold": 0.5}
+    async with serving(clock=clock, factory=_factory(clock)) as served:
+        client = RealtimeClient(served.app, served.clock)
+        await client.open_session(session)
+        updated = client.of_type("transcription_session.updated")[-1]
+        assert updated["session"]["endpointing_config"] == {"stop_history": 800}

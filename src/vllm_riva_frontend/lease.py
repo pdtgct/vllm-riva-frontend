@@ -119,7 +119,11 @@ class SessionLease(Protocol):
         on_accepted: Callable[[int], object],
         force_segment: bool = False,
     ) -> list[SegmentReport]:
-        """Hand over one piece; returns one report per changed segment."""
+        """Hand over one piece; returns its segment reports in unit order.
+
+        One report per unit after which the open segment has text, changed
+        or not, and one per segment the piece closes.
+        """
 
     async def update_locale(self, locale: str) -> None:
         """Apply a locale to every unit packed after the call."""

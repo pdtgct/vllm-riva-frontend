@@ -396,11 +396,11 @@ keeps its leading space, and the finals concatenate into the stream's transcript
 | `stop_history` zero or absent | the server's default (`endpointing=None`), whatever the other five fields hold; the session chooses the window |
 | `stop_history` positive | accepted as a whole number of milliseconds within the protocol's `int32` range and passed as `stop_history_ms`; the session rounds it to the nearest whole frame, halves up (80 ms frames: 100 ms is one frame, 4500 ms 56), and refuses a value past its window's capacity (from 5160 ms at 80 ms frames), which the frontend answers as `unsupported_capability` naming the field |
 | `stop_history` otherwise | negative, fractional, non-finite, larger than `int32`, or not a JSON number (a boolean, a string or null): `invalid_config_field`, on the first update and on every later one. Fractional and non-number values can arrive only on the Realtime route; the session takes whole milliseconds |
-| `stop_threshold`, `start_history`, `start_threshold`, `stop_history_eou`, `stop_threshold_eou` | accepted and ignored, whatever their value: no value reaches the session, as the public Speech NIM ignores them; the Realtime echo carries a non-finite number (a JSON number such as `1e309`) as `null`, so the echo stays strict JSON |
+| `stop_threshold`, `start_history`, `start_threshold`, `stop_history_eou`, `stop_threshold_eou` | accepted and ignored, whatever their value: no value reaches the session, as the public Speech NIM ignores them; the Realtime echo leaves them out, and a later update that changes them changes nothing |
 
 A factory that does not declare `supports_endpointing` answers a positive `stop_history` with
 `unsupported_capability` naming the section. The Realtime adapter echoes the accepted `endpointing_config`
-in `transcription_session.updated`; a later update that changes it to another well-formed value, or
+in `transcription_session.updated` (its `stop_history` when not zero, the ignored fields left out); a later update that changes it to another well-formed value, or
 changes `enable_word_time_offsets` or `enable_automatic_punctuation`, answers
 `config_change_rejected`, since options hold for the stream's life; a malformed `stop_history`
 gets its field error alone. `turn_detection` stays
