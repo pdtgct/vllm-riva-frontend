@@ -55,10 +55,16 @@ Design: [streaming-design.md](streaming-design.md). Prefix `ING`, facets GRPC, N
 
 ## End-of-utterance (EOU)
 
-- [x] **ING-EOU-005**: Retired (2026-12-13): the end-of-utterance rule and its window semantics belong to the model plugin's session, which receives the dispositioned fields through `open` (ING-EOU-008).
-- [x] **ING-EOU-002**: Retired (2026-12-13): the model plugin's session closes segments and reports each one (ING-CORE-033); the frontend requests no segment reset.
-- [x] **ING-EOU-003**: Superseded (2026-12-13) by ING-EOU-008, ING-GRPC-023 and ING-NIMWS-022.
 - [x] **ING-EOU-006**: The frontend's end-of-utterance behaviour shall be validated by the seam conformance suite, which scripts the session's end-of-utterance tokens and per-label values and checks segment reports, forced boundaries, `processed_samples` and word times (ING-CORE-022), and by dialect tests on scripted segment reports covering every row of the wire mapping on both routes; and never by golden parity, because the reference model has no endpointing.
 - [x] **ING-EOU-007**: Both streaming routes shall open the session with `punctuation_cleanup=True` when the factory declares `supports_punctuation_cleanup`, with no client field selecting it, and shall pass no `punctuation_cleanup` otherwise.
 - [x] **ING-EOU-008**: An `endpointing_config` whose `stop_history` is zero or absent shall open the session with the server's default (`endpointing=None`), whatever the other five fields hold; otherwise a `stop_history` that is negative, fractional, non-finite, greater than 2147483647 (the protocol's `int32` range) or not a JSON number (a boolean, string or null) shall be `invalid_config_field` naming `stop_history`, whatever the factory declares, and, when the factory declares `supports_endpointing`, a positive whole number of milliseconds within that range shall be passed as `stop_history_ms`; `stop_threshold`, `start_history`, `start_threshold`, `stop_history_eou` and `stop_threshold_eou` shall be accepted and ignored whatever their value, reaching the session never; a factory that does not declare `supports_endpointing` shall see a positive `stop_history` rejected as `unsupported_capability` naming the section `endpointing_config`, and `Recognize` any non-zero field so; and a session refusal of `open` with reason `endpointing` (a `stop_history` past the session's window) shall be projected as `unsupported_capability` naming the refused field by its dialect name (the session may name it by its `EndpointingOptions` attribute), or the section when the refusal names neither.
 - [x] **ING-EOU-009**: Both streaming routes shall open the session with `strip_punctuation=True` when the factory declares `supports_strip_punctuation` and the client's `enable_automatic_punctuation` is false or absent (the proto3 and Realtime default), and shall pass no `strip_punctuation` otherwise; neither route shall pass `leading_space`, so the session keeps its default `True` and the stream's finals concatenate into its transcript.
+
+Retired identifiers, kept so that no new requirement reuses them; no behaviour backs them under
+these identifiers, so no test cites them:
+
+- ING-EOU-002, retired 2026-12-13: the model plugin's session closes segments and reports each one
+  (ING-CORE-022, ING-EOU-006); the frontend requests no segment reset.
+- ING-EOU-003, superseded 2026-12-13 by ING-EOU-008, ING-GRPC-023 and ING-NIMWS-022.
+- ING-EOU-005, retired 2026-12-13: the end-of-utterance rule and its window semantics belong to
+  the model plugin's session, which receives the dispositioned fields through `open` (ING-EOU-008).
