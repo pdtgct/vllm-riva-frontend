@@ -49,7 +49,7 @@ This repository is a development preview and is not published to PyPI. Install a
 from git:
 
 ```bash
-pip install "git+https://github.com/pdtgct/vllm-riva-frontend.git@v0.4.0b4"
+pip install "git+https://github.com/pdtgct/vllm-riva-frontend.git@v0.5.0rc1"
 ```
 
 A model plugin's tests install the seam conformance suite, the separate distribution
