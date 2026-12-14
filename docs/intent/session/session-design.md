@@ -353,7 +353,8 @@ sends neither and calls no `flush` (ING-NIMWS-031). The surface then closes;
 no second session opens on the stream. A finalization with zero audio is a valid degenerate stream:
 it calls `flush`, which sends the zero-sample final tail, then `finish` and `release`, and yields
 one empty final. A finalization while a deferred RIFF header is still
-unresolved is split: if zero bytes were received, it is a zero-audio stream with a valid empty
+unresolved, outside a Realtime session that ends before its first `commit` (held audio, a
+partial header included, is discarded with no event, ING-NIMWS-031), is split: if zero bytes were received, it is a zero-audio stream with a valid empty
 final; if a partial header was received, the stream ends with `unsupported_format` naming the
 fields, with `abort` and `release` and no final.
 

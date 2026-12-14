@@ -400,7 +400,7 @@ keeps its leading space, and the finals concatenate into the stream's transcript
 
 A factory that does not declare `supports_endpointing` answers a positive `stop_history` with
 `unsupported_capability` naming the section. The Realtime adapter echoes the accepted `endpointing_config`
-in `transcription_session.updated` (its `stop_history` when not zero, the ignored fields left out); a later update that changes `stop_history` to another well-formed value (a section without `stop_history` leaves it unchanged), or
+in `transcription_session.updated` (its `stop_history` when not zero, the ignored fields left out); a later update that changes `stop_history` to another well-formed value (a section without `stop_history` leaves it unchanged; the echo and the comparison use the client's value, not the session's rounding to whole frames), or
 changes `enable_word_time_offsets` or `enable_automatic_punctuation`, answers
 `config_change_rejected`, since options hold for the stream's life; a malformed `stop_history`
 gets its field error alone. `turn_detection` stays
