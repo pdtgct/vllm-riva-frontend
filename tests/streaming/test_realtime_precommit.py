@@ -21,6 +21,7 @@ from support.realtime import (
     RealtimeClient,
     default_session,
     error_code,
+    error_fields,
 )
 
 from .conftest import (
@@ -690,3 +691,56 @@ async def test_an_expiry_stands_over_a_later_release_failure(clock):
         await client.outcome()
         assert error_code(client.terminal) == "internal"
         assert client.close_code == 1011
+
+
+# @spec ING-NIMWS-022, ING-EOU-008
+async def test_a_malformed_stop_history_on_a_later_update_is_a_field_error(
+    clock,
+):
+    for value in (None, False, True, [], "800", -80, 80.5):
+        factory = _factory(clock)
+        async with serving(clock=clock, factory=factory) as served:
+            client = await _client(served)
+            later = default_session()
+            later["endpointing_config"] = {"stop_history": value}
+            await client.update(later)
+            event = await client.next()
+            assert error_code(event) == "invalid_config_field", value
+            assert error_fields(event) == ["stop_history"], value
+            assert len(opens(served)) == 1
+
+
+# @spec ING-LIFE-020, ING-NIMWS-031
+async def test_a_release_that_swallows_the_cleanup_bound_sends_no_final(clock):
+    options = riva_options(
+        session_cleanup_timeout=5, session_finalization_timeout=60
+    )
+    factory = _factory(clock)
+    async with serving(clock=clock, factory=factory, options=options) as served:
+        client = await _client(served)
+        lease = served_lease(served)
+        lease.script("feed", Return([Report(0, "we go.", "model", 320)]))
+        lease.script("flush", Return(Report(1, "", "terminal", 320)))
+        parked = asyncio.Event()
+
+        async def release_that_swallows_its_cancellation() -> None:
+            # A non-conforming release: cut short by the cleanup bound, it
+            # returns instead of propagating the cancellation.
+            parked.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                return
+
+        lease.release = release_that_swallows_its_cancellation
+        await client.send(_append(AUDIO))
+        await client.send(COMMIT)
+        await client.send(DONE)
+        await until(parked.is_set, what="release")
+        await served.clock.advance(6)
+        await client.outcome()
+        assert error_code(client.terminal) == "internal"
+        assert client.close_code == 1011
+        assert not [
+            c for c in client.of_type(COMPLETED) if c.get("is_last_result")
+        ]

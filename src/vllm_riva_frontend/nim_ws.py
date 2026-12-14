@@ -482,11 +482,12 @@ def validate_session_update(
     """Every rejection of one session object, each naming the dialect field.
 
     An unknown key is ``invalid_config_field`` on any update, and a named
-    locale is checked on any update. The first update also dispositions the
-    format, ``model``, ``prompt``, ``modalities`` and every section field for
-    field like the gRPC table; later updates leave changed fields to the
-    adapter (``config_change_rejected``). ``id``, ``object``,
-    ``client_secret`` and ``provenance`` are echo keys.
+    locale and the syntax of ``stop_history`` are checked on any update.
+    The first update also dispositions the format, ``model``, ``prompt``,
+    ``modalities`` and every section field for field like the gRPC table;
+    later updates leave changed fields to the adapter
+    (``config_change_rejected``). ``id``, ``object``, ``client_secret`` and
+    ``provenance`` are echo keys.
     ``enable_word_time_offsets`` and ``endpointing_config`` are dispositioned
     by what the session factory supports (``supports_*``).
     """
@@ -521,6 +522,16 @@ def validate_session_update(
             if locale is not None:
                 found.append(locale)
     if not first:
+        endpointing = _section(update, "endpointing_config")
+        if "stop_history" in endpointing:
+            # The value's syntax is checked on every update; a well-formed
+            # change is left to the adapter (``config_change_rejected``).
+            _, refused = utterances.resolve_endpointing(
+                {"stop_history": endpointing["stop_history"]},
+                supported=True,
+                section="endpointing_config",
+            )
+            found.extend(refused)
         return found
     found.extend(_format_rejections(update))
     modalities = update.get("modalities", ["text"])

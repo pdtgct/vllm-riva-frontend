@@ -334,10 +334,12 @@ fails the session with `session_terminal` and suppresses the final if its send h
 the final's send has begun it is irrevocable and later traffic is not read.
 
 Each Realtime owner processes accepted commands through one FIFO. Every accepted
-`input_audio_buffer.append` ahead of a `clear` completes its bounded lease handoff before `clear`
-takes effect and therefore survives it. At that point `clear` discards all audio not yet handed
-to `feed`: raw-byte residual, deferred-header bytes, decoded pieces still local to the frontend and
-the resampler's pending output. It resets the resampler (FIR history, delay compensation and
+`input_audio_buffer.append` ahead of a `clear` completes its bounded lease handoff, or before the
+first `commit` its hold, before `clear` takes effect; after the first `commit` that audio
+therefore survives `clear`, while held audio does not. At that point `clear` discards all audio
+not yet handed to `feed`: raw-byte residual, deferred-header bytes, decoded pieces still local to
+the frontend, the resampler's pending output and, before the first `commit`, the held audio and its
+force offsets. It resets the resampler (FIR history, delay compensation and
 lookahead) to its initial state (audio leaf), acknowledges `input_audio_buffer.cleared`, and never
 cancels or rewinds audio handed to `feed`, audio the lease
 accepted or model state. Clearing a partial deferred RIFF header restarts the bounded scan from
