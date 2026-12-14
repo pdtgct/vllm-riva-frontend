@@ -46,7 +46,6 @@ class Transcript:
 def transcript(
     *finals: tuple[str, int, tuple[Any, ...] | None],
     processed: int = 16_000,
-    joins: bool = False,
 ) -> Transcript:
     """A transcript of ``(text, processed_samples, words)`` finals."""
     reports = tuple(
@@ -55,7 +54,6 @@ def transcript(
             text=text,
             reason="terminal" if index == len(finals) - 1 else "model",
             processed_samples=samples,
-            joins_previous=joins and index > 0,
             words=words,
         )
         for index, (text, samples, words) in enumerate(finals)

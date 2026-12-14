@@ -64,7 +64,11 @@ _UNSPECIFIED = raudio.AudioEncoding.Value("ENCODING_UNSPECIFIED")
 #: ``capability`` (``unsupported_capability`` when set).
 #: ``enable_word_time_offsets`` and ``endpointing_config`` are honoured on
 #: ``StreamingRecognize`` when the session factory supports them, and
-#: rejected otherwise and on ``Recognize``.
+#: rejected otherwise and on ``Recognize``. ``enable_automatic_punctuation``
+#: is honoured on ``StreamingRecognize`` when the factory supports
+#: ``strip_punctuation`` (false strips punctuation and lowercases); on
+#: ``Recognize``, and for a factory without the option, either value is
+#: accepted and the output follows the checkpoint.
 FIELD_DISPOSITIONS: Mapping[str, str] = MappingProxyType(
     {
         "encoding": "honoured",
@@ -75,7 +79,7 @@ FIELD_DISPOSITIONS: Mapping[str, str] = MappingProxyType(
         "speech_contexts": "capability",
         "audio_channel_count": "honoured",
         "enable_word_time_offsets": "honoured",
-        "enable_automatic_punctuation": "model_intrinsic",
+        "enable_automatic_punctuation": "honoured",
         "enable_separate_recognition_per_channel": "rejected",
         "model": "honoured",
         "verbatim_transcripts": "model_intrinsic",
@@ -94,9 +98,11 @@ _RIVA_FORMAT_FIELDS = MappingProxyType(
     }
 )
 _MODEL_INTRINSIC_NOTE = (
-    "enable_automatic_punctuation and verbatim_transcripts are model-intrinsic:"
-    " either value is accepted and neither changes the output; punctuation"
-    " follows the checkpoint and transcripts are never re-normalized"
+    "on streams, enable_automatic_punctuation=false (the default) removes"
+    " punctuation and lowercases the text where the model supports it;"
+    " otherwise punctuation follows the checkpoint. verbatim_transcripts is"
+    " model-intrinsic: either value is accepted, and transcripts are never"
+    " re-normalized"
 )
 
 
@@ -238,17 +244,22 @@ def validate_recognition_config(
                 "no custom configuration key is accepted",
             )
         )
-    _, refused = utterances.resolve_endpointing(
-        endpointing_values(config.endpointing_config),
-        supported=supports_endpointing,
-        section="endpointing_config",
-        **(
-            {}
-            if streaming
-            else {"unsupported": "endpointing applies to streams only"}
-        ),
-    )
-    rejections.extend(refused)
+    values = endpointing_values(config.endpointing_config)
+    if streaming:
+        _, refused = utterances.resolve_endpointing(
+            values,
+            supported=supports_endpointing,
+            section="endpointing_config",
+        )
+        rejections.extend(refused)
+    elif any(value != 0 for value in values.values()):
+        rejections.append(
+            _field_error(
+                "unsupported_capability",
+                "endpointing_config",
+                "endpointing applies to streams only",
+            )
+        )
     return rejections
 
 
@@ -504,22 +515,27 @@ _HALF_CLOSE = object()  # what a read returns at the client's half-close
 _TRIGGER = object()  # what a read returns once the shutdown trigger is seen
 
 
+# @spec ING-GRPC-026
 def _streaming_response(
     text: str,
     *,
     final: bool,
-    audio_processed: float | None = None,
+    audio_processed: float,
+    confidence: float,
     words: tuple[tuple[str, int, int, float], ...] | None = None,
 ) -> rasr.StreamingRecognizeResponse:
-    """Project one segment's text; only a final carries the rest.
+    """Project one segment's text, its audio and its confidence.
 
-    A final carries ``audio_processed`` (the real audio the model has
-    processed when the segment closed; an interim value would overstate it)
-    and, when the stream asked for them, its words with start, end (ms) and
-    confidence. The alternative's ``confidence`` stays at the proto's unset
-    sentinel, 0.0, and ``speaker_tag`` is unset.
+    ``audio_processed`` is the real audio the model has processed when the
+    report was made. ``confidence`` is the alternative-level value: 1.0 on
+    an interim and on a final with text, 0.0 on an empty terminal final. A
+    final carries, when the stream asked for them, its words with start,
+    end (ms) and confidence. ``stability`` stays 0.0 and ``speaker_tag`` is
+    unset.
     """
-    alternative = rasr.SpeechRecognitionAlternative(transcript=text)
+    alternative = rasr.SpeechRecognitionAlternative(
+        transcript=text, confidence=confidence
+    )
     if final and words is not None:
         alternative.words.extend(
             rasr.WordInfo(
@@ -527,11 +543,11 @@ def _streaming_response(
             )
             for word, start, end, conf in words
         )
-    result = rasr.StreamingRecognitionResult(alternatives=[alternative])
+    result = rasr.StreamingRecognitionResult(
+        alternatives=[alternative], audio_processed=audio_processed
+    )
     if final:
         result.is_final = True
-        if audio_processed is not None:
-            result.audio_processed = audio_processed
     return rasr.StreamingRecognizeResponse(results=[result])
 
 
@@ -743,7 +759,8 @@ class _RivaStream:
         """Write the responses of ``reports`` in the session's order.
 
         Interims go out only when the client asked for them and the stream
-        is not finalizing; each final carries its own segment's text.
+        is not finalizing, one per open report with text, changed or not;
+        each final carries its own segment's text.
         """
         for event in self._projection.project(reports):
             if isinstance(event, utterances.Final):
@@ -752,11 +769,19 @@ class _RivaStream:
                         event.text,
                         final=True,
                         audio_processed=event.seconds,
+                        confidence=event.confidence,
                         words=event.words,
                     )
                 )
             elif interims and self._interim:
-                await self._write(_streaming_response(event.text, final=False))
+                await self._write(
+                    _streaming_response(
+                        event.text,
+                        final=False,
+                        audio_processed=event.seconds,
+                        confidence=1.0,
+                    )
+                )
 
     async def _configure(
         self, message: rasr.StreamingRecognizeRequest
@@ -800,6 +825,7 @@ class _RivaStream:
             factory,
             endpointing=endpointing,
             word_time_offsets=config.enable_word_time_offsets,
+            automatic_punctuation=config.enable_automatic_punctuation,
         )
         locale = config.language_code or str(factory.default_locale)
         if config.encoding == _UNSPECIFIED:

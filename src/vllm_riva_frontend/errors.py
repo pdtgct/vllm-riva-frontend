@@ -381,12 +381,14 @@ def project_seam_error(
             return FrontendError("service_unavailable", "the engine is dead")
         return FrontendError("internal", f"release failed: {reason}")
     if session_error == "refused" and reason == "endpointing":
-        # The session refused an end-of-utterance option it cannot serve.
-        # It may name the option (``stop_history_ms``) or the dialect field
-        # (``stop_history``); the client sees the dialect field.
+        # The session refused an end-of-utterance option it cannot serve
+        # (a ``stop_history`` past its window); the frontend has already
+        # refused every malformed value. The session may name the option
+        # (``stop_history_ms``) or the dialect field (``stop_history``); the
+        # client sees the dialect field.
         name = endpointing_field(getattr(exc, "field", None))
         return FrontendError(
-            "invalid_config_field", f"{name}: {exc}", fields=(name,)
+            "unsupported_capability", f"{name}: {exc}", fields=(name,)
         )
     if session_error == "refused":
         return _refused(reason)

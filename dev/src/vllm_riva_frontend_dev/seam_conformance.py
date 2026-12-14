@@ -1043,6 +1043,7 @@ async def test_factory_declares_its_session_options(seam):
         "supports_endpointing",
         "supports_word_time_offsets",
         "supports_punctuation_cleanup",
+        "supports_strip_punctuation",
     ):
         assert isinstance(getattr(factory, flag, False), bool), flag
 
@@ -1070,12 +1071,46 @@ async def test_a_model_eou_closes_the_segment_and_the_next_opens(seam):
     assert _shape(second[-1]) == (0, "we go to working.", "model")
     assert all(r.reason is None for r in second[:-1])
     assert second[-1].words is None, "no words unless the stream asks"
-    assert [_shape(r) for r in third] == [(1, "it", None)]
+    # Every report after the stream's first final keeps its leading space,
+    # so the finals concatenate into the stream's transcript.
+    assert [_shape(r) for r in third] == [(1, " it", None)]
     counts = [r.processed_samples for r in (*first, *second, *third)]
     assert counts == sorted(counts)
     terminal = await _end(lease)
-    assert _shape(terminal) == (1, "it", "terminal")
+    assert _shape(terminal) == (1, " it", "terminal")
     assert terminal.processed_samples >= counts[-1]
+
+
+# @spec ING-CORE-033, ING-EOU-006, ING-GRPC-002
+@pytest.mark.asyncio
+async def test_every_unit_reports_an_open_segment_with_text(seam):
+    """A unit with no new label still reports the segment, its audio on."""
+    _require(seam.factory, "endpointing")
+    lease = await _open_with(seam.factory)
+    unit = seam.unit_samples(lease)
+    silent = await _feed(lease, unit)
+    seam.script_unit(lease, [(WE, 0, 0.9)])
+    spoken = await _feed(lease, seam.unit_samples(lease))
+    again = await _feed(lease, seam.unit_samples(lease))
+
+    assert silent == []
+    assert [_shape(r) for r in spoken] == [(0, "we", None)]
+    assert [_shape(r) for r in again] == [(0, "we", None)]
+    assert again[0].processed_samples > spoken[0].processed_samples
+    await _end(lease)
+
+
+# @spec ING-CORE-033, ING-EOU-006, ING-EOU-009
+@pytest.mark.asyncio
+async def test_strip_punctuation_removes_marks_and_lowercases(seam):
+    _require(seam.factory, "endpointing")
+    _require(seam.factory, "strip_punctuation")
+    lease = await _open_with(seam.factory, strip_punctuation=True)
+    seam.script_unit(lease, [(WE, 0, 0.9), (GO, 0, 0.9), (DOT, 0, 0.9)])
+    await _feed(lease, seam.unit_samples(lease))
+    terminal = await _end(lease)
+
+    assert _shape(terminal) == (0, "we go", "terminal")
 
 
 # @spec ING-CORE-033, ING-EOU-006
@@ -1127,10 +1162,10 @@ async def test_a_forced_eou_pads_closes_and_counts_only_real_audio(seam):
     assert _shape(forced[-1]) == (0, "we go", "forced")
     assert forced[-1].processed_samples == unit + remainder
     assert [_shape(r) for r in empty] == [(1, "", "forced")]
-    assert [r.generation for r in after] == [2]
+    assert [_shape(r) for r in after] == [(2, " it", None)]
     assert after[-1].processed_samples == unit + remainder + later
     terminal = await _end(lease)
-    assert _shape(terminal) == (2, "it", "terminal")
+    assert _shape(terminal) == (2, " it", "terminal")
 
 
 # @spec ING-CORE-033, ING-EOU-006, ING-GRPC-022, ING-NIMWS-023

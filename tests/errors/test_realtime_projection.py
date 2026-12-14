@@ -97,6 +97,7 @@ async def test_unknown_locale_update_continues_with_the_old_locale(
     assert drv.close is None
     lease = _lease(fake_factory)
     assert "update_locale" not in lease.names()
+    await drv.send_audio(helpers.speech_bytes())
     await drv.finalize()
     outcome = await drv.outcome()
     assert outcome.close == 1000
@@ -336,6 +337,7 @@ async def _opened(client, plugin, fake_factory, helpers, **session):
     )
     lease = _lease(fake_factory)
     await client.append(helpers.speech_bytes())
+    await client.commit()  # transcription starts at the first commit
     await helpers.until(lambda: "feed" in lease.names())
     await client.settle()
     return lease
@@ -477,7 +479,9 @@ async def test_once_the_final_send_began_no_further_traffic_is_read(
     ws.block = False
     ws.unblocked.set()
     await client.outcome()
-    assert len(client.of_type(helpers.COMPLETED_EVENT)) == 1
+    # The terminal segment's own completed, then the cumulative one.
+    completed = client.of_type(helpers.COMPLETED_EVENT)
+    assert [e["is_last_result"] for e in completed] == [False, True]
     assert client.of_type("error") == []
     assert client.close_code == 1000
     # No feed returned a hypothesis, so any delta would be a closing delta

@@ -32,6 +32,7 @@ FACTORY_MEMBERS = frozenset(
         "supports_endpointing",
         "supports_word_time_offsets",
         "supports_punctuation_cleanup",
+        "supports_strip_punctuation",
         "supports_transcribe_file",
         "transcribe_file",
         "open",
@@ -44,6 +45,7 @@ OPTIONAL_FLAGS = frozenset(
         "supports_endpointing",
         "supports_word_time_offsets",
         "supports_punctuation_cleanup",
+        "supports_strip_punctuation",
         "supports_transcribe_file",
         "transcribe_file",
     }
@@ -137,6 +139,8 @@ def test_frontend_uses_only_the_structural_protocol_without_teardown():
         "endpointing",
         "word_time_offsets",
         "punctuation_cleanup",
+        "strip_punctuation",
+        "leading_space",
     ]
     for name, parameter in opener.parameters.items():
         if name != "self":
@@ -302,6 +306,7 @@ class TestOnlyProtocolMembers:
         await session.next()
         await session.update(first_update("de-DE"))
         await session.append(pcm16_bytes(pcm16_sine(0.5)))
+        await session.commit()
         await session.done_event()
         await session.wait_closed()
 

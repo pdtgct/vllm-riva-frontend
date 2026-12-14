@@ -1,0 +1,321 @@
+"""Realtime audio before the first ``commit``, and the transcript bound.
+
+Transcription starts at the first answered ``input_audio_buffer.commit``:
+until then the owner holds the decoded audio and the force offsets, and a
+session that ends before it sends no transcription event. The cumulative
+transcript the terminal ``completed`` carries is bounded.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+
+import numpy as np
+from support.app import drain_plugin
+from support.audio import float_from_pcm16, pcm16_bytes, pcm16_ramp
+from support.fake_session import FakeSessionFactory, Report, Return
+from support.realtime import (
+    COMPLETED,
+    DELTA,
+    RealtimeClient,
+    default_session,
+    error_code,
+)
+
+from .conftest import (
+    PRE_SUBMIT,
+    lease_names,
+    opens,
+    riva_options,
+    served_lease,
+    serving,
+    until,
+)
+
+AUDIO = b"\x00\x00" * 320  # 320 samples
+DONE = {"type": "input_audio_buffer.done"}
+COMMIT = {"type": "input_audio_buffer.commit"}
+CLEAR = {"type": "input_audio_buffer.clear"}
+COMMITTED = "input_audio_buffer.committed"
+CLEARED = "input_audio_buffer.cleared"
+
+
+def _append(data: bytes, **runtime_config: str) -> dict:
+    event = {
+        "type": "input_audio_buffer.append",
+        "audio": base64.b64encode(data).decode(),
+    }
+    if runtime_config:
+        event["runtime_config"] = runtime_config
+    return event
+
+
+def _factory(clock, **kwargs) -> FakeSessionFactory:
+    return FakeSessionFactory(
+        clock=clock,
+        supports_endpointing=True,
+        supports_strip_punctuation=True,
+        **kwargs,
+    )
+
+
+async def _client(served, session=None) -> RealtimeClient:
+    client = RealtimeClient(served.app, served.clock)
+    await client.open_session(session)
+    return client
+
+
+def _transcription_events(client: RealtimeClient) -> list[str]:
+    return [t for t in client.types() if t in (DELTA, COMPLETED)]
+
+
+# --------------------------------------------------------------- the hold
+
+
+# @spec ING-NIMWS-030, ING-NIMWS-005
+async def test_audio_is_held_until_the_first_commit_then_fed_in_order(clock):
+    count = 2 * PRE_SUBMIT + 7
+    samples = pcm16_ramp(count, start=-2000, step=1)
+    async with serving(clock=clock, factory=_factory(clock)) as served:
+        client = await _client(served)
+        lease = served_lease(served)
+        data = pcm16_bytes(samples)
+        await client.send(_append(data[:1000]))
+        await client.send(_append(data[1000:]))
+        await client.settle()
+        assert "feed" not in lease_names(served)
+        await client.send(COMMIT)
+        await client.until_type(COMMITTED)
+        await until(lambda: sum(lease.accepted) >= count, what="held audio")
+        assert all(n <= PRE_SUBMIT for n in lease.accepted), lease.accepted
+        np.testing.assert_array_equal(
+            lease.fed_samples, float_from_pcm16(samples)
+        )
+        # After the first commit an append is fed as it arrives.
+        await client.send(_append(AUDIO))
+        await until(lambda: sum(lease.accepted) >= count + 320, what="feed")
+        await client.send(DONE)
+        await client.assert_closes(1000)
+
+
+# @spec ING-NIMWS-005, ING-NIMWS-030
+async def test_a_commit_before_any_audio_is_not_answered(clock):
+    async with serving(clock=clock, factory=_factory(clock)) as served:
+        client = await _client(served)
+        await client.send(COMMIT)
+        await client.settle()
+        assert client.of_type(COMMITTED) == []
+        assert "feed" not in lease_names(served)
+        # The next append is still held: the unanswered commit started
+        # nothing.
+        await client.send(_append(AUDIO))
+        await client.settle()
+        assert "feed" not in lease_names(served)
+        await client.send(COMMIT)
+        await client.until_type(COMMITTED)
+        assert len(client.of_type(COMMITTED)) == 1
+        await client.send(DONE)
+        await client.assert_closes(1000)
+        assert lease_names(served)[0] == "feed"
+
+
+# @spec ING-NIMWS-030
+async def test_held_audio_past_the_bound_is_buffer_overflow(clock):
+    options = riva_options(realtime_precommit_max_samples=640)
+    async with serving(
+        clock=clock, factory=_factory(clock), options=options
+    ) as served:
+        client = await _client(served)
+        await client.send(_append(AUDIO))
+        await client.send(_append(AUDIO))  # exactly at the bound
+        await client.settle()
+        assert client.of_type("error") == []
+        await client.send(_append(b"\x00\x00"))  # one sample past it
+        await client.outcome()
+        assert error_code(client.terminal) == "buffer_overflow"
+        assert client.close_code == 1011
+        names = lease_names(served)
+        assert "feed" not in names
+        assert names[-2:] == ["abort", "release"]
+
+
+# @spec ING-NIMWS-030, ING-ERR-018
+async def test_held_audio_counts_as_first_audio_for_the_idle_bounds(clock):
+    async with serving(clock=clock, factory=_factory(clock)) as served:
+        client = await _client(served)
+        await client.send(_append(AUDIO))
+        await client.settle()
+        # Past the first-audio bound (10 s): the held audio counted.
+        await served.clock.advance(11)
+        await client.settle()
+        assert client.of_type("error") == []
+        assert not client.done
+        # Past the idle bound (45 s) since that audio: idle_timeout.
+        await served.clock.advance(35)
+        await client.outcome()
+        assert error_code(client.terminal) == "idle_timeout"
+        assert client.close_code == 1011
+
+
+# @spec ING-NIMWS-024, ING-NIMWS-030
+async def test_clear_before_the_commit_discards_held_audio_and_forces(clock):
+    samples = pcm16_ramp(320, start=500, step=2)
+    async with serving(clock=clock, factory=_factory(clock)) as served:
+        client = await _client(served)
+        lease = served_lease(served)
+        await client.send(_append(AUDIO, force_eou="true"))
+        await client.send(CLEAR)
+        await client.until_type(CLEARED)
+        await client.send(_append(pcm16_bytes(samples)))
+        await client.send(COMMIT)
+        await client.send(DONE)
+        await client.assert_closes(1000)
+        assert lease.forces == [False]
+        np.testing.assert_array_equal(
+            lease.fed_samples, float_from_pcm16(samples)
+        )
+
+
+# @spec ING-NIMWS-030, ING-NIMWS-023
+async def test_a_force_on_an_empty_held_append_marks_the_audio_before_it(
+    clock,
+):
+    async with serving(clock=clock, factory=_factory(clock)) as served:
+        client = await _client(served)
+        lease = served_lease(served)
+        await client.send(_append(AUDIO))
+        await client.send(_append(b"", force_eou="true"))
+        await client.send(_append(b"", force_eou="true"))  # coalesces
+        await client.send(_append(AUDIO))
+        await client.send(COMMIT)
+        await client.send(DONE)
+        await client.assert_closes(1000)
+        assert lease.forces == [True, False]
+        assert [piece.size for piece in lease.fed] == [320, 320]
+
+
+# ----------------------------------------------------- ending before commit
+
+
+# @spec ING-NIMWS-031, ING-LIFE-002
+async def test_done_before_any_commit_closes_1000_with_no_event(clock):
+    async with serving(clock=clock, factory=_factory(clock)) as served:
+        client = await _client(served)
+        await client.send(_append(AUDIO, force_eou="true"))
+        await client.send(DONE)
+        await client.assert_closes(1000)
+        assert _transcription_events(client) == []
+        assert client.of_type("error") == []
+        assert lease_names(served) == ["abort", "release"]
+
+
+# @spec ING-NIMWS-031
+async def test_done_with_nothing_held_closes_1000_with_no_event(clock):
+    async with serving(clock=clock, factory=_factory(clock)) as served:
+        client = await _client(served)
+        await client.send(DONE)
+        await client.assert_closes(1000)
+        assert _transcription_events(client) == []
+        assert lease_names(served) == ["abort", "release"]
+
+
+# @spec ING-NIMWS-031, ING-NIMWS-017
+async def test_shutdown_before_any_commit_closes_1001_with_no_event(clock):
+    options = riva_options(session_idle_timeout=59)
+    async with serving(
+        clock=clock, factory=_factory(clock), options=options
+    ) as served:
+        client = await _client(served)
+        await client.send(_append(AUDIO))
+        await client.settle()
+        drain = asyncio.create_task(
+            drain_plugin(served.plugin, served.state, 60.0)
+        )
+        await served.clock.advance(49.5)
+        await client.assert_closes(1001)
+        assert _transcription_events(client) == []
+        assert client.of_type("error") == []
+        assert lease_names(served) == ["abort", "release"]
+        await served.clock.advance(10)
+        await asyncio.wait_for(drain, 5.0)
+
+
+# ------------------------------------------------------ the transcript bound
+
+
+# @spec ING-NIMWS-032
+async def test_a_transcript_past_its_bound_is_buffer_overflow(clock):
+    options = riva_options(realtime_transcript_max_bytes=8)
+    factory = _factory(clock, final_text="")
+    async with serving(clock=clock, factory=factory, options=options) as served:
+        client = await _client(served)
+        lease = served_lease(served)
+        lease.script(
+            "feed",
+            Return(
+                [
+                    Report(0, "we go.", "model", 320),  # 6 bytes: within
+                    Report(1, " now.", "model", 640),  # 11 in all: past
+                ]
+            ),
+        )
+        await client.send(_append(AUDIO))
+        await client.send(COMMIT)
+        await client.outcome()
+        completed = client.of_type(COMPLETED)
+        assert [c["transcript"] for c in completed] == ["we go."]
+        assert error_code(client.terminal) == "buffer_overflow"
+        assert client.close_code == 1011
+
+
+# @spec ING-NIMWS-032
+async def test_the_transcript_bound_counts_utf8_bytes(clock):
+    options = riva_options(realtime_transcript_max_bytes=4)
+    factory = _factory(clock, final_text="")
+    async with serving(clock=clock, factory=factory, options=options) as served:
+        client = await _client(served)
+        lease = served_lease(served)
+        # Two characters, four UTF-8 bytes: at the bound.
+        lease.script("feed", Return([Report(0, "éé", "model", 320)]))
+        await client.send(_append(AUDIO))
+        await client.send(COMMIT)
+        await client.send(DONE)
+        await client.assert_closes(1000)
+        completed = client.of_type(COMPLETED)
+        assert [(c["transcript"], c["is_last_result"]) for c in completed] == [
+            ("éé", False),
+            ("éé", True),
+        ]
+
+
+# ------------------------------------------------------------ punctuation
+
+
+# @spec ING-EOU-009, ING-NIMWS-022
+async def test_automatic_punctuation_is_honoured_and_echoed(clock):
+    async with serving(clock=clock, factory=_factory(clock)) as served:
+        session = default_session()
+        session["recognition_config"]["enable_automatic_punctuation"] = True
+        client = await _client(served, session)
+        updated = client.of_type("transcription_session.updated")[0]
+        recognition = updated["session"]["recognition_config"]
+        assert recognition["enable_automatic_punctuation"] is True
+        assert "strip_punctuation" not in opens(served)[0]
+        assert "leading_space" not in opens(served)[0]
+
+
+# @spec ING-EOU-009
+async def test_without_automatic_punctuation_the_text_is_stripped(clock):
+    async with serving(clock=clock, factory=_factory(clock)) as served:
+        client = await _client(served)
+        assert opens(served)[0]["strip_punctuation"] is True
+        assert "leading_space" not in opens(served)[0]
+        lease = served_lease(served)
+        lease.script_unit([("▁We", 0, 0.9), ("▁go", 0, 0.9), (".", 0, 0.9)])
+        await client.send(_append(b"\x00\x00" * 1600))
+        await client.send(COMMIT)
+        await client.send(DONE)
+        await client.assert_closes(1000)
+        completed = client.of_type(COMPLETED)
+        assert completed[-1]["transcript"] == "we go"

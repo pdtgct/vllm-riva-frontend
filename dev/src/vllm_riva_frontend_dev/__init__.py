@@ -169,7 +169,6 @@ class Report:
     text: str
     reason: str | None
     processed_samples: int
-    joins_previous: bool = False
     words: tuple[Word, ...] | None = None
 
 

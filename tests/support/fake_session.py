@@ -224,10 +224,14 @@ class Unit:
     misaligned: bool = False
 
 
-def decode(pieces: Iterable[str]) -> str:
-    """The text of pieces: ``▁`` is a space; the leading one is dropped."""
+def decode(pieces: Iterable[str], *, leading: bool = False) -> str:
+    """The text of pieces: ``▁`` is a space; the leading one is dropped.
+
+    With ``leading`` the leading space is kept, as the session keeps it on
+    every report after the stream's first final with text.
+    """
     text = "".join(pieces).replace(MARK, " ")
-    return text[1:] if text.startswith(" ") else text
+    return text if leading or not text.startswith(" ") else text[1:]
 
 
 def group_words(labels: list[Label]) -> tuple[Word, ...]:
@@ -338,6 +342,8 @@ class FakeLease:
         self._origin = 0
         self._segment: list[Label] = []
         self._sent_text = ""
+        #: Whether the stream has closed a segment with text (leading space).
+        self._spoken = False
         self.strict = strict
         self.state = "open"
         self.failure_reason: str | None = None
@@ -699,31 +705,44 @@ class FakeLease:
         self._segment.extend(kept)
         self._origin += frames
         self.processed += real
-        text = decode(piece for piece, *_ in self._segment)
+        text = self._text()
         if unit.eou and not padded and not tail and text.strip():
             return [self._close("model")]
-        if text == self._sent_text:
+        if not text.strip():
             return []
+        # A report per unit once the segment has text, changed or not.
         self._sent_text = text
         return [self._report(None)]
 
+    def _text(self) -> str:
+        """The open segment's text by the session's rules.
+
+        Every report after the stream's first final with text keeps the
+        leading space; ``strip_punctuation`` removes punctuation pieces and
+        lowercases.
+        """
+        pieces = [piece for piece, *_ in self._segment]
+        if self.options.get("strip_punctuation"):
+            pieces = [p.lower() for p in pieces if p not in PUNCTUATION]
+        return decode(pieces, leading=self._spoken)
+
     def _report(self, reason: str | None) -> Report:
-        text = decode(piece for piece, *_ in self._segment)
+        text = self._text()
         words = None
         if reason is not None and self.options.get("word_time_offsets"):
             words = group_words(self._segment)
-        first = self._segment[0][0] if self._segment else MARK
         return Report(
             generation=self.generation_index,
             text=text,
             reason=reason,
             processed_samples=self.processed,
-            joins_previous=not first.startswith(MARK),
             words=words,
         )
 
     def _close(self, reason: str) -> Report:
         report = self._report(reason)
+        if report.text.strip():
+            self._spoken = True
         self._segment = []
         self._sent_text = ""
         self.generation_index += 1
@@ -881,6 +900,7 @@ class FakeSessionFactory:
         supports_endpointing: bool = False,
         supports_word_time_offsets: bool = False,
         supports_punctuation_cleanup: bool = False,
+        supports_strip_punctuation: bool = False,
     ) -> None:
         self.clock = clock if clock is not None else RealClock()
         self.locales: frozenset[str] = frozenset(locales)
@@ -892,6 +912,7 @@ class FakeSessionFactory:
         self.supports_endpointing = supports_endpointing
         self.supports_word_time_offsets = supports_word_time_offsets
         self.supports_punctuation_cleanup = supports_punctuation_cleanup
+        self.supports_strip_punctuation = supports_strip_punctuation
         #: When set, the next ``open`` holds its generation task before its
         #: first engine step until the scripted wait of ``open`` ends, so a
         #: cancelled ``open`` finds a task that never started.
@@ -1003,6 +1024,7 @@ class FakeSessionFactory:
             "endpointing": self.supports_endpointing,
             "word_time_offsets": self.supports_word_time_offsets,
             "punctuation_cleanup": self.supports_punctuation_cleanup,
+            "strip_punctuation": self.supports_strip_punctuation,
         }
         for name in options:
             if not accepted.get(name, False):

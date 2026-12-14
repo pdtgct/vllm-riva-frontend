@@ -197,8 +197,13 @@ def call_options(
     """The ``transcribe_file`` keywords: ``open``'s, by the same rules."""
     return {
         "locale": locale,
+        # ``transcribe_file`` takes no strip option: punctuation follows
+        # the checkpoint on files.
         **open_options(
-            factory, endpointing=None, word_time_offsets=word_time_offsets
+            factory,
+            endpointing=None,
+            word_time_offsets=word_time_offsets,
+            automatic_punctuation=True,
         ),
     }
 

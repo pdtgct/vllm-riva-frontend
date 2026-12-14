@@ -77,16 +77,17 @@ class SegmentReport(Protocol):
 
     ``reason`` is ``None`` while the segment is open and ``"model"``,
     ``"forced"`` or ``"terminal"`` once it is closed; ``text`` is the
-    segment's own text, not the stream's; ``processed_samples`` counts the
-    real 16 kHz samples of every completed unit; ``words`` is set on closed
-    reports only, when the stream asked for word times.
+    segment's own text, not the stream's (every final after the stream's
+    first keeps its leading space, so the finals concatenate into the
+    stream's transcript); ``processed_samples`` counts the real 16 kHz
+    samples of every completed unit; ``words`` is set on closed reports
+    only, when the stream asked for word times.
     """
 
     generation: int
     text: str
     reason: str | None
     processed_samples: int
-    joins_previous: bool
     words: tuple[WordTiming, ...] | None
 
 
@@ -142,12 +143,12 @@ class SessionFactory(Protocol):
     """What the frontend uses of the model plugin's session factory.
 
     A factory may also declare ``supports_endpointing``,
-    ``supports_word_time_offsets`` and ``supports_punctuation_cleanup``,
-    which say which ``open`` options it takes. They are not protocol members,
-    because a factory may omit them: the frontend reads them only through
-    ``supports``, which takes an absent flag as false, and passes an option
-    only when its flag is true, so it never passes an option a factory
-    lacks.
+    ``supports_word_time_offsets``, ``supports_punctuation_cleanup`` and
+    ``supports_strip_punctuation``, which say which ``open`` options it
+    takes. They are not protocol members, because a factory may omit them:
+    the frontend reads them only through ``supports``, which takes an absent
+    flag as false, and passes an option only when its flag is true, so it
+    never passes an option a factory lacks.
 
     A factory that declares ``supports_transcribe_file`` also offers
     ``async transcribe_file(samples, *, locale, endpointing=None,
@@ -170,8 +171,14 @@ class SessionFactory(Protocol):
         endpointing: EndpointingOptions | None = None,
         word_time_offsets: bool = False,
         punctuation_cleanup: bool = False,
+        strip_punctuation: bool = False,
+        leading_space: bool = True,
     ) -> SessionLease:
-        """Open one lease; may raise a refusal or a failure."""
+        """Open one lease; may raise a refusal or a failure.
+
+        The frontend never passes ``leading_space``: every final after the
+        stream's first keeps its leading space.
+        """
 
     async def drain(self, deadline: float) -> list[BaseException]:
         """Await orphan cleanup until ``deadline``; return faults once."""
@@ -808,6 +815,27 @@ class StreamOwner:
         """
         return await self._guarded(self._finalize())
 
+    # @spec ING-NIMWS-031
+    async def end_unflushed(self) -> None:
+        """End a stream that fed no audio, with no ``flush`` and no final.
+
+        The open lease takes ``abort`` then ``release`` under the cleanup
+        bound, as any lease that was never flushed does, with no cause
+        selected, so no final-tail unit runs. A cause selected before or
+        meanwhile is raised as ``FrontendError``, as ``finalize`` raises it.
+        """
+        await self._guarded(self._end_unflushed())
+
+    # @spec ING-NIMWS-030
+    def audio_held(self) -> None:
+        """Count audio the surface holds unfed as accepted audio.
+
+        A Realtime connection holds its audio until its first ``commit``;
+        the held audio ends the first-audio bound and restarts the idle
+        bound as audio handed to ``feed`` would.
+        """
+        self._audio_accepted()
+
     # @spec ING-LIFE-026, ING-LIFE-035, ING-LIFE-036, ING-LIFE-038
     # @spec ING-ERR-014, ING-LIFE-064
     async def fail(self, cause: Cause) -> None:
@@ -981,6 +1009,16 @@ class StreamOwner:
             raise self._error()
         self._transcript = report
         return report
+
+    async def _end_unflushed(self) -> None:
+        await self._check_live()
+        if self._lease is None:
+            raise RuntimeError("the stream has no open lease")
+        if self._finalization is None:
+            self._begin_finalization()
+        await self._join_cleanup()
+        if self._cause is not None:
+            raise self._error()
 
     async def _receive(self, awaitable: Awaitable[T]) -> T:
         if self._cause is not None:

@@ -81,7 +81,21 @@ ACCEPTED: dict[str, list[dict[str, Any]]] = {
         {"diarization_config": rasr.SpeakerDiarizationConfig()}
     ],
     "custom_configuration": [{"custom_configuration": {}}],
-    "endpointing_config": [{"endpointing_config": _endpointing()}],
+    # Only stop_history reaches the session; the other fields are accepted
+    # and ignored, even by a factory without endpointing.
+    "endpointing_config": [
+        {"endpointing_config": _endpointing()},
+        *(
+            {"endpointing_config": _endpointing(**{name: value})}
+            for name, value in (
+                ("start_history", 100),
+                ("start_threshold", 0.5),
+                ("stop_threshold", 0.25),
+                ("stop_history_eou", 300),
+                ("stop_threshold_eou", 0.75),
+            )
+        ),
+    ],
 }
 
 #: (field, configuration, status, catalog code); the field is named
@@ -170,22 +184,13 @@ REJECTED: list[tuple[str, dict[str, Any], grpc.StatusCode, str]] = [
         INVALID,
         "invalid_config_field",
     ),
-    *[
-        (
-            "endpointing_config",
-            {"endpointing_config": _endpointing(**{name: value})},
-            UNIMPLEMENTED,
-            "unsupported_capability",
-        )
-        for name, value in (
-            ("start_history", 100),
-            ("start_threshold", 0.5),
-            ("stop_history", 200),
-            ("stop_threshold", 0.25),
-            ("stop_history_eou", 300),
-            ("stop_threshold_eou", 0.75),
-        )
-    ],
+    # The served factory has no endpointing: a stop_history is refused.
+    (
+        "endpointing_config",
+        {"endpointing_config": _endpointing(stop_history=200)},
+        UNIMPLEMENTED,
+        "unsupported_capability",
+    ),
 ]
 
 

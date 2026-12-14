@@ -799,6 +799,8 @@ The set is deliberately the set of options with an operator-visible effect; prot
 | `max_session_duration` | off | cap on a streaming session from `open`; no limit unless set |
 | `ws_receive_max_bytes` | 16,777,216 | one received WebSocket message; at least `ws_event_envelope_max_bytes` |
 | `ws_event_envelope_max_bytes` | 8,388,608 | one JSON event before decode |
+| `realtime_precommit_max_samples` | 480,000 | 16 kHz samples a Realtime connection holds before its first `commit` (30 s) |
+| `realtime_transcript_max_bytes` | 1,048,576 | UTF-8 bytes of a Realtime connection's cumulative transcript |
 | `http_multipart_envelope_max_bytes` | 33,816,576 | whole file-route body; at least core's upload limit plus 262,144 bytes of framing |
 | `http_content_type_max_bytes` | 4,096 | `Content-Type` value |
 | `http_multipart_boundary_max_bytes` | 200 | boundary token |

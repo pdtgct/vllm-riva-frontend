@@ -38,6 +38,8 @@ from .conftest import opens, riva_options, served_lease, serving, until
 AUDIO = b"\x00\x00" * 320  # 320 samples
 UNIT = b"\x00\x00" * UNIT_SAMPLES
 DONE = {"type": "input_audio_buffer.done"}
+COMMIT = {"type": "input_audio_buffer.commit"}
+COMMITTED = "input_audio_buffer.committed"
 ERROR = "error"
 
 
@@ -49,6 +51,7 @@ async def finals(clock):
         supports_endpointing=True,
         supports_word_time_offsets=True,
         supports_punctuation_cleanup=True,
+        supports_strip_punctuation=True,
     )
     async with serving(clock=clock, factory=factory) as result:
         yield result
@@ -70,13 +73,20 @@ async def _client(served, session=None) -> RealtimeClient:
     return client
 
 
+async def _started(client: RealtimeClient) -> None:
+    """Commit one append, so later appends are fed as they arrive."""
+    await client.send(_append(AUDIO))
+    await client.send(COMMIT)
+    await client.until_type(COMMITTED)
+
+
 def _words(**recognition) -> dict:
     session = default_session()
     session["recognition_config"].update(recognition)
     return session
 
 
-# @spec ING-NIMWS-022, ING-EOU-007
+# @spec ING-NIMWS-022, ING-EOU-007, ING-EOU-008, ING-EOU-009
 async def test_the_first_update_opens_with_the_session_options(finals):
     session = _words(enable_word_time_offsets=True)
     session["endpointing_config"] = {
@@ -93,11 +103,12 @@ async def test_the_first_update_opens_with_the_session_options(finals):
     assert opens(finals) == [
         {
             "locale": "en-US",
-            "endpointing": EndpointingOptions(
-                stop_history_ms=800, stop_threshold=0.98
-            ),
+            # Only stop_history reaches the session.
+            "endpointing": EndpointingOptions(stop_history_ms=800),
             "word_time_offsets": True,
             "punctuation_cleanup": True,
+            # enable_automatic_punctuation is false in the session.
+            "strip_punctuation": True,
         }
     ]
     # A later change of the end-of-utterance options is refused.
@@ -109,10 +120,8 @@ async def test_the_first_update_opens_with_the_session_options(finals):
     assert error_fields(event) == ["endpointing_config"]
 
 
-# @spec ING-NIMWS-022
-async def test_unsupported_endpointing_values_leave_the_session_unconfigured(
-    finals,
-):
+# @spec ING-NIMWS-022, ING-EOU-008
+async def test_endpointing_fields_other_than_stop_history_are_ignored(finals):
     client = RealtimeClient(finals.app, finals.clock)
     assert await client.connect()
     await client.next()
@@ -120,17 +129,11 @@ async def test_unsupported_endpointing_values_leave_the_session_unconfigured(
     session["endpointing_config"] = {
         "stop_threshold": 0.5,
         "stop_history_eou": 1,
+        "start_history": -3,
     }
     await client.update(session)
-    first, second = await client.next(), await client.next()
-    assert {error_fields(first)[0], error_fields(second)[0]} == {
-        "stop_threshold",
-        "stop_history_eou",
-    }
-    assert {error_code(first), error_code(second)} == {"unsupported_capability"}
-    assert opens(finals) == []
-    await client.update(default_session())
     assert (await client.next())["type"] == "transcription_session.updated"
+    assert "endpointing" not in opens(finals)[0]
 
 
 # @spec ING-NIMWS-022, ING-EOU-008
@@ -157,19 +160,19 @@ async def test_an_overflowing_stop_history_is_a_field_rejection(
     assert (await client.next())["type"] == "transcription_session.updated"
 
 
-# @spec ING-NIMWS-022, ING-ERR-063
+# @spec ING-NIMWS-022, ING-ERR-063, ING-EOU-008
 async def test_an_endpointing_refusal_of_open_can_be_corrected(finals):
-    error = refused("endpointing", "not a whole frame count")
+    error = refused("endpointing", "stop_history is above 64 frames")
     error.field = "stop_history"
     finals.factory.script("open", Raise(error))
     client = RealtimeClient(finals.app, finals.clock)
     assert await client.connect()
     await client.next()
     session = default_session()
-    session["endpointing_config"] = {"stop_history": 100}
+    session["endpointing_config"] = {"stop_history": 5160}
     await client.update(session)
     event = await client.next()
-    assert error_code(event) == "invalid_config_field"
+    assert error_code(event) == "unsupported_capability"
     assert error_fields(event) == ["stop_history"]
     session["endpointing_config"] = {"stop_history": 160}
     await client.update(session)
@@ -186,25 +189,33 @@ async def test_each_segment_is_one_item_with_deltas_then_one_completed(finals):
             [
                 Report(0, "we go", None, 0),
                 Report(0, "we go.", "model", 5120),
-                Report(1, "it", None, 5120),
+                Report(1, " it", None, 5120),
             ]
         ),
     )
-    lease.script("flush", Return(Report(1, "it is", "terminal", 6400)))
+    lease.script("flush", Return(Report(1, " it is", "terminal", 6400)))
     await client.send(_append(AUDIO))
+    await client.send(COMMIT)
     await client.send(DONE)
     events = await client.outcome()
 
     assert client.close_code == 1000
     kinds = [e["type"] for e in events if e["type"] in (DELTA, COMPLETED)]
-    assert kinds == [DELTA, COMPLETED, DELTA, COMPLETED]
+    assert kinds == [DELTA, COMPLETED, DELTA, COMPLETED, COMPLETED]
     deltas = client.of_type(DELTA)
     completed = client.of_type(COMPLETED)
-    assert [d["delta"] for d in deltas] == ["we go", "it"]
-    assert [c["transcript"] for c in completed] == ["we go.", "it is"]
-    assert [c["is_last_result"] for c in completed] == [False, True]
+    assert [d["delta"] for d in deltas] == ["we go", " it"]
+    # Each segment's own completed, then the cumulative transcript: the
+    # session's leading space makes the finals concatenate.
+    assert [c["transcript"] for c in completed] == [
+        "we go.",
+        " it is",
+        "we go. it is",
+    ]
+    assert [c["is_last_result"] for c in completed] == [False, False, True]
     assert [c["usage"] for c in completed] == [
         {"type": "duration", "seconds": 5120 / 16000},
+        {"type": "duration", "seconds": 6400 / 16000},
         {"type": "duration", "seconds": 6400 / 16000},
     ]
     assert deltas[0]["item_id"] == completed[0]["item_id"]
@@ -214,18 +225,19 @@ async def test_each_segment_is_one_item_with_deltas_then_one_completed(finals):
 
 
 # @spec ING-NIMWS-023, ING-LIFE-002
-async def test_the_last_result_is_sent_even_when_empty(finals):
+async def test_the_last_result_is_cumulative_after_an_empty_segment(finals):
     client = await _client(finals)
     lease = served_lease(finals)
     lease.script("feed", Return([Report(0, "hi.", "model", 5120)]))
     lease.script("flush", Return(Report(1, "", "terminal", 5120)))
     await client.send(_append(AUDIO))
+    await client.send(COMMIT)
     await client.send(DONE)
     await client.outcome()
     completed = client.of_type(COMPLETED)
     assert [(c["transcript"], c["is_last_result"]) for c in completed] == [
         ("hi.", False),
-        ("", True),
+        ("hi.", True),
     ]
 
 
@@ -239,6 +251,7 @@ async def test_completed_events_carry_words_info_when_asked(finals):
     )
     lease.script("flush", Return(Report(1, "", "terminal", 5120, words=())))
     await client.send(_append(AUDIO))
+    await client.send(COMMIT)
     await client.send(DONE)
     await client.outcome()
     first, last = client.of_type(COMPLETED)
@@ -274,12 +287,14 @@ async def test_force_eou_on_append_forces_a_feed_after_its_audio(finals):
     await client.until_type(COMPLETED)
     await client.send(DONE)
     await client.outcome()
-    assert lease.forces[-1] is True
-    assert lease.fed[-1].size == 0  # the forced feed (16 kHz: no lookahead)
+    # Held before the commit: the force rides on the last slice of the
+    # held audio, which ends where the forced message ended.
+    assert lease.forces[-1] is True and not any(lease.forces[:-1])
+    assert sum(piece.size for piece in lease.fed) == UNIT_SAMPLES - 320
     completed = client.of_type(COMPLETED)
     assert [(c["transcript"], c["is_last_result"]) for c in completed] == [
         ("we", False),
-        ("", True),
+        ("we", True),
     ]
     assert completed[0]["usage"]["seconds"] == pytest.approx(
         (UNIT_SAMPLES - 320) / 16000
@@ -298,6 +313,7 @@ async def test_another_runtime_config_is_an_error_and_feeds_nothing(finals):
     assert error_fields(event) == ["runtime_config"]
     assert lease.fed == []
     await client.send(_append(AUDIO))
+    await client.send(COMMIT)
     await client.send(DONE)
     await client.outcome()
     assert client.close_code == 1000
@@ -326,8 +342,9 @@ async def test_finals_the_tail_closes_precede_the_last_result(finals):
         Return([Report(0, "we", None, 0)]),
         Return([Report(0, "we go", "model", 320), Report(1, "i", None, 320)]),
     )
-    lease.script("flush", Return(Report(1, "it", "terminal", 340)))
+    lease.script("flush", Return(Report(1, " it", "terminal", 340)))
     await client.send(_append(b"\x01\x00" * 160))
+    await client.send(COMMIT)
     await client.send(DONE)
     await client.outcome()
 
@@ -336,7 +353,8 @@ async def test_finals_the_tail_closes_precede_the_last_result(finals):
     completed = client.of_type(COMPLETED)
     assert [(c["transcript"], c["is_last_result"]) for c in completed] == [
         ("we go", False),
-        ("it", True),
+        (" it", False),
+        ("we go it", True),
     ]
     assert completed[0]["item_id"] != completed[1]["item_id"]
 
@@ -353,26 +371,57 @@ async def test_an_empty_forced_report_keeps_the_item(finals):
     lease.script("flush", Return(Report(1, "it", "terminal", 640)))
     await client.send(_append(AUDIO, force_eou="true"))
     await client.send(_append(AUDIO))
+    await client.send(COMMIT)
     await client.send(DONE)
     await client.outcome()
 
     completed = client.of_type(COMPLETED)
     assert [(c["transcript"], c["is_last_result"]) for c in completed] == [
-        ("it", True)
+        ("it", False),
+        ("it", True),
     ]
-    items = {e["item_id"] for e in (*client.of_type(DELTA), *completed)}
+    # The empty forced segment sends nothing and opens no item.
+    items = {e["item_id"] for e in (*client.of_type(DELTA), completed[0])}
     assert len(items) == 1
 
 
-# @spec ING-NIMWS-023
+# @spec ING-NIMWS-023, ING-NIMWS-030
 async def test_two_forced_appends_in_a_row_each_force(finals):
     client = await _client(finals)
     lease = served_lease(finals)
     await client.send(_append(AUDIO, force_eou="true"))
     await client.send(_append(AUDIO, force_eou="true"))
+    await client.send(COMMIT)
     await client.send(DONE)
     await client.outcome()
-    assert lease.forces == [False, True, False, True]
+    # Held: each force rides on the slice that ends its message.
+    assert lease.forces == [True, True]
+    assert [piece.size for piece in lease.fed] == [320, 320]
+
+
+# @spec ING-NIMWS-023
+async def test_after_the_commit_a_force_is_a_feed_of_its_own(finals):
+    client = await _client(finals)
+    lease = served_lease(finals)
+    await _started(client)
+    await client.send(_append(AUDIO, force_eou="true"))
+    await client.send(_append(AUDIO, force_eou="true"))
+    await client.send(DONE)
+    await client.outcome()
+    assert lease.forces == [False, False, True, False, True]
+    assert [piece.size for piece in lease.fed] == [320, 320, 0, 320, 0]
+
+
+# @spec ING-NIMWS-023
+async def test_force_eou_false_is_no_force(finals):
+    client = await _client(finals)
+    lease = served_lease(finals)
+    await _started(client)
+    await client.send(_append(AUDIO, force_eou="false"))
+    await client.send(DONE)
+    await client.outcome()
+    assert client.of_type(ERROR) == []
+    assert lease.forces == [False, False]
 
 
 # @spec ING-NIMWS-023
@@ -382,6 +431,7 @@ async def test_force_eou_without_endpointing_is_not_passed(clock):
         client = await _client(served)
         lease = served_lease(served)
         await client.send(_append(AUDIO, force_eou="true"))
+        await client.send(COMMIT)
         await client.send(DONE)
         await client.outcome()
         assert lease.forces == [False]
@@ -407,8 +457,9 @@ async def test_shutdown_finalization_after_segment_finals(clock):
         client = await _client(served)
         lease = served_lease(served)
         lease.script("feed", Return([Report(0, "we go.", "model", 320)]))
-        lease.script("flush", Return(Report(1, "it", "terminal", 640)))
+        lease.script("flush", Return(Report(1, " it", "terminal", 640)))
         await client.send(_append(AUDIO))
+        await client.send(COMMIT)
         await until(lambda: lease.accepted, what="feed")
         drain = asyncio.create_task(
             drain_plugin(served.plugin, served.state, 60.0)
@@ -418,7 +469,8 @@ async def test_shutdown_finalization_after_segment_finals(clock):
         completed = [e for e in before if e["type"] == COMPLETED]
         assert [(c["transcript"], c["is_last_result"]) for c in completed] == [
             ("we go.", False),
-            ("it", True),
+            (" it", False),
+            ("we go. it", True),
         ]
         assert before[-1] is completed[-1]
         await served.clock.advance(10)
@@ -433,7 +485,11 @@ async def test_force_eou_at_8_khz_feeds_the_resampler_lookahead(finals):
     lease = served_lease(finals)
     await client.send(_append(b"\x01\x00" * 160, force_eou="true"))
     await client.send(_append(b"\x01\x00" * 160))
+    await client.send(COMMIT)
     await client.send(DONE)
     await client.outcome()
-    assert lease.forces[:3] == [False, True, False]
-    assert [piece.size for piece in lease.fed[:3]] == [300, 20, 300]
+    # Held before the commit: the force rides on the slice that ends the
+    # forced message, whose resampler lookahead is flushed into it, so the
+    # forced segment holds all 320 samples the message resamples to.
+    assert lease.forces == [True, False, False]
+    assert [piece.size for piece in lease.fed] == [320, 300, 20]

@@ -26,17 +26,6 @@ ENDPOINTING_FIELDS: Mapping[str, str] = {
     field: option for option, field in errors.ENDPOINTING_OPTION_FIELDS.items()
 }
 
-#: Fields accepted only at the documented build default, with that default.
-_DEFAULT_ONLY: Mapping[str, float] = {
-    "stop_threshold": 0.98,
-    "start_history": 300,
-    "start_threshold": 0.2,
-}
-#: Fields refused whenever non-zero: the second pass is not served.
-_SECOND_PASS = ("stop_history_eou", "stop_threshold_eou")
-
-#: The proto carries thresholds as 32-bit floats.
-_FLOAT32_TOLERANCE = 1e-6
 #: The proto carries ``stop_history`` as an ``int32``.
 _INT32_MAX = 2**31 - 1
 
@@ -45,7 +34,7 @@ def _as_float(value: Any) -> float | None:
     """``value`` as a finite float, or ``None`` (too large, NaN, infinite)."""
     try:
         number = float(value)
-    except OverflowError:
+    except (OverflowError, TypeError, ValueError):
         return None
     return number if math.isfinite(number) else None
 
@@ -64,98 +53,59 @@ def resolve_endpointing(
         "end-of-utterance endpointing is not supported for this model"
     ),
 ) -> tuple[EndpointingOptions | None, list[errors.FrontendError]]:
-    """The options of one ``endpointing_config``, or its field rejections.
+    """The options of one ``endpointing_config``, or its field rejection.
 
-    ``values`` maps each set field to its number; zero is absent. All six
-    absent is the server default (``None``). A factory without endpointing
-    refuses any set field as ``unsupported_capability`` naming ``section``.
-    ``stop_history`` is accepted when a positive whole number of
-    milliseconds within the protocol's ``int32`` range (the session refuses
-    one that is not a whole number of frames); the thresholds and
-    ``start_history`` only at their documented build defaults; the two
-    second-pass fields only at zero.
+    ``values`` maps each set field to its number. Only ``stop_history``
+    acts: zero or absent is the server default (``None``), whatever the
+    other five fields hold; a positive whole number of milliseconds within
+    the protocol's ``int32`` range becomes ``stop_history_ms``; any other
+    value is ``invalid_config_field``. The session rounds it to whole
+    frames and refuses one past its window's capacity. ``stop_threshold``,
+    ``start_history``, ``start_threshold`` and the two ``*_eou`` fields are
+    accepted and ignored, whatever their value. A factory without
+    endpointing refuses a positive ``stop_history`` as
+    ``unsupported_capability`` naming ``section``.
     """
-    present = {
-        name: value
-        for name in ENDPOINTING_FIELDS
-        if (value := values.get(name)) is not None and value != 0
-    }
-    if not present:
+    stop = values.get("stop_history")
+    if stop is None or (_as_float(stop) == 0):
         return None, []
-    if not supported:
-        return None, [
-            _rejection(
-                "unsupported_capability",
-                section,
-                unsupported,
-            )
-        ]
-    found: list[errors.FrontendError] = []
-    for name in _SECOND_PASS:
-        if name in present:
-            found.append(
-                _rejection(
-                    "unsupported_capability",
-                    name,
-                    "a second end-of-utterance pass is not supported "
-                    "for this model",
-                )
-            )
-    for name, default in _DEFAULT_ONLY.items():
-        number = _as_float(present.get(name, default))
-        if name in present and (
-            number is None
-            or not math.isclose(number, default, rel_tol=_FLOAT32_TOLERANCE)
-        ):
-            found.append(
-                _rejection(
-                    "unsupported_capability",
-                    name,
-                    f"only the default {default:g} is supported for this model",
-                )
-            )
-    stop = present.get("stop_history")
-    stop_number = None if stop is None else _as_float(stop)
-    if stop is not None and (
-        stop_number is None
-        or not 0 < stop_number <= _INT32_MAX
-        or stop_number != int(stop_number)
+    number = _as_float(stop)
+    if (
+        number is None
+        or isinstance(stop, bool)
+        or not 0 < number <= _INT32_MAX
+        or number != int(number)
     ):
-        found.append(
+        return None, [
             _rejection(
                 "invalid_config_field",
                 "stop_history",
                 "must be a positive whole number of milliseconds within int32",
             )
-        )
-    if found:
-        return None, found
-    # A default-only field carries its documented value, not the proto's
-    # 32-bit rounding of it.
-    options = {
-        ENDPOINTING_FIELDS[name]: _DEFAULT_ONLY.get(name, value)
-        for name, value in present.items()
-    }
-    if "stop_history" in present:
-        options["stop_history_ms"] = int(present["stop_history"])
-    if "start_history" in present:
-        options["start_history_ms"] = int(_DEFAULT_ONLY["start_history"])
-    return EndpointingOptions(**options), []
+        ]
+    if not supported:
+        return None, [
+            _rejection("unsupported_capability", section, unsupported)
+        ]
+    return EndpointingOptions(stop_history_ms=int(number)), []
 
 
-# @spec ING-EOU-007, ING-GRPC-022, ING-NIMWS-022
+# @spec ING-EOU-007, ING-EOU-009, ING-GRPC-022, ING-NIMWS-022
 def open_options(
     factory: Any,
     *,
     endpointing: EndpointingOptions | None,
     word_time_offsets: bool,
+    automatic_punctuation: bool,
 ) -> dict[str, Any]:
     """The ``open`` keywords beyond ``locale`` for one stream.
 
     An option is passed only when the factory declares it, so a factory
     without the flags is opened with ``locale`` alone. ``punctuation_cleanup``
     is the frontend's own choice, true wherever the factory supports it: no
-    client field selects it.
+    client field selects it. ``strip_punctuation`` is the inverse of the
+    client's ``enable_automatic_punctuation``. ``leading_space`` is never
+    passed, so the session keeps its default, ``True``.
     """
     options: dict[str, Any] = {}
     if endpointing is not None and supports(factory, "endpointing"):
@@ -164,6 +114,8 @@ def open_options(
         options["word_time_offsets"] = True
     if supports(factory, "punctuation_cleanup"):
         options["punctuation_cleanup"] = True
+    if not automatic_punctuation and supports(factory, "strip_punctuation"):
+        options["strip_punctuation"] = True
     return options
 
 
@@ -173,8 +125,9 @@ def force_eou(
 ) -> tuple[bool, list[errors.FrontendError]]:
     """Whether a ``runtime_config`` forces an end-of-utterance.
 
-    The one accepted key is ``force_eou`` with the value ``"true"``; any
-    other key or value is ``invalid_config_field`` naming ``field_name``.
+    The one accepted key is ``force_eou``: ``"true"`` forces, ``"false"``
+    forces nothing; any other key or value is ``invalid_config_field``
+    naming ``field_name``.
     """
     found = [
         _rejection(
@@ -186,15 +139,15 @@ def force_eou(
         if key != "force_eou"
     ]
     value = runtime_config.get("force_eou")
-    if "force_eou" in runtime_config and value != "true":
+    if "force_eou" in runtime_config and value not in ("true", "false"):
         found.append(
             _rejection(
                 "invalid_config_field",
                 field_name,
-                'force_eou accepts only "true"',
+                'force_eou accepts only "true" or "false"',
             )
         )
-    return ("force_eou" in runtime_config and not found), found
+    return (value == "true" and not found), found
 
 
 # --------------------------------------------------------------- projection
@@ -202,14 +155,17 @@ def force_eou(
 
 @dataclass(frozen=True)
 class Interim:
-    """An open segment's changed text.
+    """An open segment's text after one unit.
 
-    ``text`` is the segment's text so far; ``delta`` is the text new since
-    the last interim of the same segment (the whole text when revised).
+    ``text`` is the segment's whole text so far, which may revise the
+    previous interim's in any character; ``changed`` says whether it
+    differs from the last interim of the same segment; ``seconds`` is the
+    real audio processed so far.
     """
 
     text: str
-    delta: str
+    changed: bool
+    seconds: float
 
 
 @dataclass(frozen=True)
@@ -219,7 +175,7 @@ class Final:
     ``seconds`` is the audio the model has processed (real samples only);
     ``words`` holds ``(word, start_ms, end_ms, confidence)`` per word, or
     ``None`` when the stream asked for none. ``last`` marks the terminal
-    report's final.
+    report's final, whose text may be empty.
     """
 
     text: str
@@ -227,16 +183,15 @@ class Final:
     words: tuple[tuple[str, int, int, float], ...] | None
     last: bool
 
+    @property
+    def empty(self) -> bool:
+        """Whether the text is empty or whitespace only."""
+        return not self.text.strip()
 
-def suffix(previous: str, current: str) -> str:
-    """The incremental text between two hypotheses of one segment.
-
-    A hypothesis that extends the previous one yields only the new text; a
-    revised one is sent whole, since no suffix of it is true.
-    """
-    if current.startswith(previous):
-        return current[len(previous) :]
-    return current
+    @property
+    def confidence(self) -> float:
+        """The alternative-level value: 1.0 with text, 0.0 without."""
+        return 0.0 if self.empty else 1.0
 
 
 def _words(report: Any) -> tuple[tuple[str, int, int, float], ...] | None:
@@ -254,22 +209,23 @@ def _words(report: Any) -> tuple[tuple[str, int, int, float], ...] | None:
     )
 
 
+def _seconds(report: Any) -> float:
+    return int(report.processed_samples) / 16_000
+
+
 # @spec ING-LIFE-002, ING-GRPC-002, ING-NIMWS-023
 @dataclass
 class SegmentProjection:
     """The dialect events of one stream's segment reports, in order.
 
-    An open report whose text is new and not whitespace only is an
-    ``Interim``. A closed ``model`` or ``forced`` report whose text is not
-    whitespace only is a ``Final``; an empty one sends nothing. The terminal
-    report is a ``Final`` when its text is not whitespace only, or when
-    ``always_last`` is set (Realtime), or when the stream has sent no final
-    yet (gRPC). ``finals`` counts the finals projected so far.
+    An open report whose text is not whitespace only is an ``Interim``,
+    marked ``changed`` when its text differs from the segment's last
+    interim. A closed ``model`` or ``forced`` report whose text is not
+    whitespace only is a ``Final``; an empty one sends nothing. The
+    terminal report is always a ``Final``, empty or not.
     """
 
-    always_last: bool = False
-    finals: int = 0
-    #: The last interim text sent for the open segment.
+    #: The last interim text of the open segment.
     sent: str = ""
 
     def project(self, reports: Iterable[Any]) -> list[Interim | Final]:
@@ -283,23 +239,21 @@ class SegmentProjection:
         text = str(report.text)
         reason = report.reason
         if reason is None:
-            if not text.strip() or text == self.sent:
+            if not text.strip():
                 return []
-            event = Interim(text=text, delta=suffix(self.sent, text))
+            event = Interim(
+                text=text, changed=text != self.sent, seconds=_seconds(report)
+            )
             self.sent = text
             return [event]
         last = reason == "terminal"
-        send = bool(text.strip()) or (
-            last and (self.always_last or self.finals == 0)
-        )
         self.sent = ""
-        if not send:
+        if not last and not text.strip():
             return []
-        self.finals += 1
         return [
             Final(
                 text=text,
-                seconds=int(report.processed_samples) / 16_000,
+                seconds=_seconds(report),
                 words=_words(report),
                 last=last,
             )
@@ -314,5 +268,4 @@ __all__ = [
     "force_eou",
     "open_options",
     "resolve_endpointing",
-    "suffix",
 ]

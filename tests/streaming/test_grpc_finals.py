@@ -45,6 +45,7 @@ def _factory(clock, **flags) -> FakeSessionFactory:
         "supports_endpointing": True,
         "supports_word_time_offsets": True,
         "supports_punctuation_cleanup": True,
+        "supports_strip_punctuation": True,
         **flags,
     }
     return FakeSessionFactory(final_text="", clock=clock, **options)
@@ -73,12 +74,23 @@ def _endpointing(**fields) -> rasr.RecognitionConfig:
 # --------------------------------------------------------------- open options
 
 
-# @spec ING-EOU-007
+# @spec ING-EOU-007, ING-EOU-009
 async def test_both_routes_open_with_punctuation_cleanup_when_supported(
     finals, plain
 ):
+    # The proto default of enable_automatic_punctuation is false, so the
+    # text is stripped when the factory declares the option.
     for served, expected in (
-        (finals, [{"locale": "en-US", "punctuation_cleanup": True}]),
+        (
+            finals,
+            [
+                {
+                    "locale": "en-US",
+                    "punctuation_cleanup": True,
+                    "strip_punctuation": True,
+                }
+            ],
+        ),
         (plain, [{"locale": "en-US"}]),
     ):
         call = start_stream(served, [config_request()])
@@ -89,7 +101,33 @@ async def test_both_routes_open_with_punctuation_cleanup_when_supported(
         assert opens(served) == expected
 
 
-# @spec ING-GRPC-022, ING-GRPC-023
+# @spec ING-GRPC-024, ING-EOU-009
+async def test_automatic_punctuation_keeps_the_marks(finals):
+    config = recognition_config(enable_automatic_punctuation=True)
+    call = start_stream(finals, [config_request(config)])
+    lease = await opened(finals, call)
+    lease.script_unit([("▁We", 0, 0.9), ("▁go", 0, 0.9), (".", 0, 0.9)])
+    call.push(audio_request(UNIT))
+    call.half_close()
+    await call.wait()
+    call.assert_ok()
+    assert "strip_punctuation" not in opens(finals)[0]
+    assert call.finals[-1] == "We go."
+
+
+# @spec ING-GRPC-024, ING-EOU-009
+async def test_without_automatic_punctuation_the_text_is_stripped(finals):
+    call = start_stream(finals, [config_request()])
+    lease = await opened(finals, call)
+    lease.script_unit([("▁We", 0, 0.9), ("▁go", 0, 0.9), (".", 0, 0.9)])
+    call.push(audio_request(UNIT))
+    call.half_close()
+    await call.wait()
+    call.assert_ok()
+    assert call.finals[-1] == "we go"
+
+
+# @spec ING-GRPC-022, ING-GRPC-023, ING-EOU-008
 async def test_word_offsets_and_stop_history_reach_open(finals):
     config = recognition_config(
         enable_word_time_offsets=True,
@@ -105,42 +143,47 @@ async def test_word_offsets_and_stop_history_reach_open(finals):
     assert opens(finals) == [
         {
             "locale": "en-US",
-            "endpointing": EndpointingOptions(
-                stop_history_ms=800, stop_threshold=0.98, start_history_ms=300
-            ),
+            # Only stop_history reaches the session.
+            "endpointing": EndpointingOptions(stop_history_ms=800),
             "word_time_offsets": True,
             "punctuation_cleanup": True,
+            # enable_automatic_punctuation is false by default.
+            "strip_punctuation": True,
         }
     ]
 
 
-# @spec ING-GRPC-023
+# @spec ING-GRPC-023, ING-EOU-008
 @pytest.mark.parametrize(
-    ("fields", "named", "code"),
+    "fields",
     [
-        ({"stop_threshold": 0.5}, "stop_threshold", "unsupported_capability"),
-        ({"start_history": 200}, "start_history", "unsupported_capability"),
-        ({"start_threshold": 0.3}, "start_threshold", "unsupported_capability"),
-        (
-            {"stop_history_eou": 240},
-            "stop_history_eou",
-            "unsupported_capability",
-        ),
-        (
-            {"stop_threshold_eou": 0.9},
-            "stop_threshold_eou",
-            "unsupported_capability",
-        ),
-        ({"stop_history": -80}, "stop_history", "invalid_config_field"),
+        {"stop_threshold": 0.5},
+        {"start_history": 200},
+        {"start_threshold": 0.3},
+        {"stop_history_eou": 240},
+        {"stop_threshold_eou": 0.9},
+        {"stop_history": 0, "stop_threshold_eou": -1.0},
     ],
 )
-async def test_unsupported_endpointing_values_are_refused_by_name(
-    finals, fields, named, code
+async def test_endpointing_fields_other_than_stop_history_are_ignored(
+    finals, fields
 ):
     call = start_stream(finals, [config_request(_endpointing(**fields))])
+    await opened(finals, call)
+    call.half_close()
     await call.wait()
-    assert call.code == code, call.details
-    assert named in call.details
+    call.assert_ok()
+    assert "endpointing" not in opens(finals)[0]
+
+
+# @spec ING-GRPC-023, ING-EOU-008
+async def test_a_negative_stop_history_is_an_invalid_field(finals):
+    call = start_stream(
+        finals, [config_request(_endpointing(stop_history=-80))]
+    )
+    await call.wait()
+    assert call.code == "invalid_config_field", call.details
+    assert "stop_history" in call.details
     assert opens(finals) == []
 
 
@@ -158,17 +201,17 @@ async def test_a_factory_without_the_options_refuses_them(plain):
     assert opens(plain) == []
 
 
-# @spec ING-GRPC-023
+# @spec ING-GRPC-023, ING-EOU-008
 async def test_the_sessions_endpointing_refusal_names_the_field(finals):
-    error = refused("endpointing", "stop_history is not a whole frame count")
+    error = refused("endpointing", "stop_history is above 64 frames")
     error.field = "stop_history"
     finals.factory.script("open", Raise(error))
     call = start_stream(
-        finals, [config_request(_endpointing(stop_history=100))]
+        finals, [config_request(_endpointing(stop_history=5160))]
     )
     await call.wait()
-    assert call.status == grpc.StatusCode.INVALID_ARGUMENT
-    assert call.code == "invalid_config_field"
+    assert call.status == grpc.StatusCode.UNIMPLEMENTED
+    assert call.code == "unsupported_capability"
     assert "stop_history" in call.details
 
 
@@ -206,8 +249,8 @@ async def test_each_closed_segment_is_one_final_and_the_stream_goes_on(finals):
     assert lease.names()[-3:] == ["flush", "finish", "release"]
 
 
-# @spec ING-LIFE-002, ING-GRPC-002
-async def test_an_empty_terminal_after_a_final_sends_no_second_final(finals):
+# @spec ING-LIFE-002, ING-GRPC-002, ING-GRPC-026
+async def test_an_empty_terminal_after_a_final_is_an_empty_final(finals):
     call = start_stream(finals, [config_request(interim_results=False)])
     lease = await opened(finals, call)
     lease.script("feed", Return([Report(0, "hello.", "model", 5120)]))
@@ -217,7 +260,11 @@ async def test_an_empty_terminal_after_a_final_sends_no_second_final(finals):
     await call.wait()
     call.assert_ok()
     assert call.interims == []
-    assert call.finals == ["hello."]
+    # Every stream ends with one terminal final, empty if it has no text.
+    assert call.finals == ["hello.", ""]
+    assert [
+        r.results[0].alternatives[0].confidence for r in call.final_responses
+    ] == [1.0, 0.0]
 
 
 # @spec ING-LIFE-002, ING-LIFE-003
@@ -274,8 +321,10 @@ async def test_finals_carry_words_and_interims_carry_none(finals):
         for w in alternative.words
     ] == [("we", 0, 80, 0.5), ("go.", 160, 160, 0.875)]
     assert all(w.speaker_tag == 0 for w in alternative.words)
-    assert alternative.confidence == 0.0
-    assert len(call.final_responses) == 1
+    assert alternative.confidence == 1.0
+    last = call.final_responses[-1].results[0].alternatives[0]
+    assert (last.transcript, last.confidence, len(last.words)) == ("", 0.0, 0)
+    assert len(call.final_responses) == 2
 
 
 # --------------------------------------------------------------- forced EOU
@@ -340,7 +389,7 @@ async def test_force_eou_on_an_empty_message_still_reaches_the_session(finals):
     call.assert_ok()
     assert lease.forces[-1] is True
     assert lease.fed[-1].size == 0
-    assert call.finals == ["we"]
+    assert call.finals == ["we", ""]
     # The padded final covers the real audio only.
     assert call.final_responses[0].results[0].audio_processed == pytest.approx(
         (UNIT_SAMPLES - 320) / 16000
@@ -361,8 +410,21 @@ async def test_a_factory_without_endpointing_gets_no_force(plain):
 
 
 # @spec ING-GRPC-016
+async def test_force_eou_false_feeds_without_a_force(finals):
+    call = start_stream(finals, [config_request()])
+    lease = await opened(finals, call)
+    request = audio_request(AUDIO)
+    request.runtime_config["force_eou"] = "false"
+    call.push(request)
+    call.half_close()
+    await call.wait()
+    call.assert_ok()
+    assert lease.forces == [False]
+
+
+# @spec ING-GRPC-016
 @pytest.mark.parametrize(
-    "rider", [{"force_eou": "false"}, {"force_eou": "true", "other": "1"}]
+    "rider", [{"force_eou": "no"}, {"force_eou": "true", "other": "1"}]
 )
 async def test_any_other_runtime_config_is_refused(finals, rider):
     call = start_stream(finals, [config_request()])

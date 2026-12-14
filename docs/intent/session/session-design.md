@@ -326,25 +326,30 @@ a pending `open`, releases its registration and creates no lease. It calls neith
 A segment report has `generation` (the segment's 0-based index in the stream), `text` (the
 segment's own text), `reason` (`None` while the segment is open; `model`, `forced` or `terminal`
 once closed), `processed_samples` (the real 16 kHz samples in the units the model has completed,
-padding excluded), `joins_previous` and, on closed reports of a stream opened with
-`word_time_offsets=True`, `words` (each with `word`, `start_ms`, `end_ms` and `confidence`). The
+padding excluded) and, on closed reports of a stream opened with `word_time_offsets=True`, `words`
+(each with `word`, `start_ms`, `end_ms` and `confidence`). Every segment's text after the stream's
+first final with text keeps its leading space, so the finals concatenate into the stream's
+transcript. The
 owner checks each report it receives and fails the lease as an internal engine failure when a value
 is missing or of the wrong type, when `reason` is unknown, or when an open report carries words.
 Each surface projects the reports in the order the session returned them (streaming leaf):
 
-- An open report whose text changed is an interim: Riva sends it only when `interim_results` is
-  true; Realtime sends the true incremental suffix within the segment.
+- An open report whose text is not whitespace only is an interim: Riva sends every one, changed or
+  not, when `interim_results` is true; Realtime sends the segment's whole text as a delta when it
+  changed.
 - A `model` or `forced` report whose text is not whitespace only is one final; one whose text is
   empty or whitespace only sends nothing.
-- A `feed` that returns no report, or only reports whose text is unchanged, emits nothing.
+- A `feed` that returns no report emits nothing.
 
 ### Finalization
 
 Three triggers select a finalization: client half-close (Riva), `input_audio_buffer.done`
 (Realtime), and **shutdown finalization**, which the vehicle leaf raises at the drain settle point.
 Each sends, after normal finish and release succeed, the finals of the segments the finalization
-tail closed and then the terminal report's final (Riva: when its text is not whitespace only or the
-stream has sent no final; Realtime: always, with `is_last_result: true`). The surface then closes;
+tail closed and then the terminal report's final (Riva: always one `is_final` result, empty when no
+text remains; Realtime: the terminal segment's `completed` when it has text, then the cumulative
+`completed` with `is_last_result: true`). A Realtime session that ends before its first `commit`
+sends neither and calls no `flush` (ING-NIMWS-031). The surface then closes;
 no second session opens on the stream. A finalization with zero audio is a valid degenerate stream:
 it calls `flush`, which sends the zero-sample final tail, then `finish` and `release`, and yields
 one empty final. A finalization while a deferred RIFF header is still

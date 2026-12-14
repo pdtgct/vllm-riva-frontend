@@ -221,9 +221,10 @@ entry names its ground: a design section, a spec, a core file or the public clie
   `response_data["session"]`.
 - `conversation.created` is `{"type": "conversation.created", "event_id": ..., "conversation":
   {"id": ..., "object": "realtime.conversation"}}`.
-- `conversation.item.input_audio_transcription.delta` carries `delta` (the new text only),
-  `item_id`, `content_index: 0`; `...completed` carries `transcript` (the final transcript),
-  `is_last_result: true`, `item_id`, `content_index: 0`. `input_audio_buffer.committed` and
+- `conversation.item.input_audio_transcription.delta` carries `delta` (the open segment's whole
+  text, sent when it changed), `item_id`, `content_index: 0`; `...completed` carries `transcript`
+  (a closed segment's text, or on the last one the stream's cumulative transcript),
+  `is_last_result` (true on the last one only), `item_id`, `content_index: 0`. `input_audio_buffer.committed` and
   `input_audio_buffer.cleared` carry `item_id`. Ground: the public client reads `delta`,
   `transcript` and `is_last_result`.
 - The bootstrap object (`bootstrap_session(model_name, default_locale)`) has exactly the keys `id`

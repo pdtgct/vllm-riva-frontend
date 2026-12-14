@@ -205,6 +205,7 @@ class RealtimeStream:
     def __init__(self, app: Any, plugin: Any):
         self.plugin = plugin
         self.client = RealtimeClient(app, plugin.clock, url=REALTIME_URL)
+        self.committed = False
 
     @property
     def ws(self) -> Any:
@@ -259,7 +260,15 @@ class RealtimeStream:
         await self.client.send(payload)
 
     async def send_audio(self, data: bytes) -> None:
+        """Append ``data``; the first append is committed, so it is fed.
+
+        Transcription starts at the first ``commit`` after audio, so audio
+        sent through this driver is transcribed as on gRPC.
+        """
         await self.client.append(data)
+        if not self.committed:
+            self.committed = True
+            await self.client.commit()
         await asyncio.sleep(0)
 
     async def finalize(self) -> None:

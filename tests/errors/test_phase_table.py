@@ -366,6 +366,7 @@ async def test_finish_failure_is_internal_with_no_final(
     await drv.configure()
     lease = _lease(fake_factory)
     lease.script("finish", Raise(RuntimeError("finish broke")))
+    await drv.send_audio(helpers.speech_bytes())
     await drv.finalize()
     outcome = await drv.outcome()
     helpers.assert_row(outcome, "internal", "INTERNAL", FAILED, 1011)

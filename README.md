@@ -103,15 +103,25 @@ A-law at 8 kHz; 8 kHz input is resampled to 16 kHz with a pinned resampler whose
 refused explicitly, naming the field.
 
 Streams carry one final per utterance when the model plugin's session factory serves endpointing:
-`endpointing_config.stop_history` sets the end-of-utterance window (the other fields are accepted
-only at their documented defaults), `runtime_config` `{"force_eou": "true"}` on an audio message
-or Realtime `append` closes the utterance at once, and `enable_word_time_offsets` adds word times
-and confidences to each final. A factory that does not serve an option refuses it, naming the
-field.
+`endpointing_config.stop_history` sets the end-of-utterance window, rounded half-up to 80 ms
+frames and refused from 5160 ms (0 means the server default); the other endpointing fields are
+accepted and ignored. `runtime_config` `{"force_eou": "true"}` on an audio message or Realtime
+`append` closes the utterance at once, `{"force_eou": "false"}` forces nothing, and
+`enable_word_time_offsets` adds word times and confidences to each final. A factory that does not
+serve an option refuses it, naming the field. Every stream ends with one terminal final, empty when
+no text remains.
 
-`enable_automatic_punctuation` and `verbatim_transcripts` (`enable_verbatim_transcripts` in the
-Realtime dialect) are accepted under either value and do not change the output: punctuation and
-normalization follow the checkpoint. Complete files decode greedily, so the file route refuses
+On the Realtime WebSocket, transcription starts at the first `input_audio_buffer.commit`: audio
+appended before it is held, at most `realtime_precommit_max_samples`, and a session that ends
+before it sends no transcription event. Each delta carries the open utterance's whole text and is
+sent when that text changed; each utterance ends with its own `completed`, and the last
+`completed`, with `is_last_result: true`, carries the stream's whole transcript.
+
+On streams, `enable_automatic_punctuation` is honoured when the model plugin's factory can strip
+punctuation: false, the default of both dialects, gives text without punctuation and lowercased.
+`verbatim_transcripts` (`enable_verbatim_transcripts` in the Realtime dialect), and
+`enable_automatic_punctuation` on `Recognize`, are accepted under either value and do not change
+the output: punctuation and normalization follow the checkpoint. Complete files decode greedily, so the file route refuses
 beam search, completion limits and non-default sampling fields.
 
 When the model plugin's factory transcribes complete files itself (`supports_transcribe_file`),
