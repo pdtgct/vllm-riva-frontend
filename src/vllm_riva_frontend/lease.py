@@ -1021,19 +1021,14 @@ class StreamOwner:
         if self._finalization is None:
             self._begin_finalization()
         await self._join_cleanup()
-        if self._cause is None:
-            # An otherwise normal end: a failed ``abort``, a cleanup-bound
-            # expiry or an unreleased lease is the stream's cause.
-            if self.cleanup_errors:
-                projected = project_seam_error(
-                    self.cleanup_errors[0], call="abort"
-                )
-                self._select(Cause(projected.code, "engine", error=projected))
-            elif (
-                self._cleanup_expired
-                or self._lease_state is not LeaseState.released
-            ):
-                self._select(Cause("internal", "cleanup"))
+        if self._cause is None and (
+            self._cleanup_expired
+            or self._lease_state is not LeaseState.released
+        ):
+            # An otherwise normal end: a cleanup-bound expiry or an
+            # unreleased lease is the stream's cause (a failed or cancelled
+            # ``abort`` or ``release`` selected its own as it was observed).
+            self._select(Cause("internal", "cleanup"))
         if self._cause is not None:
             raise self._error()
 
@@ -1498,16 +1493,23 @@ class StreamOwner:
             if deadline is not None and self._clock.monotonic() >= deadline:
                 break
             await self._shielded(self._until({task}, deadline))
-        if not task.done():
+        expired = not task.done()
+        if expired:
             self._cleanup_expired = True
             task.cancel()
             await self._settle_cancelled(task)
         error = None if task.cancelled() else task.exception()
         if error is not None:
             self.cleanup_errors.append(error)
-            if name == "release":
-                projected = project_seam_error(error, call="release")
-                self._select(Cause(projected.code, "engine", error=projected))
+        if name in ("release", "abort") and error is not None:
+            # Selected as it is observed, so a later cleanup failure never
+            # replaces it; an already selected cause stands.
+            projected = project_seam_error(error, call=name)
+            self._select(Cause(projected.code, "engine", error=projected))
+        elif name == "abort" and task.cancelled():
+            # An abort the cleanup bound cut short, or one cancelled by
+            # anything but the owner, did not end the session.
+            self._select(Cause("internal", "cleanup"))
 
     def _cleanup_deadline(self) -> float | None:
         """The cleanup bound fixed at its start; never clipped afterwards."""

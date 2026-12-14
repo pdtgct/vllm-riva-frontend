@@ -39,6 +39,7 @@ COMMIT = {"type": "input_audio_buffer.commit"}
 CLEAR = {"type": "input_audio_buffer.clear"}
 COMMITTED = "input_audio_buffer.committed"
 CLEARED = "input_audio_buffer.cleared"
+FAILED = "conversation.item.input_audio_transcription.failed"
 
 
 def _append(data: bytes, **runtime_config: str) -> dict:
@@ -450,9 +451,14 @@ async def test_a_changed_automatic_punctuation_is_config_change_rejected(
 # ------------------------------------------- cleanup of an uncommitted done
 
 
-async def _uncommitted_done(served, call: str, behaviour) -> RealtimeClient:
+async def _uncommitted_done(
+    served, call: str, behaviour, **more
+) -> RealtimeClient:
     client = await _client(served)
-    served_lease(served).script(call, behaviour)
+    lease = served_lease(served)
+    lease.script(call, behaviour)
+    for name, then in more.items():
+        lease.script(name, then)
     await client.send(_append(AUDIO))
     await client.send(DONE)
     return client
@@ -470,7 +476,8 @@ async def test_a_failed_abort_at_an_uncommitted_done_is_the_streams_cause(
         )
         await client.outcome()
         assert error_code(client.terminal) == "service_unavailable"
-        assert client.close_code != 1000
+        assert client.terminal["type"] == FAILED
+        assert client.close_code == 1011
         assert lease_names(served) == ["abort", "release"]
 
 
@@ -484,7 +491,8 @@ async def test_a_release_failure_at_an_uncommitted_done_is_internal(clock):
         )
         await client.outcome()
         assert error_code(client.terminal) == "internal"
-        assert client.close_code != 1000
+        assert client.terminal["type"] == FAILED
+        assert client.close_code == 1011
 
 
 # @spec ING-NIMWS-031, ING-ERR-005, ING-LIFE-020
@@ -505,7 +513,8 @@ async def test_an_abort_past_the_cleanup_bound_at_an_uncommitted_done(clock):
         await served.clock.advance(bound + 1)
         await client.outcome()
         assert error_code(client.terminal) == "internal"
-        assert client.close_code != 1000
+        assert client.terminal["type"] == FAILED
+        assert client.close_code == 1011
         assert lease_names(served) == ["abort", "release"]
 
 
@@ -582,3 +591,66 @@ async def test_the_cumulative_completed_has_an_item_id_of_its_own(clock):
         ids = [c["item_id"] for c in client.of_type(COMPLETED)]
         assert len(ids) == 3
         assert len(set(ids)) == 3
+
+
+# @spec ING-NIMWS-031, ING-ERR-005, ING-LIFE-020
+async def test_an_abort_cancelled_by_another_hand_is_not_a_normal_end(clock):
+    from support.fake_session import Raise
+
+    async with serving(clock=clock, factory=_factory(clock)) as served:
+        client = await _uncommitted_done(
+            served, "abort", Raise(asyncio.CancelledError())
+        )
+        await client.outcome()
+        assert error_code(client.terminal) == "internal"
+        assert client.terminal["type"] == FAILED
+        assert client.close_code == 1011
+        assert lease_names(served) == ["abort", "release"]
+
+
+# @spec ING-NIMWS-031, ING-ERR-024, ING-LIFE-056
+async def test_the_first_cleanup_failure_of_an_uncommitted_done_stands(clock):
+    from support.fake_session import Raise, failed
+
+    cases = [
+        ("engine_dead", "other", "service_unavailable"),
+        ("other", "engine_dead", "internal"),
+    ]
+    for abort_reason, release_reason, expected in cases:
+        async with serving(clock=clock, factory=_factory(clock)) as served:
+            client = await _uncommitted_done(
+                served,
+                "abort",
+                Raise(failed(abort_reason)),
+                release=Raise(failed(release_reason)),
+            )
+            await client.outcome()
+            assert error_code(client.terminal) == expected, abort_reason
+            assert client.close_code == 1011
+            assert lease_names(served) == ["abort", "release"]
+
+
+# @spec ING-NIMWS-031, ING-LIFE-020
+async def test_an_abort_failing_after_the_trigger_is_the_shutdown_row(
+    clock,
+):
+    from support.fake_session import Raise, failed
+
+    options = riva_options(session_idle_timeout=59)
+    factory = _factory(clock)
+    async with serving(clock=clock, factory=factory, options=options) as served:
+        client = await _client(served)
+        served_lease(served).script("abort", Raise(failed("engine_dead")))
+        await client.send(_append(AUDIO))
+        await client.settle()
+        drain = asyncio.create_task(
+            drain_plugin(served.plugin, served.state, 60.0)
+        )
+        await served.clock.advance(49.5)
+        await client.outcome()
+        assert client.terminal["type"] == "error"
+        assert error_code(client.terminal) == "service_unavailable"
+        assert client.close_code == 1012
+        assert lease_names(served) == ["abort", "release"]
+        await served.clock.advance(10)
+        await asyncio.wait_for(drain, 5.0)
