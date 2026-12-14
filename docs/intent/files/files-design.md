@@ -521,8 +521,9 @@ allocations; core's decode memory is not counted.
   `3 x http_multipart_envelope_max_bytes`); then the upload bytes the decode holds (up to the file
   bound) and the decoded `float32` samples (38 MB at 600 s), the request's upload object being
   dropped once the call is built. At most the larger of `3 x http_multipart_envelope_max_bytes`
-  and `http_multipart_envelope_max_bytes + 4 x 16000 x unary_max_decoded_duration_seconds` bytes
-  plus a 4 MiB allowance (about 97 MiB at the defaults), excluding core's decode memory.
+  and `http_multipart_envelope_max_bytes + 4 x 16000 x unary_max_decoded_duration_seconds + 4 MiB`
+  bytes (the allowance belongs to the second term only); the first term decides at the defaults
+  (about 97 MiB), excluding core's decode memory.
 
 The per-owner bound is the larger of the two formulas, so it grows with the configured upload and
 duration limits. At the default configuration both paths stay under 128 MiB, which is the

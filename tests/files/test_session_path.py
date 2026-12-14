@@ -653,14 +653,14 @@ async def test_engine_death_escalates_when_a_disconnect_wins(session_env):
 async def test_empty_finals_yield_no_result_or_segment(session_env):
     env = await session_env()
     env.file_factory.file_script.append(
-        Return(transcript(("hello", 16_000, None), ("", 32_000, None)))
+        Return(transcript(("hello", 16_000, None), (" ", 32_000, None)))
     )
     outcome = await _call(env, recognize_request(pcm16_bytes(pcm16_sine(0.2))))
     assert [r.alternatives[0].transcript for r in outcome.response.results] == [
         "hello"
     ]
     env.file_factory.file_script.append(
-        Return(transcript(("", 16_000, None), ("bye", 32_000, None)))
+        Return(transcript((" ", 16_000, None), ("bye", 32_000, None)))
     )
     exchange = await _post(env, [("response_format", "verbose_json")])
     segments = exchange.json()["segments"]

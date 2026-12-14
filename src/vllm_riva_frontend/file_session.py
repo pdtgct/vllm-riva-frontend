@@ -121,6 +121,7 @@ class SessionFileCall:
             del audio  # the thread holds the upload until it ends
             try:
                 samples = await asyncio.shield(decoding)
+                self._decoding = None  # ended: the call holds the samples
             except ValueError as error:
                 if self._cancel_requested:
                     raise asyncio.CancelledError from None
@@ -388,7 +389,7 @@ def _segments(finals: Iterable[Any]) -> list[dict[str, Any]]:
     for final in finals:
         end = _seconds(int(final.processed_samples))
         text = str(final.text)
-        if not text:  # an empty final closes audio but yields no segment
+        if not text.strip():  # an empty final closes audio, yields no segment
             start = end
             continue
         encoded = text.encode("utf-8")
@@ -490,11 +491,12 @@ def recognize_response(transcript: Any) -> rasr.RecognizeResponse:
     Each result has one alternative with the final's text (confidence at
     the proto's unset sentinel, 0.0), its words when the call returned
     them, and ``audio_processed`` the audio processed when the utterance
-    closed. Empty finals are skipped; a file with no non-empty final
+    closed. Finals with empty or whitespace text are skipped, as streams
+    skip them; a file with no non-empty final
     answers one empty result over the whole file.
     """
     response = rasr.RecognizeResponse()
-    finals = tuple(final for final in transcript.finals if str(final.text))
+    finals = tuple(f for f in transcript.finals if str(f.text).strip())
     if not finals:
         result = response.results.add()
         result.alternatives.add()
