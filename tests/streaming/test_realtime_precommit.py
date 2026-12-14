@@ -697,7 +697,7 @@ async def test_an_expiry_stands_over_a_later_release_failure(clock):
 async def test_a_malformed_stop_history_on_a_later_update_is_a_field_error(
     clock,
 ):
-    for value in (None, False, True, [], "800", -80, 80.5):
+    for value in (None, False, True, [], "800", -80, 80.5, 2**31):
         factory = _factory(clock)
         async with serving(clock=clock, factory=factory) as served:
             client = await _client(served)
@@ -707,6 +707,9 @@ async def test_a_malformed_stop_history_on_a_later_update_is_a_field_error(
             event = await client.next()
             assert error_code(event) == "invalid_config_field", value
             assert error_fields(event) == ["stop_history"], value
+            # One rejection, then the one acknowledgement (ING-LIFE-009).
+            ack = await client.next()
+            assert ack["type"] == "transcription_session.updated", value
             assert len(opens(served)) == 1
 
 
@@ -744,3 +747,28 @@ async def test_a_release_that_swallows_the_cleanup_bound_sends_no_final(clock):
         assert not [
             c for c in client.of_type(COMPLETED) if c.get("is_last_result")
         ]
+
+
+# @spec ING-NIMWS-022, ING-EOU-008
+async def test_the_echo_of_ignored_fields_is_strict_json(clock):
+    import json
+
+    session = default_session()
+    session["endpointing_config"] = {
+        "stop_threshold": float("inf"),
+        "start_history": [1, float("-inf"), {"x": float("nan")}],
+        "stop_threshold_eou": 0.5,
+    }
+    async with serving(clock=clock, factory=_factory(clock)) as served:
+        client = RealtimeClient(served.app, served.clock)
+        await client.open_session(session)
+        updated = client.of_type("transcription_session.updated")[-1]
+        # The echo must serialize without NaN or Infinity.
+        json.dumps(updated, allow_nan=False)
+        echo = updated["session"]["endpointing_config"]
+        assert echo.get("stop_threshold") in (None, 0)
+        assert echo["start_history"] == [1, None, {"x": None}]
+        assert echo["stop_threshold_eou"] == 0.5
+        # Resending the same object is no change.
+        await client.update(session)
+        assert (await client.next())["type"] == "transcription_session.updated"

@@ -19,6 +19,7 @@ import base64
 import binascii
 import contextlib
 import json
+import math
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, MutableMapping
 from types import MappingProxyType
@@ -524,8 +525,8 @@ def validate_session_update(
     if not first:
         endpointing = _section(update, "endpointing_config")
         if "stop_history" in endpointing:
-            # The value's syntax is checked on every update; a well-formed
-            # change is left to the adapter (``config_change_rejected``).
+            # The ING-EOU-008 syntax rule holds on every update; a
+            # well-formed change is left to ``config_change_rejected``.
             _, refused = utterances.resolve_endpointing(
                 {"stop_history": endpointing["stop_history"]},
                 supported=True,
@@ -614,12 +615,33 @@ def _section_set(name: str, section: Mapping[str, Any]) -> bool:
     )
 
 
+def _json_safe(value: Any) -> Any:
+    """``value`` with every non-finite number replaced by ``None``.
+
+    The ignored end-of-utterance fields accept any JSON value, and a JSON
+    number such as ``1e309`` parses to infinity, which strict JSON cannot
+    carry back in the echo.
+    """
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {key: _json_safe(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_json_safe(item) for item in value]
+    return value
+
+
 def _endpointing_set(section: Mapping[str, Any]) -> tuple[tuple[str, Any], ...]:
-    """The non-zero end-of-utterance fields, comparable across updates."""
+    """The non-zero end-of-utterance fields, comparable across updates.
+
+    Values are made JSON-safe first, so a non-finite ignored field is
+    absent, as a zero one is.
+    """
+    safe = ((key, _json_safe(value)) for key, value in section.items())
     return tuple(
         sorted(
             (key, value)
-            for key, value in section.items()
+            for key, value in safe
             if key in _SECTION_KEYS["endpointing_config"] and value
         )
     )
@@ -1523,10 +1545,14 @@ class RealtimeAdapter:
                 factory, "word_time_offsets"
             ),
         )
+        # A malformed ``stop_history`` already has its field error; it is
+        # not also a change of the section.
+        malformed = any("stop_history" in r.fields for r in rejections)
         changed = [
             name
             for name, value in _settings(session, plugin.served_model).items()
             if self._baseline.get(name) != value
+            and not (malformed and name == "endpointing_config")
         ]
         rejections.extend(
             _rejection(
