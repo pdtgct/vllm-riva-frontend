@@ -313,15 +313,17 @@ owners from the moment core sets it, before or without a `drain` call.
 
 ## Constraints
 
-- **Engine.** vLLM with RFC 1 (persistent state, as on `pdtgct/vllm` at `9503e3b878`) and RFC 2
+- **Engine.** vLLM with RFC 1 (persistent state), the input-driven streams and `token_values` the
+  model plugin needs (as on its release core, `pdtgct/vllm` at `fab1cba836`), and RFC 2
   (endpoint plugin lifecycle: start and stop in vllm#65546, readiness and drain in its follow-up).
   A core with stream deadlines (the stream admission of vllm#67375) is outside the support
   boundary. The frontend needs nothing from RFC 1 beyond what the model plugin's session factory
   provides, so its CPU tests run against an RFC 2 build without RFC 1 (ING-EP-072); only GPU tests
-  need RFC 1. Serving the model needs both. Besides the plugin API, the frontend uses core's transcription service and
+  need RFC 1. Serving the model needs all of them. Besides the plugin API, the frontend uses core's transcription service and
   authentication middleware, which are not stable contracts; it pins both with tests. The
-  engine-client protocol does not declare the stream-admission calls; the model plugin's factory
-  checks for them.
+  model plugin's factory checks the engine client and model it serves on (a callable `generate`,
+  `persistent_state` true, and the model's `token_value_names`), and core admits each stream
+  through `generate`.
 - **Model-plugin counterpart of the factory obligations.** The session factory's obligations
   (session leaf) include retaining the faults no caller can see, reporting each exactly once
   through `drain`, and owning each session through its generation task until that task ends, with
@@ -339,9 +341,10 @@ owners from the moment core sets it, before or without a `drain` call.
   when the variable is unset), one API server process (the frontend's `init_state` refuses to
   start when the server runs more than one API server process, since every process would bind the
   gRPC port; a count core leaves unset in single-process mode is one), with the model plugin's
-  serve flags (float32, eager, synchronous scheduling, no prefix caching, its config format,
-  tokenizer mode and optional lookahead overrides). Experimental native burst is outside the supported
-  all-surfaces deployment: the model refuses complete files in that mode.
+  serve flags (float32, its config format, tokenizer mode, `--max-num-seqs`, `--max-model-len`
+  and optional lookahead overrides; no runner or scheduling flag, with
+  `--enforce-eager --no-async-scheduling` as its reference configuration). The model plugin
+  refuses experimental native burst (`experimental_native_burst`) at startup.
 - **Model contract the frontend relies on.** Tasks exactly `transcription` and `realtime`; complete
   files advance at most one chunk per engine step on their own state slot; the model refuses at
   startup a generation-config token limit or foreign EOS and applies no input-length limit of its
@@ -411,7 +414,8 @@ module. Every spec ID cited in this repository resolves here or in the model plu
   `endpoint-plugin-readiness-drain-review-20261111` (readiness and drain).
 - vLLM's endpoint-plugin security guidance: `docs/usage/security.md` (namespaced plugin routes;
   the prefixes `--api-key` covers).
-- RFC 1 persistent state (the target core): `pdtgct/vllm` at `9503e3b878`, where
+- RFC 1 persistent state with input-driven streams (the model plugin's release core):
+  `pdtgct/vllm` at `fab1cba836`, where
   `vllm/v1/engine/async_llm.py` admits a persistent-state stream and raises
   `StreamAdmissionError` (`vllm/v1/engine/exceptions.py`) for a refused admission. A core with
   stream deadlines (the stream admission of vllm-project/vllm#67375) is outside the support
