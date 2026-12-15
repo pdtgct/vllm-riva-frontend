@@ -374,15 +374,17 @@ owners from the moment core sets it, before or without a `drain` call.
   token budget; the serving model plugin's documentation sizes `--max-model-len` on either path.
   On the session path a file is one stream: on the reference model plugin's release core
   `--max-model-len` bounds no stream, so the duration cap is a file's only length bound. On core's
-  path a file that reaches `--max-model-len` ends with a `length` finish (Completeness; vehicle
-  leaf, Deployment). The frontend's guard covers the per-request limits only. On core's path a
+  path an ordinary request (a file core does not serve as an input-driven stream) that reaches
+  `--max-model-len` ends with a `length` finish (Completeness; vehicle leaf, Deployment). The frontend's guard covers the per-request limits only. On core's path a
   file's host buffer is freed when the engine reports the request finished, for any reason.
 - **Completeness.** A stream's transcript is final only after a normal close. On the session path
   a complete file ends as a stream does: the frontend answers the finals the call returns,
-  and projects a refusal or failure the call raises as a stream's. On core's path, core's serving
-  returns text for an `error` or `abort` ending, and for a `length` ending at the server's
-  `--max-model-len`; an independent core fix will make those failures. Until it lands that
-  limitation stands on core's path for every model.
+  and projects a refusal or failure the call raises as a stream's. On core's path, for an ordinary
+  request, core's serving returns text for an `error` or `abort` ending, and for a `length` ending
+  at the server's `--max-model-len`; an independent core fix will make those failures, and until
+  it lands that limitation stands for ordinary requests. For a file that core serves as one
+  input-driven stream (a model whose persistent state runs input-driven), core raises on an
+  `error` finish instead of returning text.
 - **Audio never touches the filesystem.** The frontend buffers audio in memory only, within
   configured bounds. Core's own file route is core's and spools large uploads as core does.
 - **Public sources.** The Riva and NIM surfaces are defined from public protocol, client and

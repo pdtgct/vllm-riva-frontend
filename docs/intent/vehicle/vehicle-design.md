@@ -865,12 +865,12 @@ The repository's deployment guide, `docs/deployment.md`, sets:
   refuses a value below its floor (143 at v0.2.0rc2), and its README's command, which the guide
   follows, keeps 77,000. On core's path (a factory that does not declare
   `supports_transcribe_file`) the route admits a file up to core's decode-duration limit and
-  `Recognize` up to `unary_max_decoded_duration_seconds`, and a file that reaches
-  `--max-model-len` there can end with a `length` finish that core returns as success (HLD
-  Completeness). The per-lookahead counts the guide once required, a 600 s file at
-  `1 + (C + 1) * Q + 1` tokens (76,918 at the reference `r = 3`, up to 82,513 at `r = 0`), sized
-  core's transcription route under model plugin releases before v0.2.0rc1; the guide keeps them
-  only as history.
+  `Recognize` up to `unary_max_decoded_duration_seconds`, and an ordinary request there (a file
+  core does not serve as an input-driven stream) that reaches `--max-model-len` can end with a
+  `length` finish that core returns as success (HLD Completeness). The per-lookahead counts the
+  guide once required, a 600 s file at `1 + (C + 1) * Q + 1` tokens (76,918 at the reference
+  `r = 3`, up to 82,513 at `r = 0`), sized core's transcription route under model plugin releases
+  before v0.2.0rc1; the guide keeps them only as history.
 
 One API-server process is required: `init_state` refuses to start when `--api-server-count` is
 above 1 (startup checks). Data parallel size above 1 is refused at startup, because the model

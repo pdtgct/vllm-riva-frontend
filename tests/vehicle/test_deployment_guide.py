@@ -155,9 +155,13 @@ def serve_command_failures(text: str) -> list[str]:
     return failures
 
 
+#: A fenced code block, opened by backticks or tildes.
+FENCE = r"(?ms)^[ \t]*(`{3,}|~{3,}).*?^[ \t]*\1"
+
+
 def statements(text: str) -> list[str]:
     """The guide's paragraphs and list items, outside fenced code."""
-    prose = re.sub(r"```.*?```", "\n\n", text, flags=re.S)
+    prose = re.sub(FENCE, "\n\n", text)
     items: list[str] = []
     for paragraph in re.split(r"\n\s*\n", prose):
         current: list[str] = []
@@ -190,8 +194,8 @@ HISTORICAL_MARKS = (r"\bhistorical\b", r"before v0\.2\.0rc1\b")
 
 
 #: Whole numbers as the guide may write them: ``82,513``, ``82_513`` or
-#: ``82513``.
-NUMBER = r"\b\d{1,3}(?:,\d{3})+\b|\b\d{1,3}(?:_\d{3})+\b|\b\d{5,}\b"
+#: ``82513``, of any length.
+NUMBER = r"\b\d{1,3}(?:[,_]\d{3})+\b|\b\d+\b"
 
 
 def gives_count(text: str, counts: set[int]) -> bool:
@@ -218,9 +222,9 @@ def unmarked_counts(text: str) -> list[str]:
             re.search(p, plain, re.I) for p in HISTORICAL_MARKS
         ):
             found.append(item)
-    for block in re.findall(r"```.*?```", text, flags=re.S):
-        if gives_count(block, counts):
-            found.append(block)
+    for block in re.finditer(FENCE, text):
+        if gives_count(block.group(0), counts):
+            found.append(block.group(0))
     return found
 
 
@@ -373,6 +377,42 @@ def test_historical_count_check_reads_code_blocks(length, unmarked) -> None:
         f"```bash\nvllm serve m --max-model-len {length}\n```\n"
     )
     assert len(unmarked_counts(text)) == unmarked
+
+
+# @spec ING-EP-078
+def test_historical_count_check_reads_tilde_fences() -> None:
+    """A tilde fence is a code block too, and its comments mark nothing."""
+    text = (
+        "~~~bash\n# Historical: before v0.2.0rc1\n"
+        "vllm serve m --max-model-len 82513\n~~~\n"
+    )
+    assert statements(text) == []
+    assert len(unmarked_counts(text)) == 1
+
+
+#: A guide that lowers core's decode-duration limit to 60 s and states it.
+_LOWERED = (
+    "Core's `VLLM_MAX_AUDIO_DECODE_DURATION_S` is lowered to 60 s.\n\n"
+    "```bash\nexport VLLM_MAX_AUDIO_DECODE_DURATION_S=60\n```\n\n"
+)
+
+
+# @spec ING-EP-078
+@pytest.mark.parametrize(
+    "tail, unmarked",
+    [
+        ("- At r = 0 a 60 s file needs 8263 tokens.\n", 1),
+        ("- Historical: before v0.2.0rc1, 8,263 at r = 0.\n", 0),
+        ("```bash\nvllm serve m --max-model-len 8263\n```\n", 1),
+        ("```bash\nvllm serve m --max-model-len 77000\n```\n", 0),
+    ],
+    ids=["prose", "historical", "fenced", "other-number"],
+)
+def test_historical_count_check_follows_a_lowered_decode_limit(
+    tail, unmarked
+) -> None:
+    assert model_budget(60, 0) == 8_263
+    assert len(unmarked_counts(_LOWERED + tail)) == unmarked
 
 
 #: ING-EP-078's statements, each ``statement: patterns``.
