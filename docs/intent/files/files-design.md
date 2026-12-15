@@ -222,7 +222,8 @@ with core's message and status.
 
 ### Locale on the route
 
-The route does not apply exact-locale transport. It forwards the client's `language` field to core
+On core's path the route does not apply exact-locale transport (the session path resolves the
+locale itself, The session path). It forwards the client's `language` field to core
 unchanged, and the model maps it to a locale (the model plugin's language rules). Absent `language`
 is the model's default. A client `vllm_xargs` is accepted only when it contains the single key
 `locale`: the value is validated against the factory's `locales` (`unknown_locale`, 400) and
@@ -232,7 +233,8 @@ does.
 
 ### Locale transport for `Recognize`
 
-Exact-locale transport applies to `Recognize`, whose clients name locales. `Recognize`:
+Exact-locale transport applies to `Recognize`, whose clients name locales. `Recognize` (on the
+session path, steps 1 and 2, and the locale goes to `transcribe_file` as `locale`):
 
 1. takes `language_code`, or `default_locale` when empty; when that is also `None`, the client must
    name one (`invalid_config_field` naming `language_code`);

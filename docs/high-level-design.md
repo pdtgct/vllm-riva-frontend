@@ -309,12 +309,16 @@ owners from the moment core sets it, before or without a `drain` call.
 - **`Recognize`.** On core's path, converts the request's audio to an in-memory 16 kHz mono 16-bit
   WAV and calls the same service through the same gate; on the session path, hands the decoded
   samples to `transcribe_file` through the same gate and answers one result per utterance.
-- **Locale.** For `Recognize`, the client's locale is validated against the factory's `locales` and
-  sent exactly as `vllm_xargs={"locale": ...}`; `language` carries the locale's language only when
-  it is in the model's `supported_languages`, else `None` (also for `auto`). Languages core does not
-  know remain reachable this way. The HTTP route keeps core's contract: it forwards the client's
-  `language` unchanged, for the model to map, and accepts a client `vllm_xargs` whose only key is
-  `locale`. Defaults follow the factory's `default_locale`, on every surface and in the
+- **Locale.** On core's path: for `Recognize`, the client's locale is validated against the
+  factory's `locales` and sent exactly as `vllm_xargs={"locale": ...}`; `language` carries the
+  locale's language only when it is in the model's `supported_languages`, else `None` (also for
+  `auto`). Languages core does not know remain reachable this way. The HTTP route keeps core's
+  contract: it forwards the client's `language` unchanged, for the model to map, and accepts a
+  client `vllm_xargs` whose only key is `locale`. On the session path the frontend resolves the
+  locale itself and passes it to `transcribe_file` as `locale`: `Recognize` validates the client's
+  locale as above; the route takes `vllm_xargs.locale`, else a `language` that names the default
+  locale's language or exactly one served locale's language, else the default, and refuses a
+  `language` that is not the locale's language. Defaults follow the factory's `default_locale`, on every surface and in the
   realtime bootstrap response; when it is `None`, the client must name a locale.
 - **Capability.** `Recognize` and the HTTP route need the model's `transcription` task, on either
   path. Core
