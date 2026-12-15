@@ -9,14 +9,16 @@ facets: [FILE, HTTP]
 ## Context and Design Philosophy
 
 Complete-file transcription has two frontend entry points on this server: the Riva `Recognize` RPC
-and the frontend's `POST /plugins/riva/v1/audio/transcriptions`. Both run on the same service,
-core's transcription serving (`OpenAIServingTranscription`), which sends a file to the model as one
-ordinary request. The model plugin makes that request walk the whole file through the streaming
-transition on its own state slot (`FILE-*` of the model plugin). This leaf is what the frontend adds
-in front of that service: the request guard, the in-flight file gate, locale transport, the bounded
-in-memory body handling for the HTTP route, and the `Recognize` adapter. Core's own
-`POST /v1/audio/transcriptions` runs on the same service and stays core's, outside this leaf's ingress
-cap, gate and guard.
+and the frontend's `POST /plugins/riva/v1/audio/transcriptions`. Both run on one complete-file path,
+chosen at startup. When the session factory declares `supports_transcribe_file`, it is the
+factory's `transcribe_file`, which runs the whole file as one input-driven stream and returns its
+per-utterance finals (The session path, below). Otherwise it is core's transcription serving
+(`OpenAIServingTranscription`), which sends a file to the model as one ordinary request; a model
+plugin that serves files there makes that request walk the whole file through the streaming
+transition on its own state slot. This leaf is what the frontend adds in front of either path: the
+request guard, the in-flight file gate, locale transport, the bounded in-memory body handling for
+the HTTP route, and the `Recognize` adapter. Core's own `POST /v1/audio/transcriptions` runs on
+core's service and stays core's, outside this leaf's ingress cap, gate and guard.
 
 Principles:
 
@@ -115,9 +117,10 @@ pending core change; the frontend's guard does not depend on it and applies on e
   cannot keep one acoustic slot.
 - any completion limit: `max_completion_tokens` present. A limit ends the file with a `length`
   finish before its end token, and core returns the partial text of such an ending as success
-  (HLD Completeness), so the client would get a truncated transcript reported as complete. The
-  model needs no limit of its own: `--max-model-len` is sized for the longest file the frontend
-  admits (vehicle leaf, Deployment).
+  (HLD Completeness), so the client would get a truncated transcript reported as complete. A file
+  needs no limit: on the session path, on the model plugin's release core, `--max-model-len` bounds
+  no file, and on core's path the serving model plugin's documentation sizes it (vehicle leaf,
+  Deployment).
 - any non-default value of a sampling field that core forwards into the engine's sampling
   parameters: `temperature`, `top_p`, `top_k`, `min_p`, `frequency_penalty`, `presence_penalty`,
   `repetition_penalty`, `seed` and `watermarking`. A value equal to core's field default (for
@@ -424,12 +427,16 @@ an exceeded duration limit, and `VLLMValidationError`). The errors leaf's classi
 exceptions is authoritative.
 
 **Model length.** The model applies no input-length limit of its own and refuses no file for its
-length. A file whose tokens reach `--max-model-len` ends with a `length` finish; on a core without
-the pending change that turns such an ending into a failure, core returns the partial transcript
-as success, HTTP 200 on the route and a normal `RecognizeResponse` for `Recognize`. The frontend
-cannot compute a file's token count (it depends on the model's emission bound), so it adds no
-startup relation between its duration caps and `max_model_len`; the deployment guide sizes
-`--max-model-len` for the longest file either surface admits (vehicle leaf, Deployment).
+length. The frontend cannot compute a file's token count (it depends on the model's emission
+bound), so on either path it computes no token budget and adds no startup relation between its
+duration caps and `max_model_len`. On the session path a file is one stream, and on the model
+plugin's release core `--max-model-len` bounds the length of no stream, so a file's duration is
+bounded by `unary_max_decoded_duration_seconds` on both entries. On core's path a file whose
+tokens reach `--max-model-len` ends with a `length` finish; on a core without the pending change
+that turns such an ending into a failure, core returns the partial transcript as success, HTTP 200
+on the route and a normal `RecognizeResponse` for `Recognize`, and the serving model plugin's
+documentation sizes `--max-model-len` for files. The deployment guide states which bound applies
+on each path (vehicle leaf, Deployment).
 
 **Memory.** Request audio is held in bounded memory; no filesystem write, local spool or retained
 upload artifact is created on success, rejection, cancellation, disconnect, shutdown or failure.
@@ -577,7 +584,7 @@ failure.
 | Request fields | Explicit allowlist; explicit non-default sampling refused; inherited values not inspected | Pass unknown fields to core; refuse inherited values | Extra fields would reach the model unvalidated; inherited values are operator configuration |
 | File owners | Counted in `max_file_owners` inside the ingress cap | A shared cap | A backlog of waiting files must not refuse streams |
 | Equivalence reference | A factory session on the same server, which the model plugin runs at the file path's lookahead | A session on a server configured for another lookahead | The file runs at the configured lookahead, so only a session at that cadence compares exactly |
-| Model length | No startup relation between the frontend's duration caps and `max_model_len`; the deployment guide sizes `--max-model-len` for the longest file either surface admits | A startup check; projecting a model refusal of an over-length file | The frontend cannot compute a file's token count, which needs the model's emission bound; the model refuses no file for its length, so there is no refusal to project |
+| Model length | On either path, no token budget and no startup relation between the frontend's duration caps and `max_model_len`; on the session path `unary_max_decoded_duration_seconds` bounds a file's duration, and on core's path the serving model plugin's documentation sizes `--max-model-len` | A startup check; projecting a model refusal of an over-length file; per-lookahead `--max-model-len` counts in the deployment guide | The frontend cannot compute a file's token count, which needs the model's emission bound; on the model plugin's release core `--max-model-len` bounds no stream, and a session-path file is one; the model refuses no file for its length, so there is no refusal to project |
 | `Recognize` accounting | Outside the server-load counter | Count it too | The counter reports HTTP load; the synthetic request exists only to fix the engine request ID |
 | Gate placement | In the frontend, before `generate` | Core's queue | A queued file counts against the active-request limit and refuses streams |
 | Guard | `use_beam_search`, completion limits, non-default sampling fields and foreign `vllm_xargs` keys refused with 400 on the frontend's surfaces, independently of the model's own refusal | Ignore; pass through; rely on the model's refusal | Beam search cannot keep one slot; a completion limit ends a file early and core reports the truncated text as success; client extras would reach the model; the model's refusal depends on a pending core change |
@@ -611,7 +618,8 @@ failure.
 - Core serving: `vllm/entrypoints/speech_to_text/transcription/api_router.py`,
   `.../transcription/protocol.py`, `.../base/serving.py`, `.../base/utils.py`,
   `vllm/entrypoints/serve/utils/api_utils.py`, `vllm/envs.py` on `pdtgct/vllm` at
-  `9503e3b878` (the target core, carrying RFC 1 and RFC 2).
+  `fab1cba836` (the model plugin's release core, carrying RFC 1 with input-driven streams and
+  `token_values`, and RFC 2).
 - RFC 2 endpoint plugins: `docs/design/endpoint_plugins.md`; namespaced plugin routes:
   `docs/usage/security.md`.
 - Model plugin: `docs/intent/transcription/` (`FILE-*`), `docs/intent/registration/`.

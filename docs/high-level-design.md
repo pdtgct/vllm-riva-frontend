@@ -22,9 +22,11 @@ it onto vLLM core as an endpoint plugin, so that one `vllm serve` process with t
    Riva Realtime WebSocket) run on a session factory that the model plugin publishes. The factory
    is discovered by entry point and used through a structural protocol: neither package imports
    the other.
-3. **Complete files through core.** Riva `Recognize` and the frontend's
-   `POST /plugins/riva/v1/audio/transcriptions` both run on core's transcription service on the
-   same server, behind one frontend-owned in-flight file gate and request guard. Core's own
+3. **Complete files through the session factory or core.** Riva `Recognize` and the frontend's
+   `POST /plugins/riva/v1/audio/transcriptions` both run behind one frontend-owned in-flight file
+   gate and request guard, on one complete-file path chosen at startup: the session factory's
+   `transcribe_file`, which runs each file as one stream, when the factory declares
+   `supports_transcribe_file`, else core's transcription service on the same server. Core's own
    `POST /v1/audio/transcriptions` and `/v1/realtime` stay core's, outside the frontend's gate.
 
 ## Target users
@@ -103,7 +105,8 @@ flowchart LR
   GS -- streams --> SF
   WS -- streams --> SF
   GS -- files --> FR
-  FR --> TS
+  FR -- "transcribe_file" --> SF
+  FR -- "core's path" --> TS
   SF --> EN
   TS --> EN
   CR --> EN
@@ -127,7 +130,7 @@ header, so under `--api-key` it needs an intermediary that adds one.
 | gRPC servicer | `StreamingRecognize`, `Recognize`, `GetRivaSpeechRecognitionConfig`, health, reflection, on the frontend's own listener |
 | Path-scoped authentication | Middleware added in `attach_router`; applies core's configured `--api-key` tokens, through core's token check, to every HTTP and WebSocket request under `/plugins/riva/`; touches no other path |
 | Realtime WebSocket route | `/plugins/riva/v1/realtime`; serves a connection whose query is exactly `intent=transcription` and refuses any other query before accepting the connection, creating no owner or lease |
-| File route | `POST /plugins/riva/v1/audio/transcriptions`, added when core serves transcription; applies the ingress cap, file gate and guard, then calls core's transcription service |
+| File route | `POST /plugins/riva/v1/audio/transcriptions`, added when core serves transcription; applies the ingress cap, file gate and guard, then runs the file on the complete-file path: the factory's `transcribe_file`, or core's transcription service |
 | Realtime bootstrap | `POST /plugins/riva/v1/realtime/transcription_sessions`, returning the session defaults the WebSocket dialect echoes |
 | Audio frontend | Decode and resample to 16 kHz mono `float32` (μ-law, A-law, PCM16, RIFF/WAV) |
 | Error catalog | One mapping from frontend and seam failures to Riva gRPC status codes and NIM WebSocket error codes |
@@ -154,7 +157,9 @@ owners from the moment core sets it, before or without a `drain` call.
   `drain(deadline) -> list` of retained task faults (absolute `time.monotonic()` deadline) and
   `teardown_all() -> set` of tasks; a lease exposes `feed` (returns segment reports), `update_locale`
   (returns `None`), `flush` (returns the terminal segment report), `finish`, `abort`, `release` and
-  synchronous `teardown`.
+  synchronous `teardown`. A factory that declares `supports_transcribe_file` also offers
+  `transcribe_file(samples, *, locale, ...)`, which takes `open`'s options and returns a file's
+  per-utterance finals (files leaf, The session path).
 - **Cadence.** The cadence (the duration of audio the model processes per step) belongs to the
   model plugin, which runs every session and every complete file at the lookahead the server was
   started with, as a deployed Riva pipeline fixes its own. The frontend neither names nor reads a
@@ -280,20 +285,30 @@ owners from the moment core sets it, before or without a `drain` call.
   other fields of the files leaf before taking a gate permit. The model's own refusal of beam search
   and completion limits depends on a pending core change, and the frontend's guard does not depend
   on it.
+- **Path.** Once the session factory is known, `init_state` chooses one complete-file path for
+  both entries and logs it: the factory's `transcribe_file` when the factory declares
+  `supports_transcribe_file` (the session path: each file is one input-driven stream on its own
+  state slot, counted against the active-request limit like a stream), else core's transcription
+  service (core's path). Files are served only where core serves transcription (Capability, below),
+  on either path.
 - **HTTP route.** The frontend's route is `POST /plugins/riva/v1/audio/transcriptions`, beside
   core's `POST /v1/audio/transcriptions`, which it leaves unchanged. After the
   ingress cap admits it, it reads the request body into memory up to a configured bound (larger
   bodies get 413), parses the multipart form in memory with the frontend's bounded parser (no
   filesystem), applies core's upload limit (`VLLM_MAX_AUDIO_CLIP_FILESIZE_MB`) to the file part as
-  core's route would, refuses `use_beam_search` and completion limits with 400, takes a gate permit,
-  and calls core's transcription service with the audio bytes and a request built with an in-memory
-  upload. It returns core's response or event stream as core's route does, keeps core's server-load
-  accounting, and on client disconnect cancels the core request and releases the permit. The permit
-  is held until the response body has been sent. `init_state` checks that the body bound covers
-  core's upload limit. The service is core's internal serving class, which RFC 2 documents as not yet
-  a stable contract; the frontend pins it with tests.
-- **`Recognize`.** Converts the request's audio to an in-memory 16 kHz mono 16-bit WAV and calls the
-  same service through the same gate.
+  core's route would, refuses `use_beam_search` and completion limits with 400, and takes a gate
+  permit. On core's path it calls core's transcription service with the audio bytes and a request
+  built with an in-memory upload, returns core's response or event stream as core's route does,
+  keeps core's server-load accounting, and on client disconnect cancels the core request and
+  releases the permit. On the session path it decodes the upload in memory with core's audio
+  decoder, within `unary_max_decoded_duration_seconds`, calls `transcribe_file`, and builds core's
+  response shapes from the finals. The permit is held until the response body has been sent.
+  `init_state` checks that the body bound covers core's upload limit. Core's serving class and
+  decoder are internal, and RFC 2 documents the serving class as not yet a stable contract; the
+  frontend pins what it uses with tests.
+- **`Recognize`.** On core's path, converts the request's audio to an in-memory 16 kHz mono 16-bit
+  WAV and calls the same service through the same gate; on the session path, hands the decoded
+  samples to `transcribe_file` through the same gate and answers one result per utterance.
 - **Locale.** For `Recognize`, the client's locale is validated against the factory's `locales` and
   sent exactly as `vllm_xargs={"locale": ...}`; `language` carries the locale's language only when
   it is in the model's `supported_languages`, else `None` (also for `auto`). Languages core does not
@@ -301,7 +316,8 @@ owners from the moment core sets it, before or without a `drain` call.
   `language` unchanged, for the model to map, and accepts a client `vllm_xargs` whose only key is
   `locale`. Defaults follow the factory's `default_locale`, on every surface and in the
   realtime bootstrap response; when it is `None`, the client must name a locale.
-- **Capability.** `Recognize` and the HTTP route need the model's `transcription` task. Core
+- **Capability.** `Recognize` and the HTTP route need the model's `transcription` task, on either
+  path. Core
   attaches its transcription route only for such a model, so `attach_router` adds the frontend's
   file route only when core's `POST /v1/audio/transcriptions` is present (the frontend serves no
   translation route); without the task, `Recognize` answers
@@ -348,14 +364,19 @@ owners from the moment core sets it, before or without a `drain` call.
 - **Model contract the frontend relies on.** Tasks exactly `transcription` and `realtime`; complete
   files advance at most one chunk per engine step on their own state slot; the model refuses at
   startup a generation-config token limit or foreign EOS and applies no input-length limit of its
-  own, so `--max-model-len` must cover the longest file either frontend file surface admits
-  (vehicle leaf, Deployment). The
-  frontend's guard covers the per-request limits only. A file's host buffer is freed when the
-  engine reports the request finished, for any reason.
-- **Completeness.** A stream's transcript is final only after a normal close. For complete files,
-  core's serving returns text for an `error` or `abort` ending, and for a `length` ending at the
-  server's `--max-model-len`; an independent core fix will make those failures. Until it lands that
-  limitation stands for this model as for every model.
+  own. On the session path a file is one stream, and on the model plugin's release core
+  `--max-model-len` bounds the length of no stream, so the frontend's
+  `unary_max_decoded_duration_seconds` bounds a file's duration; on core's path the serving
+  model plugin's documentation sizes `--max-model-len` and the file limits. The frontend computes
+  no token budget on either path (vehicle leaf, Deployment). The
+  frontend's guard covers the per-request limits only. On core's path a file's host buffer is
+  freed when the engine reports the request finished, for any reason.
+- **Completeness.** A stream's transcript is final only after a normal close. On the session path
+  a complete file ends as a stream does: the frontend answers the finals the call returns,
+  and projects a refusal or failure the call raises as a stream's. On core's path, core's serving
+  returns text for an `error` or `abort` ending, and for a `length` ending at the server's
+  `--max-model-len`; an independent core fix will make those failures. Until it lands that
+  limitation stands on core's path for every model.
 - **Audio never touches the filesystem.** The frontend buffers audio in memory only, within
   configured bounds. Core's own file route is core's and spools large uploads as core does.
 - **Public sources.** The Riva and NIM surfaces are defined from public protocol, client and
@@ -377,12 +398,12 @@ module. Every spec ID cited in this repository resolves here or in the model plu
 | HTTP and WebSocket paths | Namespaced under `/plugins/riva/v1/`, as vLLM's security guide recommends for endpoint plugins; core's routes untouched | A dispatcher middleware claiming `/v1/realtime?intent=transcription` and an override of core's `POST /v1/audio/transcriptions`: the frontend would change core's own surfaces, and core's routes would depend on which plugins are loaded |
 | `--api-key` on the namespace | A path-scoped middleware from `attach_router` that takes core's configured tokens and calls core's token check; off only with no key configured and no core authentication installed, on only with a configured key and exactly one readable registration, and startup fails otherwise | Rely on core: its check covers only `/v1`, `/v2`, `/inference` and `/cohere`, so the namespace would be unauthenticated; a copy of the token check: two implementations of a security check; a FastAPI dependency on each route: covers only routes that declare it, not unknown paths under the prefix, and needs separate WebSocket handling; a change to core's prefixes: outside RFC 1 and RFC 2 |
 | Shutdown settlement | Graceful work within the deadline, then abort and await every owned task before `drain` ends, awaiting the factory's cleanup before closing it so no generation task is cancelled while it awaits the engine client's abort; `stop` settles in the same order | Return at the deadline with work still cancelling; a fixed wait in `stop`: RFC 2 requires owned work to be settled so that it cannot submit engine requests after the hook returns. Closing the factory with `teardown_all()` before its cleanup has ended: it cancels a generation task again while that task awaits the engine client's abort, and can interrupt the abort |
-| Complete-file HTTP route | A namespaced route with in-memory parsing, gate and guard, calling core's service | Middleware that buffers and replays the body to core's route: core's form parser spools large uploads to disk and the body is parsed twice; no guard: the model's own refusal depends on a pending core change, and without it beam search and completion limits break the model's single-slot file path |
+| Complete-file HTTP route | A namespaced route with in-memory parsing, gate and guard, running the chosen complete-file path (the factory's `transcribe_file`, or core's service) | Middleware that buffers and replays the body to core's route: core's form parser spools large uploads to disk and the body is parsed twice; no guard: the model's own refusal depends on a pending core change, and without it beam search and completion limits break the model's single-slot file path |
 | Stream cadence | Owned by the model plugin; `open` takes no cadence, and the reported model name stays `--served-model-name` | A cadence fixed in the frontend: startup fails on a deployment that serves another; the frontend reading the factory's default to pass it back to `open`: the frontend would carry a value it never uses; a cadence per request in `custom_configuration`: Riva documents no lookahead key, and stock clients send none; a model name per cadence: the reported name would differ from `--served-model-name` |
-| `Recognize` | Core's transcription service through the file gate | A stream at a long cadence: a second code path, and the model's file path exists for this |
+| `Recognize` | The factory's `transcribe_file` when the factory declares it, else core's transcription service, through the file gate | A stream at a long cadence: a second code path, and the model's file path exists for this |
 | Session seam | Entry-point discovery, structural protocol, error attributes read with `getattr` | Importing the model plugin: couples two packages that release separately |
 | Fault escalation | `request_shutdown()` on `engine_dead` or a collected retained fault | A failure latch: a state that outlives its cause |
-| NIM HTTP module | Its response handling is removed and core's service serves complete files; its bounded in-memory multipart parser and limits are kept for the file route | Keep the whole module beside core's route: two implementations of one capability |
+| NIM HTTP module | Its response handling is removed and the complete-file path serves complete files in core's response shapes; its bounded in-memory multipart parser and limits are kept for the file route | Keep the whole module beside core's route: two implementations of one capability |
 
 ## Success metrics
 
