@@ -44,10 +44,10 @@ jobs:
       # endpoint-plugin lifecycle, readiness and drain). Its Python sources
       # are importable from a checkout; the CPU requirements supply what
       # those imports need. The CPU tests need RFC 2 only (ING-EP-072), so
-      # the pin is RFC 2 without RFC 1: the head of vllm-project/vllm#67294
-      # (readiness and drain, on #65546), pdtgct/vllm branch
-      # endpoint-plugin-readiness-drain-review-20261111. It carries no stream
-      # deadline setting, as the target core carries none.
+      # the pin is RFC 2 without RFC 1: an earlier head of
+      # vllm-project/vllm#67294 (readiness and drain, on #65546), pdtgct/vllm
+      # branch endpoint-plugin-readiness-drain-review-20261111. It carries no
+      # stream deadline setting, as the target core carries none.
       - name: Check out vLLM core
         uses: actions/checkout@v4
         with:

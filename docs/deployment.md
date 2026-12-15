@@ -16,11 +16,9 @@ export VLLM_PLUGINS=riva_frontend,nemotron_asr_streaming
 
 vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b \
     --dtype float32 \
-    --enforce-eager \
-    --no-async-scheduling \
-    --no-enable-prefix-caching \
     --config-format nemotron_asr_streaming \
     --tokenizer-mode nemotron_asr_streaming \
+    --max-num-seqs 64 \
     --max-model-len 77000 \
     --shutdown-timeout 60 \
     --endpoint-plugin-drain-timeout 50 \
@@ -129,14 +127,21 @@ parallel sizes of 1, and slot count and active limit are read per engine.
 
 ## Model plugin settings
 
-The model plugin's own serve flags are the ones above (float32, eager, synchronous scheduling, no
-prefix caching, its config format and tokenizer mode).
+The model plugin's flags in the command above are the serve command of its README at v0.2.0rc2:
+`--dtype float32`, its config format and tokenizer mode, `--max-num-seqs 64` and
+`--max-model-len 77000`. That release runs on the model plugin's release core (README,
+Requirements).
 
+- The command sets no runner flag and no scheduling flag. On the release core, an unset
+  `--async-scheduling` means asynchronous scheduling, and core captures the model's segment graphs
+  through its capture hook. `--enforce-eager --no-async-scheduling` is the model plugin's
+  synchronous reference configuration, not its default; the model plugin's manual (Serving
+  configurations) says how to select it. Core resolves no prefix caching for this model, so the
+  command omits `--no-enable-prefix-caching`; passing it is harmless.
 - The command sets no lookahead, so the model plugin serves the checkpoint's default lookahead,
   which the checkpoint's model configuration sets. The reference checkpoint sets 3 (320 ms); a
-  checkpoint whose configuration sets another default serves that one, and `--max-model-len` must
-  be sized for it (below). Riva streams, complete files and core's own `/v1/realtime` all run at
-  the served cadence.
+  checkpoint whose configuration sets another default serves that one. Riva streams, complete
+  files and core's own `/v1/realtime` all run at the served cadence.
   To serve another cadence, set `num_lookahead_tokens` in `--hf-overrides` to one of the model
   plugin's implemented lookaheads (0, 1, 3, 6 or 13: 80, 160, 320, 560 or 1120 ms); clients cannot
   choose a cadence per request.
@@ -145,16 +150,23 @@ prefix caching, its config format and tokenizer mode).
   requires `num_lookahead_tokens` fails startup under this command; a factory whose `open`
   requires a cadence raises on every `open`, so the server starts and each stream ends with
   `internal`.
-- Size `--max-model-len` for core's decode-duration limit (`VLLM_MAX_AUDIO_DECODE_DURATION_S`,
-  600 s by default), which bounds both frontend file surfaces, at the served cadence. With lookahead `r`, `Q = (r + 1) * 10 + 1` tokens per
-  chunk and `C` whole chunks of `(r + 1) * 1280` samples at 16 kHz, a file needs
-  `1 + (C + 1) * Q + 1` tokens. At `r = 3` a 600 s file needs 76,918, covered by 77,000; at
-  `r = 6` it needs 76,114 and at `r = 13` 75,578. At `r = 1` it needs 78,773 and at `r = 0`
-  82,513, so a deployment that sets either override must raise `--max-model-len` to at least that
-  count. The frontend does not
-  compute this budget. The model applies no input-length limit of its own: core ends a request
-  that reaches `--max-model-len` with a `length` finish, and whether that is reported as a failure
-  depends on the core build.
+- On the release core, `--max-model-len` bounds the length of no stream, and a complete file that
+  the factory's `transcribe_file` serves is one stream, so it bounds no file either. The model
+  plugin refuses a value below 143, its README's command keeps 77,000, and its manual (Sizing
+  `--max-model-len`) gives the sizing and the memory a larger value costs. On this path the
+  frontend's own limit bounds a complete file's length: the file route and `Recognize` both admit
+  a file up to `unary_max_decoded_duration_seconds` (600 s by default), which startup keeps at or
+  below core's decode-duration limit (Complete files, below). The frontend does not compute a
+  token budget. With a model plugin whose factory does not declare `supports_transcribe_file`,
+  complete files use core's transcription service instead; size `--max-model-len` and file limits
+  from that model plugin's documentation.
+- Historical: under model plugin releases before v0.2.0rc1, on cores before input-driven streams,
+  core's transcription route ended a file at `--max-model-len` tokens, and this guide sized
+  `--max-model-len` for a file as long as core's decode-duration limit. With lookahead `r`,
+  `Q = (r + 1) * 10 + 1` tokens per chunk and `C` whole chunks of `(r + 1) * 1280` samples at
+  16 kHz, a file needed `1 + (C + 1) * Q + 1` tokens: a 600 s file needed 76,918 at `r = 3`,
+  76,114 at `r = 6`, 75,578 at `r = 13`, 78,773 at `r = 1` and 82,513 at `r = 0`, so a deployment
+  that set the override for `r = 1` or `r = 0` needed `--max-model-len` at least that count.
 
 ## Complete files
 
@@ -190,7 +202,8 @@ unauthenticated.
   neither `--api-key` nor `VLLM_API_KEY` set.
 - Core's `POST /v1/audio/transcriptions` is outside the frontend's ingress cap, file gate and
   guard, so it is not to be exposed to untrusted clients; they reach complete files through the
-  frontend's file route or `Recognize`.
+  frontend's file route or `Recognize`. This model plugin's model refuses every file request on
+  core's route, on every core.
 - The gRPC listener is outside `--api-key` and `VLLM_API_KEY`. It is not to be exposed to
   untrusted clients without an authenticating intermediary in front of it, or secured at the
   network layer.
