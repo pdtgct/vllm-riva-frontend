@@ -9,20 +9,25 @@ facets: [FILE, HTTP]
 ## Context and Design Philosophy
 
 Complete-file transcription has two frontend entry points on this server: the Riva `Recognize` RPC
-and the frontend's `POST /plugins/riva/v1/audio/transcriptions`. Both run on the same service,
-core's transcription serving (`OpenAIServingTranscription`), which sends a file to the model as one
-ordinary request. The model plugin makes that request walk the whole file through the streaming
-transition on its own state slot (`FILE-*` of the model plugin). This leaf is what the frontend adds
-in front of that service: the request guard, the in-flight file gate, locale transport, the bounded
-in-memory body handling for the HTTP route, and the `Recognize` adapter. Core's own
-`POST /v1/audio/transcriptions` runs on the same service and stays core's, outside this leaf's ingress
-cap, gate and guard.
+and the frontend's `POST /plugins/riva/v1/audio/transcriptions`. Both run on one complete-file path,
+chosen at startup. When the session factory declares `supports_transcribe_file`, it is the
+factory's `transcribe_file`, which runs the whole file as one input-driven stream and returns its
+per-utterance finals (The session path, below). Otherwise it is core's transcription serving
+(`OpenAIServingTranscription`), which sends a file to the model as one ordinary request, or as one
+input-driven stream for a model whose persistent state runs input-driven; a model plugin that
+serves files there walks the whole file through the streaming transition on its own state
+slot. This leaf is what the frontend adds in front of either path: the
+request guard, the in-flight file gate, locale transport, the bounded in-memory body handling for
+the HTTP route, and the `Recognize` adapter. Core's own `POST /v1/audio/transcriptions` runs on
+core's service and stays core's, outside this leaf's ingress cap, gate and guard.
 
 Principles:
 
-- **Core's service over re-implementation.** The frontend routes to core's service, keeps core's
-  response, error shape and server-load accounting, and adapts only the differences at the
-  boundary. Clients of the HTTP route get core's OpenAI-shaped response.
+- **Core's service over re-implementation.** On core's path the frontend routes to core's
+  service, keeps core's response, error shape and server-load accounting, and adapts only the
+  differences at the boundary. On the session path the factory's file call does the work, and the
+  frontend builds core's response shapes from its finals and keeps core's error shape. Clients of
+  the HTTP route get core's OpenAI-shaped response on either path.
 - **Files must not displace streams.** Files are admitted by a frontend gate before they enter
   core's queue, because a queued file counts against the engine's active-request limit and could
   make streams refuse admission.
@@ -33,12 +38,15 @@ Principles:
 - **Bounded and owned.** A file request is an owner task; its reads and waits are finite; a client
   disconnect releases everything it held.
 
-The service is core's internal serving class, which RFC 2 documents as not yet a stable contract.
-The frontend pins the parts it uses (the constructor-built state attribute, `create_transcription`,
-the request model, `read_upload_with_limit`, the request-ID derivation and the engine client's `abort`) with tests
-that fail when core changes them, including: a client-supplied `X-Request-Id` does not reach core;
-a file is one engine input (the model declares `max_audio_clip_s=None` and no explicit language
-detection, so core issues no chunk or language-detection requests with other IDs).
+On core's path the service is core's internal serving class, which RFC 2 documents as not yet a
+stable contract. The frontend pins the parts it uses (the constructor-built state attribute,
+`create_transcription`, the request model, `read_upload_with_limit`, the request-ID derivation and
+the engine client's `abort`) with tests that fail when core changes them, including: a
+client-supplied `X-Request-Id` does not reach core; on core's path a file has one engine request ID
+(one engine input, or for an input-driven model one stream of its chunk inputs; the model declares `max_audio_clip_s=None` and no
+explicit language detection, so core issues no chunk or language-detection requests with other
+IDs). On the session path a file is one input-driven stream that the factory's `transcribe_file`
+runs, with no engine request ID of the frontend's (The session path).
 
 ## Capability and route addition
 
@@ -114,10 +122,10 @@ pending core change; the frontend's guard does not depend on it and applies on e
 - `use_beam_search` true. Core's beam path resubmits fresh request ids with `max_tokens=1`, which
   cannot keep one acoustic slot.
 - any completion limit: `max_completion_tokens` present. A limit ends the file with a `length`
-  finish before its end token, and core returns the partial text of such an ending as success
-  (HLD Completeness), so the client would get a truncated transcript reported as complete. The
-  model needs no limit of its own: `--max-model-len` is sized for the longest file the frontend
-  admits (vehicle leaf, Deployment).
+  finish before its end token, and for an ordinary request on core's path core returns the
+  partial text of such an ending as success (HLD Completeness), so the client would get a truncated transcript reported as complete. A file
+  needs no completion limit: the frontend's duration caps bound its length, and the serving model
+  plugin's documentation sizes `--max-model-len` on either path (vehicle leaf, Deployment).
 - any non-default value of a sampling field that core forwards into the engine's sampling
   parameters: `temperature`, `top_p`, `top_k`, `min_p`, `frequency_penalty`, `presence_penalty`,
   `repetition_penalty`, `seed` and `watermarking`. A value equal to core's field default (for
@@ -215,7 +223,8 @@ with core's message and status.
 
 ### Locale on the route
 
-The route does not apply exact-locale transport. It forwards the client's `language` field to core
+On core's path the route does not apply exact-locale transport (the session path resolves the
+locale itself, The session path). It forwards the client's `language` field to core
 unchanged, and the model maps it to a locale (the model plugin's language rules). Absent `language`
 is the model's default. A client `vllm_xargs` is accepted only when it contains the single key
 `locale`: the value is validated against the factory's `locales` (`unknown_locale`, 400) and
@@ -225,7 +234,8 @@ does.
 
 ### Locale transport for `Recognize`
 
-Exact-locale transport applies to `Recognize`, whose clients name locales. `Recognize`:
+Exact-locale transport applies to `Recognize`, whose clients name locales. `Recognize` (on the
+session path, steps 1 and 2, and the locale goes to `transcribe_file` as `locale`):
 
 1. takes `language_code`, or `default_locale` when empty; when that is also `None`, the client must
    name one (`invalid_config_field` naming `language_code`);
@@ -423,13 +433,23 @@ model's `ValueError` from `get_generation_prompt`, decoder `ValueError`s such as
 an exceeded duration limit, and `VLLMValidationError`). The errors leaf's classification of raised
 exceptions is authoritative.
 
-**Model length.** The model applies no input-length limit of its own and refuses no file for its
-length. A file whose tokens reach `--max-model-len` ends with a `length` finish; on a core without
-the pending change that turns such an ending into a failure, core returns the partial transcript
-as success, HTTP 200 on the route and a normal `RecognizeResponse` for `Recognize`. The frontend
-cannot compute a file's token count (it depends on the model's emission bound), so it adds no
-startup relation between its duration caps and `max_model_len`; the deployment guide sizes
-`--max-model-len` for the longest file either surface admits (vehicle leaf, Deployment).
+**Model length.** The frontend cannot compute a file's token count (it depends on the model's
+emission bound), so on either path it computes no token budget, adds no startup relation between
+its duration caps and `max_model_len`, and derives no length refusal of its own. On either path
+the frontend bounds a file's duration: on the session path by `unary_max_decoded_duration_seconds`
+on both entries, on core's path by core's decode-duration limit on the route and by
+`unary_max_decoded_duration_seconds` on `Recognize`. The serving model plugin's documentation
+sizes `--max-model-len` on either path. On the session path a file is one stream: on the reference
+model plugin's release core `--max-model-len` bounds no stream, so the duration cap is a file's
+only length bound, and a refusal the factory's `transcribe_file` raises (for example the session's
+`input_capacity`) is projected as a stream's (The session path). On core's path the reference
+model plugin (v0.2.0rc2) refuses every file; historically its model applied no input-length limit
+there and refused no file for its length. For an ordinary request on core's path (a file core
+does not serve as an input-driven stream), a file whose tokens reach `--max-model-len` ends with
+a `length` finish, and on a core without the pending change that turns such an ending into a
+failure, core returns the partial transcript as success, HTTP 200 on the route and a normal
+`RecognizeResponse` for `Recognize`. The deployment guide states
+which bound applies on each path (vehicle leaf, Deployment).
 
 **Memory.** Request audio is held in bounded memory; no filesystem write, local spool or retained
 upload artifact is created on success, rejection, cancellation, disconnect, shutdown or failure.
@@ -577,7 +597,7 @@ failure.
 | Request fields | Explicit allowlist; explicit non-default sampling refused; inherited values not inspected | Pass unknown fields to core; refuse inherited values | Extra fields would reach the model unvalidated; inherited values are operator configuration |
 | File owners | Counted in `max_file_owners` inside the ingress cap | A shared cap | A backlog of waiting files must not refuse streams |
 | Equivalence reference | A factory session on the same server, which the model plugin runs at the file path's lookahead | A session on a server configured for another lookahead | The file runs at the configured lookahead, so only a session at that cadence compares exactly |
-| Model length | No startup relation between the frontend's duration caps and `max_model_len`; the deployment guide sizes `--max-model-len` for the longest file either surface admits | A startup check; projecting a model refusal of an over-length file | The frontend cannot compute a file's token count, which needs the model's emission bound; the model refuses no file for its length, so there is no refusal to project |
+| Model length | On either path, the frontend's duration caps bound a file, with no token budget, no startup relation between those caps and `max_model_len` and no length refusal of the frontend's own; the serving model plugin's documentation sizes `--max-model-len` on either path | A startup check; a frontend length refusal of an over-length file; per-lookahead `--max-model-len` counts in the deployment guide | The frontend cannot compute a file's token count, which needs the model's emission bound. On the session path a file is one stream, and on the reference model plugin's release core `--max-model-len` bounds no stream, so the duration cap is a file's only length bound; a refusal `transcribe_file` raises is the session's and is projected as a stream's. On core's path the frontend projects no model length refusal: a length-worded error from core is classified like any other (errors leaf) |
 | `Recognize` accounting | Outside the server-load counter | Count it too | The counter reports HTTP load; the synthetic request exists only to fix the engine request ID |
 | Gate placement | In the frontend, before `generate` | Core's queue | A queued file counts against the active-request limit and refuses streams |
 | Guard | `use_beam_search`, completion limits, non-default sampling fields and foreign `vllm_xargs` keys refused with 400 on the frontend's surfaces, independently of the model's own refusal | Ignore; pass through; rely on the model's refusal | Beam search cannot keep one slot; a completion limit ends a file early and core reports the truncated text as success; client extras would reach the model; the model's refusal depends on a pending core change |
@@ -593,7 +613,8 @@ failure.
 
 ### Deferred
 1. Partial transcripts after an engine error: core's serving returns text for an `error` or `abort`
-   ending today, for every model. A core change will make those failures; until it lands, a file
+   ending of an ordinary request today, for every model (a file core serves as one input-driven
+   stream raises on an `error` finish). A core change will make those failures; until it lands, a file
    whose request ends that way can return a partial transcript as success. The frontend does not
    inspect finish reasons.
 2. Exact-locale transport on the route for clients that cannot name a locale in `vllm_xargs`: they
@@ -611,7 +632,8 @@ failure.
 - Core serving: `vllm/entrypoints/speech_to_text/transcription/api_router.py`,
   `.../transcription/protocol.py`, `.../base/serving.py`, `.../base/utils.py`,
   `vllm/entrypoints/serve/utils/api_utils.py`, `vllm/envs.py` on `pdtgct/vllm` at
-  `9503e3b878` (the target core, carrying RFC 1 and RFC 2).
+  `fab1cba836` (the model plugin's release core, carrying RFC 1 with input-driven streams and
+  `token_values`, and RFC 2).
 - RFC 2 endpoint plugins: `docs/design/endpoint_plugins.md`; namespaced plugin routes:
   `docs/usage/security.md`.
 - Model plugin: `docs/intent/transcription/` (`FILE-*`), `docs/intent/registration/`.

@@ -157,9 +157,9 @@ Requirements).
   frontend's own limit bounds a complete file's length: the file route and `Recognize` both admit
   a file up to `unary_max_decoded_duration_seconds` (600 s by default), which startup keeps at or
   below core's decode-duration limit (Complete files, below). The frontend does not compute a
-  token budget. With a model plugin whose factory does not declare `supports_transcribe_file`,
-  complete files use core's transcription service instead; size `--max-model-len` and file limits
-  from that model plugin's documentation.
+  token budget. With any other model plugin, on either path, size `--max-model-len` and file
+  limits from that model plugin's documentation; when its factory does not declare
+  `supports_transcribe_file`, complete files use core's transcription service instead.
 - Historical: under model plugin releases before v0.2.0rc1, on cores before input-driven streams,
   core's transcription route ended a file at `--max-model-len` tokens, and this guide sized
   `--max-model-len` for a file as long as core's decode-duration limit. With lookahead `r`,

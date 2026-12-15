@@ -23,11 +23,10 @@ RATE = 16_000
 #: Core's decode-duration limit and its default, in seconds.
 DECODE_LIMIT_VARIABLE = "VLLM_MAX_AUDIO_DECODE_DURATION_S"
 DEFAULT_DECODE_LIMIT = 600
-#: The default lookahead the reference checkpoint's model configuration sets;
-#: the reference command serves it.
-DEFAULT_LOOKAHEAD = 3
 #: The lookaheads the guide offers as an override.
 OFFERED_LOOKAHEADS = (0, 1, 3, 6, 13)
+#: The smallest ``--max-model-len`` the model plugin starts with (v0.2.0rc2).
+MODEL_LEN_FLOOR = 143
 #: The model plugin's lookahead settings the reference command must not set.
 LOOKAHEAD_KEYS = ("supported_num_lookahead_tokens", "num_lookahead_tokens")
 
@@ -79,7 +78,12 @@ def flag_number(text: str, flag: str) -> float:
 
 
 def model_budget(seconds: float, lookahead: int) -> int:
-    """The model's worst-case token budget for a file of ``seconds``."""
+    """The historical worst-case token count of a file of ``seconds``.
+
+    Model plugin releases before v0.2.0rc1 ended a file on core's
+    transcription route at ``--max-model-len`` tokens; the guide keeps these
+    counts only as history.
+    """
     samples = int(seconds * RATE)
     chunk = (lookahead + 1) * 1280
     whole_chunks = samples // chunk
@@ -120,9 +124,10 @@ def decode_limit(text: str) -> float:
 def serve_command_failures(text: str) -> list[str]:
     """Why the guide's reference serve command fails ING-EP-078, if it does.
 
-    The command sets no lookahead, so it serves the checkpoint's default,
-    and its ``--max-model-len`` covers a file as long as core's
-    decode-duration limit at that lookahead.
+    The command sets no lookahead, so it serves the checkpoint's default; it
+    sets ``--max-model-len`` at or above the model plugin's floor, which
+    bounds no stream and so no file served by ``transcribe_file``; and a
+    changed decode-duration limit is stated.
     """
     failures: list[str] = []
     command = reference_command(text)
@@ -139,20 +144,24 @@ def serve_command_failures(text: str) -> list[str]:
             f"the guide changes {DECODE_LIMIT_VARIABLE} to {limit:g} s "
             "without stating the limit"
         )
-    needed = model_budget(limit, DEFAULT_LOOKAHEAD)
-    configured = flag_number(command, "--max-model-len")
-    if configured < needed:
+    configured = optional_flag_number(command, "--max-model-len")
+    if configured is None:
+        failures.append("the reference serve command sets no --max-model-len")
+    elif configured < MODEL_LEN_FLOOR:
         failures.append(
-            f"--max-model-len {configured:g} is below the {needed} tokens a "
-            f"{limit:g} s file needs at the default lookahead "
-            f"{DEFAULT_LOOKAHEAD}"
+            f"--max-model-len {configured:g} is below the model plugin's "
+            f"floor of {MODEL_LEN_FLOOR}"
         )
     return failures
 
 
+#: A fenced code block, opened by backticks or tildes.
+FENCE = r"(?ms)^[ \t]*(`{3,}|~{3,}).*?^[ \t]*\1"
+
+
 def statements(text: str) -> list[str]:
     """The guide's paragraphs and list items, outside fenced code."""
-    prose = re.sub(r"```.*?```", "\n\n", text, flags=re.S)
+    prose = re.sub(FENCE, "\n\n", text)
     items: list[str] = []
     for paragraph in re.split(r"\n\s*\n", prose):
         current: list[str] = []
@@ -176,6 +185,47 @@ def states(text: str, *patterns: str) -> bool:
         if all(re.search(p, plain, re.I) for p in patterns):
             return True
     return False
+
+
+#: The worst-case token-count formula, whitespace-insensitive.
+FORMULA = r"1\s*\+\s*\(\s*C\s*\+\s*1\s*\)\s*\*\s*Q\s*\+\s*1"
+#: How a statement marks a per-lookahead count as history.
+HISTORICAL_MARKS = (r"\bhistorical\b", r"before v0\.2\.0rc1\b")
+
+
+#: Whole numbers as the guide may write them: ``82,513``, ``82_513`` or
+#: ``82513``, of any length.
+NUMBER = r"\b\d{1,3}(?:[,_]\d{3})+\b|\b\d+\b"
+
+
+def gives_count(text: str, counts: set[int]) -> bool:
+    """Whether ``text`` carries the formula or one of ``counts``."""
+    numbers = {int(re.sub(r"[,_]", "", n)) for n in re.findall(NUMBER, text)}
+    return bool(re.search(FORMULA, text) or numbers & counts)
+
+
+def unmarked_counts(text: str) -> list[str]:
+    """Places that give a per-lookahead count not marked historical.
+
+    A place gives a count when it carries the worst-case formula
+    ``1 + (C + 1) * Q + 1``, or the value of that formula for a file as long
+    as the guide's decode-duration limit at a lookahead the guide offers. A
+    statement must mark it historical; a fenced code block cannot, so any
+    count there is reported.
+    """
+    limit = decode_limit(text)
+    counts = {model_budget(limit, r) for r in OFFERED_LOOKAHEADS}
+    found: list[str] = []
+    for item in statements(text):
+        plain = item.replace("`", "")
+        if gives_count(plain, counts) and not all(
+            re.search(p, plain, re.I) for p in HISTORICAL_MARKS
+        ):
+            found.append(item)
+    for block in re.finditer(FENCE, text):
+        if gives_count(block.group(0), counts):
+            found.append(block.group(0))
+    return found
 
 
 # @spec ING-EP-078
@@ -261,26 +311,108 @@ def test_reference_serve_command_sets_no_lookahead() -> None:
 
 
 # @spec ING-EP-078
-def test_guide_sizes_max_model_len_for_cores_decode_limit() -> None:
-    """``--max-model-len`` covers a file as long as core's decode limit.
+def test_reference_serve_command_passes_the_serve_command_check() -> None:
+    """No lookahead, ``--max-model-len`` at or above the plugin's floor.
 
-    The limit is ``VLLM_MAX_AUDIO_DECODE_DURATION_S`` (600 s unless the
-    guide changes it), not ``unary_max_decoded_duration_seconds``: the
-    frontend keeps that option at or below core's limit, so core's limit is
-    the longest file either file surface admits. The count is taken at the
-    checkpoint's default lookahead, which the reference command serves.
+    On the model plugin's release core ``--max-model-len`` bounds no stream,
+    and a file served by ``transcribe_file`` is one stream, so the command
+    needs no count sized for a file.
     """
     failures = serve_command_failures(guide_text())
     assert not failures, "\n".join(failures)
 
 
 # @spec ING-EP-078
-@pytest.mark.parametrize("lookahead", OFFERED_LOOKAHEADS)
-def test_guide_states_the_count_for_each_offered_lookahead(lookahead) -> None:
-    count = model_budget(decode_limit(guide_text()), lookahead)
-    assert states(
-        guide_text(), rf"\br\s*=\s*{lookahead}\b", rf"\b{count:,}\b"
-    ), f"the guide states that at r = {lookahead} a file needs {count:,}"
+def test_guide_marks_every_per_lookahead_count_historical() -> None:
+    unmarked = unmarked_counts(guide_text())
+    assert not unmarked, (
+        "per-lookahead --max-model-len counts are stated as current: "
+        + " | ".join(unmarked)
+    )
+
+
+# @spec ING-EP-078
+@pytest.mark.parametrize(
+    "prose, unmarked",
+    [
+        ("At `r = 1` a 600 s file needs 78,773 tokens.", 1),
+        ("Historical: before v0.2.0rc1, 82,513 at r = 0.", 0),
+        ("Historical: a 600 s file needed 76,918 at r = 3.", 1),
+        ("The README's command keeps `--max-model-len 77000`.", 0),
+        (
+            "Set `--max-model-len` to at least `1 + (C + 1) * Q + 1`, with "
+            "`Q = (r + 1) * 10 + 1`.",
+            1,
+        ),
+        (
+            "Historical: before v0.2.0rc1 a file needed "
+            "`1 + (C + 1) * Q + 1` tokens.",
+            0,
+        ),
+    ],
+    ids=[
+        "current",
+        "historical",
+        "unmarked-release",
+        "other-number",
+        "current-formula",
+        "historical-formula",
+    ],
+)
+def test_historical_count_check_accepts_only_marked_counts(
+    prose, unmarked
+) -> None:
+    assert len(unmarked_counts(f"Intro.\n\n- {prose}\n")) == unmarked
+
+
+# @spec ING-EP-078
+@pytest.mark.parametrize(
+    "length, unmarked",
+    [("82513", 1), ("82_513", 1), ("78773", 1), ("77000", 0), ("143", 0)],
+)
+def test_historical_count_check_reads_code_blocks(length, unmarked) -> None:
+    """A count set in a code block cannot be marked historical."""
+    text = (
+        "Historical: before v0.2.0rc1 a file needed more.\n\n"
+        f"```bash\nvllm serve m --max-model-len {length}\n```\n"
+    )
+    assert len(unmarked_counts(text)) == unmarked
+
+
+# @spec ING-EP-078
+def test_historical_count_check_reads_tilde_fences() -> None:
+    """A tilde fence is a code block too, and its comments mark nothing."""
+    text = (
+        "~~~bash\n# Historical: before v0.2.0rc1\n"
+        "vllm serve m --max-model-len 82513\n~~~\n"
+    )
+    assert statements(text) == []
+    assert len(unmarked_counts(text)) == 1
+
+
+#: A guide that lowers core's decode-duration limit to 60 s and states it.
+_LOWERED = (
+    "Core's `VLLM_MAX_AUDIO_DECODE_DURATION_S` is lowered to 60 s.\n\n"
+    "```bash\nexport VLLM_MAX_AUDIO_DECODE_DURATION_S=60\n```\n\n"
+)
+
+
+# @spec ING-EP-078
+@pytest.mark.parametrize(
+    "tail, unmarked",
+    [
+        ("- At r = 0 a 60 s file needs 8263 tokens.\n", 1),
+        ("- Historical: before v0.2.0rc1, 8,263 at r = 0.\n", 0),
+        ("```bash\nvllm serve m --max-model-len 8263\n```\n", 1),
+        ("```bash\nvllm serve m --max-model-len 77000\n```\n", 0),
+    ],
+    ids=["prose", "historical", "fenced", "other-number"],
+)
+def test_historical_count_check_follows_a_lowered_decode_limit(
+    tail, unmarked
+) -> None:
+    assert model_budget(60, 0) == 8_263
+    assert len(unmarked_counts(_LOWERED + tail)) == unmarked
 
 
 #: ING-EP-078's statements, each ``statement: patterns``.
@@ -307,12 +439,6 @@ LOOKAHEAD_STATEMENTS = {
     "clients cannot choose a cadence per request": (
         r"clients? cannot choose a cadence per request",
     ),
-    "a deployment setting an override needs --max-model-len at least that "
-    "count": (
-        r"\boverride",
-        r"--max-model-len",
-        r"at least",
-    ),
 }
 
 LOOKAHEAD_IDS = [
@@ -320,7 +446,48 @@ LOOKAHEAD_IDS = [
     "required-lookahead-fails",
     "cadence-open-internal",
     "no-per-request-cadence",
-    "override-budget",
+]
+
+#: ING-EP-078's complete-file statements, each ``statement: patterns``.
+FILE_STATEMENTS = {
+    "on the model plugin's release core --max-model-len bounds the length "
+    "of no stream, so it bounds no complete file that transcribe_file "
+    "serves": (
+        r"release core",
+        r"--max-model-len bounds the length of no stream",
+        r"\btranscribe_file\b",
+        r"bounds no (?:complete )?file",
+    ),
+    "the file route and Recognize admit a file up to "
+    "unary_max_decoded_duration_seconds (600 s by default), at or below "
+    "core's decode-duration limit": (
+        r"\bfile route\b",
+        r"\bRecognize\b",
+        r"admits? a file up to unary_max_decoded_duration_seconds",
+        r"\b600 s by default\b",
+        r"at or below core's decode-duration limit",
+    ),
+    "the frontend computes no token budget": (
+        r"\bfrontend (?:does not compute a|computes no) token budget",
+    ),
+    "with any other model plugin, on either path, --max-model-len and the "
+    "file limits are sized from that model plugin's documentation, and a "
+    "factory that does not declare supports_transcribe_file sends complete "
+    "files to core's transcription service": (
+        r"any other model plugin",
+        r"either path",
+        r"--max-model-len and (?:the )?file limits",
+        r"that model plugin's documentation",
+        r"does not declare supports_transcribe_file",
+        r"core's transcription service",
+    ),
+}
+
+FILE_IDS = [
+    "no-stream-bound",
+    "duration-bound",
+    "no-token-budget",
+    "other-plugins-defer",
 ]
 
 
@@ -339,34 +506,31 @@ _SERVE = "```bash\n{env}vllm serve m --max-model-len {length}{extra}\n```\n"
 _OVERRIDE = " \\\n    --hf-overrides '{\"num_lookahead_tokens\": 6}'"
 _RAISED = "export VLLM_MAX_AUDIO_DECODE_DURATION_S=1200\n"
 _STATED = "Core's `VLLM_MAX_AUDIO_DECODE_DURATION_S` is raised to 1200 s."
-_DEFAULT = model_budget(DEFAULT_DECODE_LIMIT, DEFAULT_LOOKAHEAD)
-_RAISED_BUDGET = model_budget(1200, DEFAULT_LOOKAHEAD)
 
 
 # @spec ING-EP-078
 @pytest.mark.parametrize(
     "env, length, extra, prose, expected",
     [
-        ("", 76_918, "", "", []),
-        ("", 76_917, "", "", ["600 s file"]),
-        (_RAISED, _RAISED_BUDGET, "", _STATED, []),
-        (_RAISED, _RAISED_BUDGET - 1, "", _STATED, ["1200 s file"]),
-        (_RAISED, _RAISED_BUDGET, "", "", ["without stating"]),
-        ("", 76_918, _OVERRIDE, "", ["sets num_lookahead_tokens"]),
+        ("", 77_000, "", "", []),
+        ("", MODEL_LEN_FLOOR, "", "", []),
+        ("", MODEL_LEN_FLOOR - 1, "", "", ["floor of 143"]),
+        (_RAISED, MODEL_LEN_FLOOR, "", _STATED, []),
+        (_RAISED, 77_000, "", "", ["without stating"]),
+        ("", 77_000, _OVERRIDE, "", ["sets num_lookahead_tokens"]),
     ],
     ids=[
-        "default-fits",
-        "default-short",
-        "raised-fits",
-        "raised-short",
+        "readme-value",
+        "at-floor",
+        "below-floor",
+        "raised-stated",
         "raised-unstated",
         "sets-lookahead",
     ],
 )
-def test_serve_command_check_follows_the_decode_limit_and_lookahead(
+def test_serve_command_check_follows_the_floor_decode_limit_and_lookahead(
     env, length, extra, prose, expected
 ) -> None:
-    assert _DEFAULT == 76_918
     command = _SERVE.format(env=env, length=length, extra=extra)
     text = command + "\n" + prose + "\n"
     failures = serve_command_failures(text)
@@ -376,14 +540,29 @@ def test_serve_command_check_follows_the_decode_limit_and_lookahead(
 
 
 # @spec ING-EP-078
+def test_serve_command_check_requires_max_model_len() -> None:
+    failures = serve_command_failures("```bash\nvllm serve m\n```\n")
+    assert failures == ["the reference serve command sets no --max-model-len"]
+
+
+# @spec ING-EP-078
 def test_only_the_reference_command_is_read_for_lookahead() -> None:
     """Prose and later blocks may name the lookahead settings."""
     text = (
-        _SERVE.format(env="", length=76_918, extra="")
+        _SERVE.format(env="", length=77_000, extra="")
         + "\nSet `num_lookahead_tokens` to serve another cadence.\n\n"
-        + _SERVE.format(env="", length=76_918, extra=_OVERRIDE)
+        + _SERVE.format(env="", length=77_000, extra=_OVERRIDE)
     )
     assert serve_command_failures(text) == []
+
+
+# @spec ING-EP-078
+@pytest.mark.parametrize("statement", list(FILE_STATEMENTS), ids=FILE_IDS)
+def test_guide_states_the_complete_file_bounds_of_both_paths(
+    statement,
+) -> None:
+    found = states(guide_text(), *FILE_STATEMENTS[statement])
+    assert found, f"the guide states that {statement}"
 
 
 #: ING-EP-104's statements, each ``statement: patterns``.
@@ -529,17 +708,21 @@ def test_guide_states_one_api_server_kill_grace_and_rust_frontend_unsupported(
     assert found, f"the guide states that {statement}"
 
 
-# @spec ING-EP-104, ING-EP-105
+# @spec ING-EP-078, ING-EP-104, ING-EP-105
 @pytest.mark.parametrize(
     "statement",
-    [*EXPOSURE_STATEMENTS, *OPERATION_STATEMENTS],
-    ids=[*EXPOSURE_IDS, *OPERATION_IDS],
+    [*FILE_STATEMENTS, *EXPOSURE_STATEMENTS, *OPERATION_STATEMENTS],
+    ids=[*FILE_IDS, *EXPOSURE_IDS, *OPERATION_IDS],
 )
 def test_statement_check_accepts_the_statement_and_not_scattered_terms(
     statement,
 ) -> None:
     """Each check accepts its own statement, not its terms spread apart."""
-    patterns = {**EXPOSURE_STATEMENTS, **OPERATION_STATEMENTS}[statement]
+    patterns = {
+        **FILE_STATEMENTS,
+        **EXPOSURE_STATEMENTS,
+        **OPERATION_STATEMENTS,
+    }[statement]
     assert states(f"Intro.\n\n- {statement}.\n", *patterns)
     words = statement.split()
     half = len(words) // 2

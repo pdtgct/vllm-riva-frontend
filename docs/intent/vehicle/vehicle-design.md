@@ -783,7 +783,7 @@ The set is deliberately the set of options with an operator-visible effect; prot
 | `grpc_config_envelope_max_bytes` | 65,536 | allowance for the non-audio part of a request |
 | `grpc_keepalive_seconds` | off | keepalive ping interval, applied as the server option `grpc.keepalive_time_ms` (the value times 1000); omit to disable |
 | `unary_max_encoded_audio_bytes` | 33,554,432 | encoded audio cap for `Recognize` |
-| `unary_max_decoded_duration_seconds` | 600 | decoded duration cap for `Recognize`; at most core's decode-duration limit |
+| `unary_max_decoded_duration_seconds` | 600 | decoded duration cap for `Recognize`, and for the file route on the session path; at most core's decode-duration limit |
 | `max_riff_header_bytes` | 1,048,576 | RIFF header scan bound; at most `unary_max_encoded_audio_bytes` |
 | `load_shed_max_sessions` | 64 | ingress cap; above `max_file_owners` |
 | `max_file_owners` | derived | file-owner sub-cap; default `max_concurrent_files + 2`, 0 while files are disabled or not served; at least `max_concurrent_files`, below `load_shed_max_sessions` |
@@ -852,26 +852,25 @@ The repository's deployment guide, `docs/deployment.md`, sets:
   requires `num_lookahead_tokens` fails startup under the reference command, and a factory whose
   `open` requires a cadence raises on every `open`, so the server starts and each stream ends with
   `internal`;
-- `--max-model-len` large enough for the longest file either frontend file surface admits, at the
-  served cadence (lookahead `r`). The frontend's file route admits a file up to core's
-  decode-duration limit (`VLLM_MAX_AUDIO_DECODE_DURATION_S`, 600 s by default), and `Recognize` up
-  to `unary_max_decoded_duration_seconds`, which `init_state` keeps at or below that limit; so
-  core's limit is the governing duration, and the guide states it whenever it changes it. The
-  model applies no input-length limit of its own: a file that reaches `--max-model-len` ends with
-  a `length` finish, and on a core without the pending change that turns such an ending into a
-  failure, core returns the partial transcript as success (HTTP 200 on the route, a normal
-  `Recognize` result). The worst-case token count of a file is `1 + (C + 1) * Q + 1` with `r` the
-  served lookahead, `Q = (r + 1) * 10 + 1` and `C` the number of whole cadence chunks of `(r + 1) * 1280`
-  samples. At the reference `r = 3` (`Q = 41`, 5,120 samples per chunk) a 600 s file needs at
-  least 76,918, and the deployment guide serves 77,000. A deployment at 1120 ms (`r = 13`,
-  `Q = 141`, 17,920 samples per chunk) needs 75,578, and one at 560 ms (`r = 6`, `Q = 71`, 8,960
-  samples per chunk) needs 76,114; 77,000 covers both. One at 160 ms (`r = 1`, `Q = 21`, 2,560
-  samples per chunk) needs 78,773, and one at 80 ms (`r = 0`, `Q = 11`, 1,280 samples per chunk)
-  needs 82,513; either override needs `--max-model-len` raised to at least that count. The
-  frontend does not compute this
-  count (it needs model-specific knowledge outside the structural seam); the formula and values
-  here are for operators. Core's own `POST /v1/audio/transcriptions` admits files up to the same
-  decode-duration limit, so the same value covers it.
+- `--max-model-len` as the serving model plugin's documentation sets it, on either complete-file
+  path; the frontend computes no token budget for a file (it would need model-specific knowledge
+  outside the structural seam). On the session path (a factory that declares
+  `supports_transcribe_file`) both frontend file surfaces run each file as one stream through the
+  factory's `transcribe_file` (files leaf, The session path), and bound its duration by
+  `unary_max_decoded_duration_seconds` (600 s by default), which `init_state` keeps at or below
+  core's decode-duration limit (`VLLM_MAX_AUDIO_DECODE_DURATION_S`); the guide states core's limit
+  whenever it changes it. With the reference model plugin's factory, which declares
+  `supports_transcribe_file`, on its release core `--max-model-len` bounds the length of no stream,
+  so it bounds no file either and the duration cap is a file's only length bound; that plugin
+  refuses a value below its floor (143 at v0.2.0rc2), and its README's command, which the guide
+  follows, keeps 77,000. On core's path (a factory that does not declare
+  `supports_transcribe_file`) the route admits a file up to core's decode-duration limit and
+  `Recognize` up to `unary_max_decoded_duration_seconds`, and an ordinary request there (a file
+  core does not serve as an input-driven stream) that reaches `--max-model-len` can end with a
+  `length` finish that core returns as success (HLD Completeness). The per-lookahead counts the
+  guide once required, a 600 s file at `1 + (C + 1) * Q + 1` tokens (76,918 at the reference
+  `r = 3`, up to 82,513 at `r = 0`), sized core's transcription route under model plugin releases
+  before v0.2.0rc1; the guide keeps them only as history.
 
 One API-server process is required: `init_state` refuses to start when `--api-server-count` is
 above 1 (startup checks). Data parallel size above 1 is refused at startup, because the model
@@ -1008,7 +1007,8 @@ passes.
   `vllm/entrypoints/cli/serve.py`.
 - vLLM's endpoint-plugin security guidance: `docs/usage/security.md` (namespaced plugin routes; the
   prefixes `--api-key` covers).
-- RFC 1 persistent state (the target core): `pdtgct/vllm` at `9503e3b878`, where
+- RFC 1 persistent state with input-driven streams (the model plugin's release core):
+  `pdtgct/vllm` at `fab1cba836`, where
   `vllm/v1/engine/async_llm.py` admits a persistent-state stream and raises
   `StreamAdmissionError` (`vllm/v1/engine/exceptions.py`) for a refused admission. A core with
   stream deadlines (the stream admission of vllm-project/vllm#67375) is outside the support

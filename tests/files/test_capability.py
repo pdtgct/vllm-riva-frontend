@@ -401,7 +401,7 @@ async def test_no_startup_relation_between_duration_and_model_len(
     files_env, caplog
 ):
     # A max_model_len far too small for a 600 s file still starts, with no
-    # warning about it: the deployment guide sizes ``--max-model-len``.
+    # warning about it: ``--max-model-len`` is the model plugin's to size.
     caplog.set_level(logging.WARNING)
     env = await files_env(engine={"max_model_len": 128})
     assert env.plugin.files_enabled is True

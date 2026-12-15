@@ -36,7 +36,7 @@ code. It is registered on the plugin's `grpc.aio.server()` (vehicle leaf).
 | RPC | Mapping |
 | --- | --- |
 | `StreamingRecognize` | session factory (below) |
-| `Recognize` | complete file on core's transcription service (files leaf); request handling below |
+| `Recognize` | complete file on the complete-file path, the factory's `transcribe_file` or core's transcription service (files leaf); request handling below |
 | `GetRivaSpeechRecognitionConfig` | static description (below) |
 
 ### `StreamingRecognize`

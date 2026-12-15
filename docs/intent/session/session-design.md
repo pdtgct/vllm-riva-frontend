@@ -722,8 +722,8 @@ every engine-facing task of its sessions, including the cleanup of a session who
 - Model plugin session design and specs: `pdtgct/vllm-nemotron-asr-streaming-plugin`
   `docs/intent/session/` (`SESS-FAC-*`, `SESS-OPEN-*`, `SESS-LEASE-*`, `SESS-LOC-*`, `SESS-EXP-001`,
   `SESS-OWN-*`, `SESS-ERR-*`).
-- RFC 1 client path (the target core): `vllm/v1/engine/async_llm.py` and
-  `vllm/v1/engine/exceptions.py` (`StreamAdmissionError`) on `pdtgct/vllm` at `9503e3b878`. A
+- RFC 1 client path (the model plugin's release core): `vllm/v1/engine/async_llm.py` and
+  `vllm/v1/engine/exceptions.py` (`StreamAdmissionError`) on `pdtgct/vllm` at `fab1cba836`. A
   core with stream deadlines (the stream admission of vllm-project/vllm#67375) is outside the
   support boundary.
 - High-level design: `docs/high-level-design.md`; vehicle leaf (stream bounds,
