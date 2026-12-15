@@ -367,8 +367,8 @@ owners from the moment core sets it, before or without a `drain` call.
   refuses experimental native burst (`experimental_native_burst`) at startup.
 - **Model contract the frontend relies on.** Tasks exactly `transcription` and `realtime`; complete
   files advance at most one chunk per engine step on their own state slot; the model refuses at
-  startup a generation-config token limit or foreign EOS and applies no input-length limit of its
-  own. The frontend bounds a file's duration on either path (on the session path by
+  startup a generation-config token limit or foreign EOS; historically, on core's path, it applied no
+  input-length limit of its own. The frontend bounds a file's duration on either path (on the session path by
   `unary_max_decoded_duration_seconds` on both entries; on core's path by core's decode-duration
   limit on the route and `unary_max_decoded_duration_seconds` on `Recognize`) and computes no
   token budget; the serving model plugin's documentation sizes `--max-model-len` on either path.

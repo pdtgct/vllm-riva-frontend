@@ -41,8 +41,9 @@ Principles:
 On core's path the service is core's internal serving class, which RFC 2 documents as not yet a
 stable contract. The frontend pins the parts it uses (the constructor-built state attribute,
 `create_transcription`, the request model, `read_upload_with_limit`, the request-ID derivation and
-the engine client's `abort`) with tests that fail when core changes them, including: a client-supplied `X-Request-Id` does not reach core;
-on core's path a file is one engine input (the model declares `max_audio_clip_s=None` and no
+the engine client's `abort`) with tests that fail when core changes them, including: a
+client-supplied `X-Request-Id` does not reach core; on core's path a file has one engine request ID
+(one engine input, or for an input-driven model one stream of its chunk inputs; the model declares `max_audio_clip_s=None` and no
 explicit language detection, so core issues no chunk or language-detection requests with other
 IDs). On the session path a file is one input-driven stream that the factory's `transcribe_file`
 runs, with no engine request ID of the frontend's (The session path).
