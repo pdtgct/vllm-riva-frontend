@@ -22,9 +22,11 @@ core's service and stays core's, outside this leaf's ingress cap, gate and guard
 
 Principles:
 
-- **Core's service over re-implementation.** The frontend routes to core's service, keeps core's
-  response, error shape and server-load accounting, and adapts only the differences at the
-  boundary. Clients of the HTTP route get core's OpenAI-shaped response.
+- **Core's service over re-implementation.** On core's path the frontend routes to core's
+  service, keeps core's response, error shape and server-load accounting, and adapts only the
+  differences at the boundary. On the session path the factory's file call does the work, and the
+  frontend builds core's response shapes from its finals and keeps core's error shape. Clients of
+  the HTTP route get core's OpenAI-shaped response on either path.
 - **Files must not displace streams.** Files are admitted by a frontend gate before they enter
   core's queue, because a queued file counts against the engine's active-request limit and could
   make streams refuse admission.
@@ -35,12 +37,14 @@ Principles:
 - **Bounded and owned.** A file request is an owner task; its reads and waits are finite; a client
   disconnect releases everything it held.
 
-The service is core's internal serving class, which RFC 2 documents as not yet a stable contract.
-The frontend pins the parts it uses (the constructor-built state attribute, `create_transcription`,
+On core's path the service is core's internal serving class, which RFC 2 documents as not yet a
+stable contract. The frontend pins the parts it uses (the constructor-built state attribute, `create_transcription`,
 the request model, `read_upload_with_limit`, the request-ID derivation and the engine client's `abort`) with tests
 that fail when core changes them, including: a client-supplied `X-Request-Id` does not reach core;
-a file is one engine input (the model declares `max_audio_clip_s=None` and no explicit language
-detection, so core issues no chunk or language-detection requests with other IDs).
+on core's path a file is one engine input (the model declares `max_audio_clip_s=None` and no
+explicit language detection, so core issues no chunk or language-detection requests with other
+IDs). On the session path a file is one input-driven stream that the factory's `transcribe_file`
+runs, with no engine request ID of the frontend's (The session path).
 
 ## Capability and route addition
 

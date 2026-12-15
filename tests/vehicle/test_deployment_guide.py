@@ -183,6 +183,8 @@ def states(text: str, *patterns: str) -> bool:
     return False
 
 
+#: The worst-case token-count formula, whitespace-insensitive.
+FORMULA = r"1\s*\+\s*\(\s*C\s*\+\s*1\s*\)\s*\*\s*Q\s*\+\s*1"
 #: How a statement marks a per-lookahead count as history.
 HISTORICAL_MARKS = (r"\bhistorical\b", r"before v0\.2\.0rc1\b")
 
@@ -190,8 +192,9 @@ HISTORICAL_MARKS = (r"\bhistorical\b", r"before v0\.2\.0rc1\b")
 def unmarked_counts(text: str) -> list[str]:
     """Statements that give a per-lookahead count not marked historical.
 
-    The counts are those of a file as long as the guide's decode-duration
-    limit, at every lookahead the guide offers.
+    A statement gives a count when it carries the worst-case formula
+    ``1 + (C + 1) * Q + 1``, or the value of that formula for a file as long
+    as the guide's decode-duration limit at a lookahead the guide offers.
     """
     limit = decode_limit(text)
     counts = {model_budget(limit, r) for r in OFFERED_LOOKAHEADS}
@@ -202,7 +205,8 @@ def unmarked_counts(text: str) -> list[str]:
             int(n.replace(",", ""))
             for n in re.findall(r"\b\d{1,3}(?:,\d{3})+\b|\b\d{5,}\b", plain)
         }
-        if numbers & counts and not all(
+        formula = re.search(FORMULA, plain)
+        if (formula or numbers & counts) and not all(
             re.search(p, plain, re.I) for p in HISTORICAL_MARKS
         ):
             found.append(item)
@@ -320,8 +324,25 @@ def test_guide_marks_every_per_lookahead_count_historical() -> None:
         ("Historical: before v0.2.0rc1, 82,513 at r = 0.", 0),
         ("Historical: a 600 s file needed 76,918 at r = 3.", 1),
         ("The README's command keeps `--max-model-len 77000`.", 0),
+        (
+            "Set `--max-model-len` to at least `1 + (C + 1) * Q + 1`, with "
+            "`Q = (r + 1) * 10 + 1`.",
+            1,
+        ),
+        (
+            "Historical: before v0.2.0rc1 a file needed "
+            "`1 + (C + 1) * Q + 1` tokens.",
+            0,
+        ),
     ],
-    ids=["current", "historical", "unmarked-release", "other-number"],
+    ids=[
+        "current",
+        "historical",
+        "unmarked-release",
+        "other-number",
+        "current-formula",
+        "historical-formula",
+    ],
 )
 def test_historical_count_check_accepts_only_marked_counts(
     prose, unmarked
