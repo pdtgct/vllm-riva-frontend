@@ -852,24 +852,25 @@ The repository's deployment guide, `docs/deployment.md`, sets:
   requires `num_lookahead_tokens` fails startup under the reference command, and a factory whose
   `open` requires a cadence raises on every `open`, so the server starts and each stream ends with
   `internal`;
-- `--max-model-len` as the model plugin's documentation sets it; the frontend computes no token
-  budget for a file (it would need model-specific knowledge outside the structural seam). With a
-  session factory that declares `supports_transcribe_file`, both frontend file surfaces run each
-  file as one stream through the factory's `transcribe_file` (files leaf, The session path), and on
-  the model plugin's release core `--max-model-len` bounds the length of no stream, so it bounds no
-  file either. The model plugin refuses a value below its floor (143 at v0.2.0rc2), and its
-  README's command, which the guide follows, keeps 77,000. A file's duration is then bounded by
-  `unary_max_decoded_duration_seconds` (600 s by default) on both the file route and `Recognize`,
-  which `init_state` keeps at or below core's decode-duration limit
-  (`VLLM_MAX_AUDIO_DECODE_DURATION_S`); the guide states core's limit whenever it changes it. With
-  a factory that does not declare `supports_transcribe_file`, files run on core's transcription
-  service, where the route admits a file up to core's decode-duration limit and `Recognize` up to
-  `unary_max_decoded_duration_seconds`; `--max-model-len` and the file limits are then sized from
-  that model plugin's documentation, and a file that reaches `--max-model-len` there can end with
-  a `length` finish that core returns as success (HLD Completeness). The per-lookahead counts the
-  guide once required, a 600 s file at `1 + (C + 1) * Q + 1` tokens (76,918 at the reference
-  `r = 3`, up to 82,513 at `r = 0`), sized core's transcription route under model plugin releases
-  before v0.2.0rc1; the guide keeps them only as history.
+- `--max-model-len` as the serving model plugin's documentation sets it, on either complete-file
+  path; the frontend computes no token budget for a file (it would need model-specific knowledge
+  outside the structural seam). On the session path (a factory that declares
+  `supports_transcribe_file`) both frontend file surfaces run each file as one stream through the
+  factory's `transcribe_file` (files leaf, The session path), and bound its duration by
+  `unary_max_decoded_duration_seconds` (600 s by default), which `init_state` keeps at or below
+  core's decode-duration limit (`VLLM_MAX_AUDIO_DECODE_DURATION_S`); the guide states core's limit
+  whenever it changes it. With the reference model plugin's factory, which declares
+  `supports_transcribe_file`, on its release core `--max-model-len` bounds the length of no stream,
+  so it bounds no file either and the duration cap is a file's only length bound; that plugin
+  refuses a value below its floor (143 at v0.2.0rc2), and its README's command, which the guide
+  follows, keeps 77,000. On core's path (a factory that does not declare
+  `supports_transcribe_file`) the route admits a file up to core's decode-duration limit and
+  `Recognize` up to `unary_max_decoded_duration_seconds`, and a file that reaches
+  `--max-model-len` there can end with a `length` finish that core returns as success (HLD
+  Completeness). The per-lookahead counts the guide once required, a 600 s file at
+  `1 + (C + 1) * Q + 1` tokens (76,918 at the reference `r = 3`, up to 82,513 at `r = 0`), sized
+  core's transcription route under model plugin releases before v0.2.0rc1; the guide keeps them
+  only as history.
 
 One API-server process is required: `init_state` refuses to start when `--api-server-count` is
 above 1 (startup checks). Data parallel size above 1 is refused at startup, because the model

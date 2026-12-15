@@ -297,12 +297,13 @@ owners from the moment core sets it, before or without a `drain` call.
   bodies get 413), parses the multipart form in memory with the frontend's bounded parser (no
   filesystem), applies core's upload limit (`VLLM_MAX_AUDIO_CLIP_FILESIZE_MB`) to the file part as
   core's route would, refuses `use_beam_search` and completion limits with 400, and takes a gate
-  permit. On core's path it calls core's transcription service with the audio bytes and a request
-  built with an in-memory upload, returns core's response or event stream as core's route does,
-  keeps core's server-load accounting, and on client disconnect cancels the core request and
+  permit. On core's path it calls core's transcription service with the audio bytes and a
+  request built with an in-memory upload, returns core's response or event stream as core's route
+  does, keeps core's server-load accounting, and on client disconnect cancels the core request and
   releases the permit. On the session path it decodes the upload in memory with core's audio
-  decoder, within `unary_max_decoded_duration_seconds`, calls `transcribe_file`, and builds core's
-  response shapes from the finals. The permit is held until the response body has been sent.
+  decoder, within `unary_max_decoded_duration_seconds`, calls `transcribe_file`, and builds
+  core's response shapes from the finals. The permit is held until the response body has been
+  sent.
   `init_state` checks that the body bound covers core's upload limit. Core's serving class and
   decoder are internal, and RFC 2 documents the serving class as not yet a stable contract; the
   frontend pins what it uses with tests.
@@ -318,14 +319,13 @@ owners from the moment core sets it, before or without a `drain` call.
   locale itself and passes it to `transcribe_file` as `locale`: `Recognize` validates the client's
   locale as above; the route takes `vllm_xargs.locale`, else a `language` that names the default
   locale's language or exactly one served locale's language, else the default, and refuses a
-  `language` that is not the locale's language. Defaults follow the factory's `default_locale`, on every surface and in the
-  realtime bootstrap response; when it is `None`, the client must name a locale.
+  `language` that is not the locale's language. Defaults follow the factory's `default_locale`,
+  on every surface and in the realtime bootstrap response; when it is `None`, the client must
+  name a locale.
 - **Capability.** `Recognize` and the HTTP route need the model's `transcription` task, on either
-  path. Core
-  attaches its transcription route only for such a model, so `attach_router` adds the frontend's
-  file route only when core's `POST /v1/audio/transcriptions` is present (the frontend serves no
-  translation route); without the task, `Recognize` answers
-  `UNIMPLEMENTED`. Every model entry and response names the model vLLM serves
+  path. Core attaches its transcription route only for such a model, so `attach_router` adds the
+  frontend's file route only when core's `POST /v1/audio/transcriptions` is present (the frontend
+  serves no translation route); without the task, `Recognize` answers `UNIMPLEMENTED`. Every model entry and response names the model vLLM serves
   (`--served-model-name`). `GetRivaSpeechRecognitionConfig` lists the model once per served locale with
   `type=online` and, when complete files are served, again per locale with `type=offline`; each
   entry names its `language_code` and the encodings and rates it accepts. Unsupported request
@@ -368,13 +368,15 @@ owners from the moment core sets it, before or without a `drain` call.
 - **Model contract the frontend relies on.** Tasks exactly `transcription` and `realtime`; complete
   files advance at most one chunk per engine step on their own state slot; the model refuses at
   startup a generation-config token limit or foreign EOS and applies no input-length limit of its
-  own. On the session path a file is one stream, and on the model plugin's release core
-  `--max-model-len` bounds the length of no stream, so the frontend's
-  `unary_max_decoded_duration_seconds` bounds a file's duration; on core's path the serving
-  model plugin's documentation sizes `--max-model-len` and the file limits. The frontend computes
-  no token budget on either path (vehicle leaf, Deployment). The
-  frontend's guard covers the per-request limits only. On core's path a file's host buffer is
-  freed when the engine reports the request finished, for any reason.
+  own. The frontend bounds a file's duration on either path (on the session path by
+  `unary_max_decoded_duration_seconds` on both entries; on core's path by core's decode-duration
+  limit on the route and `unary_max_decoded_duration_seconds` on `Recognize`) and computes no
+  token budget; the serving model plugin's documentation sizes `--max-model-len` on either path.
+  On the session path a file is one stream: on the reference model plugin's release core
+  `--max-model-len` bounds no stream, so the duration cap is a file's only length bound. On core's
+  path a file that reaches `--max-model-len` ends with a `length` finish (Completeness; vehicle
+  leaf, Deployment). The frontend's guard covers the per-request limits only. On core's path a
+  file's host buffer is freed when the engine reports the request finished, for any reason.
 - **Completeness.** A stream's transcript is final only after a normal close. On the session path
   a complete file ends as a stream does: the frontend answers the finals the call returns,
   and projects a refusal or failure the call raises as a stream's. On core's path, core's serving
@@ -404,7 +406,7 @@ module. Every spec ID cited in this repository resolves here or in the model plu
 | Shutdown settlement | Graceful work within the deadline, then abort and await every owned task before `drain` ends, awaiting the factory's cleanup before closing it so no generation task is cancelled while it awaits the engine client's abort; `stop` settles in the same order | Return at the deadline with work still cancelling; a fixed wait in `stop`: RFC 2 requires owned work to be settled so that it cannot submit engine requests after the hook returns. Closing the factory with `teardown_all()` before its cleanup has ended: it cancels a generation task again while that task awaits the engine client's abort, and can interrupt the abort |
 | Complete-file HTTP route | A namespaced route with in-memory parsing, gate and guard, running the chosen complete-file path (the factory's `transcribe_file`, or core's service) | Middleware that buffers and replays the body to core's route: core's form parser spools large uploads to disk and the body is parsed twice; no guard: the model's own refusal depends on a pending core change, and without it beam search and completion limits break the model's single-slot file path |
 | Stream cadence | Owned by the model plugin; `open` takes no cadence, and the reported model name stays `--served-model-name` | A cadence fixed in the frontend: startup fails on a deployment that serves another; the frontend reading the factory's default to pass it back to `open`: the frontend would carry a value it never uses; a cadence per request in `custom_configuration`: Riva documents no lookahead key, and stock clients send none; a model name per cadence: the reported name would differ from `--served-model-name` |
-| `Recognize` | The factory's `transcribe_file` when the factory declares it, else core's transcription service, through the file gate | A stream at a long cadence: a second code path, and the model's file path exists for this |
+| `Recognize` | The factory's `transcribe_file` when the factory declares it, else core's transcription service, through the file gate | A stream the frontend opens at a long cadence: the frontend would choose a cadence, which the model plugin owns; the factory's `transcribe_file` or core's file path exists for this |
 | Session seam | Entry-point discovery, structural protocol, error attributes read with `getattr` | Importing the model plugin: couples two packages that release separately |
 | Fault escalation | `request_shutdown()` on `engine_dead` or a collected retained fault | A failure latch: a state that outlives its cause |
 | NIM HTTP module | Its response handling is removed and the complete-file path serves complete files in core's response shapes; its bounded in-memory multipart parser and limits are kept for the file route | Keep the whole module beside core's route: two implementations of one capability |

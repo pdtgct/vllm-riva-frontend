@@ -189,27 +189,38 @@ FORMULA = r"1\s*\+\s*\(\s*C\s*\+\s*1\s*\)\s*\*\s*Q\s*\+\s*1"
 HISTORICAL_MARKS = (r"\bhistorical\b", r"before v0\.2\.0rc1\b")
 
 
-def unmarked_counts(text: str) -> list[str]:
-    """Statements that give a per-lookahead count not marked historical.
+#: Whole numbers as the guide may write them: ``82,513``, ``82_513`` or
+#: ``82513``.
+NUMBER = r"\b\d{1,3}(?:,\d{3})+\b|\b\d{1,3}(?:_\d{3})+\b|\b\d{5,}\b"
 
-    A statement gives a count when it carries the worst-case formula
+
+def gives_count(text: str, counts: set[int]) -> bool:
+    """Whether ``text`` carries the formula or one of ``counts``."""
+    numbers = {int(re.sub(r"[,_]", "", n)) for n in re.findall(NUMBER, text)}
+    return bool(re.search(FORMULA, text) or numbers & counts)
+
+
+def unmarked_counts(text: str) -> list[str]:
+    """Places that give a per-lookahead count not marked historical.
+
+    A place gives a count when it carries the worst-case formula
     ``1 + (C + 1) * Q + 1``, or the value of that formula for a file as long
-    as the guide's decode-duration limit at a lookahead the guide offers.
+    as the guide's decode-duration limit at a lookahead the guide offers. A
+    statement must mark it historical; a fenced code block cannot, so any
+    count there is reported.
     """
     limit = decode_limit(text)
     counts = {model_budget(limit, r) for r in OFFERED_LOOKAHEADS}
     found: list[str] = []
     for item in statements(text):
         plain = item.replace("`", "")
-        numbers = {
-            int(n.replace(",", ""))
-            for n in re.findall(r"\b\d{1,3}(?:,\d{3})+\b|\b\d{5,}\b", plain)
-        }
-        formula = re.search(FORMULA, plain)
-        if (formula or numbers & counts) and not all(
+        if gives_count(plain, counts) and not all(
             re.search(p, plain, re.I) for p in HISTORICAL_MARKS
         ):
             found.append(item)
+    for block in re.findall(r"```.*?```", text, flags=re.S):
+        if gives_count(block, counts):
+            found.append(block)
     return found
 
 
@@ -350,6 +361,20 @@ def test_historical_count_check_accepts_only_marked_counts(
     assert len(unmarked_counts(f"Intro.\n\n- {prose}\n")) == unmarked
 
 
+# @spec ING-EP-078
+@pytest.mark.parametrize(
+    "length, unmarked",
+    [("82513", 1), ("82_513", 1), ("78773", 1), ("77000", 0), ("143", 0)],
+)
+def test_historical_count_check_reads_code_blocks(length, unmarked) -> None:
+    """A count set in a code block cannot be marked historical."""
+    text = (
+        "Historical: before v0.2.0rc1 a file needed more.\n\n"
+        f"```bash\nvllm serve m --max-model-len {length}\n```\n"
+    )
+    assert len(unmarked_counts(text)) == unmarked
+
+
 #: ING-EP-078's statements, each ``statement: patterns``.
 LOOKAHEAD_STATEMENTS = {
     "the deployment needs a model plugin release whose open takes only the "
@@ -405,13 +430,16 @@ FILE_STATEMENTS = {
     "the frontend computes no token budget": (
         r"\bfrontend (?:does not compute a|computes no) token budget",
     ),
-    "with a factory that does not declare supports_transcribe_file, "
-    "complete files use core's transcription service and --max-model-len "
-    "and the file limits are sized from that model plugin's documentation": (
-        r"does not declare supports_transcribe_file",
-        r"complete files use core's transcription service",
+    "with any other model plugin, on either path, --max-model-len and the "
+    "file limits are sized from that model plugin's documentation, and a "
+    "factory that does not declare supports_transcribe_file sends complete "
+    "files to core's transcription service": (
+        r"any other model plugin",
+        r"either path",
         r"--max-model-len and (?:the )?file limits",
         r"that model plugin's documentation",
+        r"does not declare supports_transcribe_file",
+        r"core's transcription service",
     ),
 }
 
@@ -419,7 +447,7 @@ FILE_IDS = [
     "no-stream-bound",
     "duration-bound",
     "no-token-budget",
-    "core-path-defers",
+    "other-plugins-defer",
 ]
 
 

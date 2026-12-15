@@ -156,6 +156,46 @@ async def test_without_core_s_service_files_stay_disabled(
     )
 
 
+# @spec ING-FILE-081
+async def test_no_startup_relation_to_model_len_on_the_session_path(
+    files_env, clock, caplog
+):
+    # A max_model_len far too small for a 600 s file still starts the
+    # session path, with no warning about it: the frontend computes no
+    # token budget, and ``--max-model-len`` is the model plugin's to size.
+    caplog.set_level(logging.WARNING)
+    env = await files_env(
+        factory=FileFactory(clock=clock), engine={"max_model_len": 128}
+    )
+    assert env.plugin.file_path == "session"
+    assert env.plugin.files_enabled is True
+    messages = [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno >= logging.WARNING
+        and r.name.startswith("vllm_riva_frontend")
+    ]
+    assert not any("max_model_len" in m for m in messages), messages
+
+
+# @spec ING-FILE-081, ING-FILE-097
+async def test_a_length_worded_call_error_is_no_length_refusal(session_env):
+    """The frontend derives no length refusal from the call's error.
+
+    A raised exception without ``session_error`` is projected as the seam
+    projects it, ``internal``, never as ``request_too_large``.
+    """
+    env = await session_env()
+    env.file_factory.file_script.append(
+        Raise(ValueError("file exceeds max_model_len: 80000 > 76800"))
+    )
+    outcome = await _call(env, recognize_request(pcm16_bytes(pcm16_sine(0.2))))
+    assert outcome.response is None
+    assert outcome.status is grpc.StatusCode.INTERNAL, outcome.details
+    assert not outcome.details.startswith("request_too_large:")
+    assert env.plugin.file_gate.in_flight == 0
+
+
 # ------------------------------------------------------------ Recognize
 
 

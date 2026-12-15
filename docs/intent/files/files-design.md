@@ -38,9 +38,9 @@ Principles:
   disconnect releases everything it held.
 
 On core's path the service is core's internal serving class, which RFC 2 documents as not yet a
-stable contract. The frontend pins the parts it uses (the constructor-built state attribute, `create_transcription`,
-the request model, `read_upload_with_limit`, the request-ID derivation and the engine client's `abort`) with tests
-that fail when core changes them, including: a client-supplied `X-Request-Id` does not reach core;
+stable contract. The frontend pins the parts it uses (the constructor-built state attribute,
+`create_transcription`, the request model, `read_upload_with_limit`, the request-ID derivation and
+the engine client's `abort`) with tests that fail when core changes them, including: a client-supplied `X-Request-Id` does not reach core;
 on core's path a file is one engine input (the model declares `max_audio_clip_s=None` and no
 explicit language detection, so core issues no chunk or language-detection requests with other
 IDs). On the session path a file is one input-driven stream that the factory's `transcribe_file`
@@ -122,9 +122,8 @@ pending core change; the frontend's guard does not depend on it and applies on e
 - any completion limit: `max_completion_tokens` present. A limit ends the file with a `length`
   finish before its end token, and core returns the partial text of such an ending as success
   (HLD Completeness), so the client would get a truncated transcript reported as complete. A file
-  needs no limit: on the session path, on the model plugin's release core, `--max-model-len` bounds
-  no file, and on core's path the serving model plugin's documentation sizes it (vehicle leaf,
-  Deployment).
+  needs no completion limit: the frontend's duration caps bound its length, and the serving model
+  plugin's documentation sizes `--max-model-len` on either path (vehicle leaf, Deployment).
 - any non-default value of a sampling field that core forwards into the engine's sampling
   parameters: `temperature`, `top_p`, `top_k`, `min_p`, `frequency_penalty`, `presence_penalty`,
   `repetition_penalty`, `seed` and `watermarking`. A value equal to core's field default (for
@@ -432,17 +431,21 @@ model's `ValueError` from `get_generation_prompt`, decoder `ValueError`s such as
 an exceeded duration limit, and `VLLMValidationError`). The errors leaf's classification of raised
 exceptions is authoritative.
 
-**Model length.** The model applies no input-length limit of its own and refuses no file for its
-length. The frontend cannot compute a file's token count (it depends on the model's emission
-bound), so on either path it computes no token budget and adds no startup relation between its
-duration caps and `max_model_len`. On the session path a file is one stream, and on the model
-plugin's release core `--max-model-len` bounds the length of no stream, so a file's duration is
-bounded by `unary_max_decoded_duration_seconds` on both entries. On core's path a file whose
-tokens reach `--max-model-len` ends with a `length` finish; on a core without the pending change
-that turns such an ending into a failure, core returns the partial transcript as success, HTTP 200
-on the route and a normal `RecognizeResponse` for `Recognize`, and the serving model plugin's
-documentation sizes `--max-model-len` for files. The deployment guide states which bound applies
-on each path (vehicle leaf, Deployment).
+**Model length.** The frontend cannot compute a file's token count (it depends on the model's
+emission bound), so on either path it computes no token budget, adds no startup relation between
+its duration caps and `max_model_len`, and derives no length refusal of its own. On either path
+the frontend bounds a file's duration: on the session path by `unary_max_decoded_duration_seconds`
+on both entries, on core's path by core's decode-duration limit on the route and by
+`unary_max_decoded_duration_seconds` on `Recognize`. The serving model plugin's documentation
+sizes `--max-model-len` on either path. On the session path a file is one stream: on the reference
+model plugin's release core `--max-model-len` bounds no stream, so the duration cap is a file's
+only length bound, and a refusal the factory's `transcribe_file` raises (for example the session's
+`input_capacity`) is projected as a stream's (The session path). On core's path the reference
+model applies no input-length limit of its own and refuses no file for its length; a file whose
+tokens reach `--max-model-len` ends with a `length` finish, and on a core without the pending
+change that turns such an ending into a failure, core returns the partial transcript as success,
+HTTP 200 on the route and a normal `RecognizeResponse` for `Recognize`. The deployment guide states
+which bound applies on each path (vehicle leaf, Deployment).
 
 **Memory.** Request audio is held in bounded memory; no filesystem write, local spool or retained
 upload artifact is created on success, rejection, cancellation, disconnect, shutdown or failure.
@@ -590,7 +593,7 @@ failure.
 | Request fields | Explicit allowlist; explicit non-default sampling refused; inherited values not inspected | Pass unknown fields to core; refuse inherited values | Extra fields would reach the model unvalidated; inherited values are operator configuration |
 | File owners | Counted in `max_file_owners` inside the ingress cap | A shared cap | A backlog of waiting files must not refuse streams |
 | Equivalence reference | A factory session on the same server, which the model plugin runs at the file path's lookahead | A session on a server configured for another lookahead | The file runs at the configured lookahead, so only a session at that cadence compares exactly |
-| Model length | On either path, no token budget and no startup relation between the frontend's duration caps and `max_model_len`; on the session path `unary_max_decoded_duration_seconds` bounds a file's duration, and on core's path the serving model plugin's documentation sizes `--max-model-len` | A startup check; projecting a model refusal of an over-length file; per-lookahead `--max-model-len` counts in the deployment guide | The frontend cannot compute a file's token count, which needs the model's emission bound; on the model plugin's release core `--max-model-len` bounds no stream, and a session-path file is one; the model refuses no file for its length, so there is no refusal to project |
+| Model length | On either path, the frontend's duration caps bound a file, with no token budget, no startup relation between those caps and `max_model_len` and no length refusal of the frontend's own; the serving model plugin's documentation sizes `--max-model-len` on either path | A startup check; a frontend length refusal of an over-length file; per-lookahead `--max-model-len` counts in the deployment guide | The frontend cannot compute a file's token count, which needs the model's emission bound. On the session path a file is one stream, and on the reference model plugin's release core `--max-model-len` bounds no stream, so the duration cap is a file's only length bound; a refusal `transcribe_file` raises is the session's and is projected as a stream's. On core's path the reference model refuses no file for its length, so there is no model refusal to project |
 | `Recognize` accounting | Outside the server-load counter | Count it too | The counter reports HTTP load; the synthetic request exists only to fix the engine request ID |
 | Gate placement | In the frontend, before `generate` | Core's queue | A queued file counts against the active-request limit and refuses streams |
 | Guard | `use_beam_search`, completion limits, non-default sampling fields and foreign `vllm_xargs` keys refused with 400 on the frontend's surfaces, independently of the model's own refusal | Ignore; pass through; rely on the model's refusal | Beam search cannot keep one slot; a completion limit ends a file early and core reports the truncated text as success; client extras would reach the model; the model's refusal depends on a pending core change |
