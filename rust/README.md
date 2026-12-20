@@ -73,4 +73,5 @@ field value of the wrong type is refused with the frontend's own
 `invalid_config_field` error, where the Python route answers with the host's
 validation error.
 
-Not yet built: authentication of the frontend's routes.
+The frontend's HTTP routes apply the host's API-key check; the gRPC surface
+applies none, as in the Python frontend.

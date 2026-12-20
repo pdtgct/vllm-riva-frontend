@@ -199,7 +199,9 @@ impl Served {
         slot.set(Arc::clone(&frontend));
         let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let http = http_listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(http_listener, router(slot)).await });
+        tokio::spawn(
+            async move { axum::serve(http_listener, router(slot, Arc::new(|_| true))).await },
+        );
         let listener = tokio::spawn(grpc::serve(frontend, listener, shutdown.clone(), grace));
         Self {
             address,

@@ -103,7 +103,7 @@ pub fn riva_extension(server: Server, shutdown: CancellationToken) -> Result<Ser
     let config = server.config().clone();
     let (handle_tx, handle_rx) = oneshot::channel();
     let slot = FrontendSlot::default();
-    let routes = http::router(slot.clone());
+    let routes = slot.clone();
     tokio::spawn(async move {
         if let Err(error) = serve(riva, config, handle_rx, slot, shutdown.clone()).await {
             error!(error = format!("{error:#}"), "the Riva surface failed");
@@ -112,8 +112,14 @@ pub fn riva_extension(server: Server, shutdown: CancellationToken) -> Result<Ser
     });
     Ok(server.router_extension_with_server(move |router, handle| {
         // The receiver is gone only if the Riva task has already failed.
+        let server = handle.clone();
         let _ = handle_tx.send(handle);
-        router.merge(routes)
+        // The server guards its own prefixes only: the frontend's routes
+        // apply the same API-key check themselves.
+        router.merge(http::router(
+            routes,
+            Arc::new(move |headers| server.is_authorized(headers)),
+        ))
     }))
 }
 

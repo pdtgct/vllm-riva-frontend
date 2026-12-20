@@ -31,13 +31,13 @@ vllm-riva-nemotron = { path = "../nemotron" }
 # The vLLM branch `rust-frontend-engine-extension`: the extension entry point
 # (vllm-project/vllm#74422), the server handle, and persistent-state streams
 # in the engine-core client.
-vllm-chat = { git = "https://github.com/pdtgct/vllm", rev = "7b5cb0b7920a0a9ae90b06dca345aef5e458b6ad" }
-vllm-cmd = { git = "https://github.com/pdtgct/vllm", rev = "7b5cb0b7920a0a9ae90b06dca345aef5e458b6ad" }
-vllm-engine-core-client = { git = "https://github.com/pdtgct/vllm", rev = "7b5cb0b7920a0a9ae90b06dca345aef5e458b6ad" }
-vllm-llm = { git = "https://github.com/pdtgct/vllm", rev = "7b5cb0b7920a0a9ae90b06dca345aef5e458b6ad" }
-vllm-server = { git = "https://github.com/pdtgct/vllm", rev = "7b5cb0b7920a0a9ae90b06dca345aef5e458b6ad" }
-vllm-text = { git = "https://github.com/pdtgct/vllm", rev = "7b5cb0b7920a0a9ae90b06dca345aef5e458b6ad" }
-vllm-tokenizer = { git = "https://github.com/pdtgct/vllm", rev = "7b5cb0b7920a0a9ae90b06dca345aef5e458b6ad" }
+vllm-chat = { git = "https://github.com/pdtgct/vllm", rev = "75ca970f0055486220204599649157c92777affc" }
+vllm-cmd = { git = "https://github.com/pdtgct/vllm", rev = "75ca970f0055486220204599649157c92777affc" }
+vllm-engine-core-client = { git = "https://github.com/pdtgct/vllm", rev = "75ca970f0055486220204599649157c92777affc" }
+vllm-llm = { git = "https://github.com/pdtgct/vllm", rev = "75ca970f0055486220204599649157c92777affc" }
+vllm-server = { git = "https://github.com/pdtgct/vllm", rev = "75ca970f0055486220204599649157c92777affc" }
+vllm-text = { git = "https://github.com/pdtgct/vllm", rev = "75ca970f0055486220204599649157c92777affc" }
+vllm-tokenizer = { git = "https://github.com/pdtgct/vllm", rev = "75ca970f0055486220204599649157c92777affc" }
 
 [dev-dependencies]
 expect-test = "1.5.1"

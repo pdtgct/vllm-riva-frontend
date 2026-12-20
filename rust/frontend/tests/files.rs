@@ -65,7 +65,7 @@ async fn send(slot: &FrontendSlot, content_type: Option<&str>, body: Vec<u8>) ->
         request = request.header("content-type", content_type);
     }
     let request = request.body(Body::from(body)).unwrap();
-    let response = router(slot.clone()).oneshot(request).await.unwrap();
+    let response = router(slot.clone(), Arc::new(|_| true)).oneshot(request).await.unwrap();
     let status = response.status().as_u16();
     let body = response.into_body().collect().await.unwrap().to_bytes();
     (status, String::from_utf8_lossy(&body).into_owned())

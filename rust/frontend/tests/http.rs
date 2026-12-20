@@ -17,7 +17,7 @@ use crate::support::{Scripted, ScriptedFactory};
 
 async fn get(slot: &FrontendSlot, path: &str) -> String {
     let request = Request::get(path).body(Body::empty()).unwrap();
-    let response = router(slot.clone()).oneshot(request).await.unwrap();
+    let response = router(slot.clone(), Arc::new(|_| true)).oneshot(request).await.unwrap();
     let status = response.status().as_u16();
     let body = response.into_body().collect().await.unwrap().to_bytes();
     format!("{status} {}", String::from_utf8_lossy(&body))
@@ -56,4 +56,45 @@ async fn operational_routes_answer_before_and_after_the_frontend_serves() {
         ]
     "#]]
     .assert_debug_eq(&answers);
+}
+
+#[tokio::test]
+async fn every_route_is_behind_the_hosts_check_but_options() {
+    let slot = FrontendSlot::default();
+    let guarded = |method: &str, path: &str, token: Option<&str>| {
+        let mut request = Request::builder().method(method).uri(format!("/plugins/riva/v1/{path}"));
+        if let Some(token) = token {
+            request = request.header("authorization", token);
+        }
+        let authorize = Arc::new(|headers: &axum::http::HeaderMap| {
+            headers.get("authorization").is_some_and(|token| token == "Bearer secret")
+        });
+        let app = router(slot.clone(), authorize);
+        async move {
+            let response = app.oneshot(request.body(Body::empty()).unwrap()).await.unwrap();
+            let status = response.status().as_u16();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            format!("{status} {}", String::from_utf8_lossy(&body))
+        }
+    };
+    let answers = [
+        guarded("GET", "health/live", None).await,
+        guarded("GET", "health/live", Some("Bearer other")).await,
+        guarded("GET", "realtime?intent=transcription", None).await,
+        guarded("POST", "audio/transcriptions", None).await,
+        guarded("POST", "realtime/transcription_sessions", None).await,
+        guarded("OPTIONS", "health/live", None).await,
+        guarded("GET", "health/live", Some("Bearer secret")).await,
+    ];
+    expect_test::expect![[r#"
+        [
+            "401 {\"error\":\"Unauthorized\"}",
+            "401 {\"error\":\"Unauthorized\"}",
+            "401 {\"error\":\"Unauthorized\"}",
+            "401 {\"error\":\"Unauthorized\"}",
+            "401 {\"error\":\"Unauthorized\"}",
+            "405 ",
+            "200 {\"message\":\"live\",\"object\":\"health.response\",\"status\":\"live\"}",
+        ]
+    "#]].assert_debug_eq(&answers);
 }
