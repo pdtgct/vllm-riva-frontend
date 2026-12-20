@@ -88,6 +88,7 @@ impl Frontend {
             &self.served_model,
             &*self.factory,
             Rpc::Recognize,
+            None,
         )?;
         let mut audio = request.audio.as_slice();
         files::check_encoded_size(config, audio, FIELDS.audio)?;

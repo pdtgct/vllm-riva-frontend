@@ -185,6 +185,27 @@ async fn sections_that_ask_for_nothing_are_accepted() {
         "{}",
         status.message()
     );
+
+    // A rider on the first message is rejected with the configuration, not
+    // ahead of it: the configuration's first rejection still leads.
+    let mut first = configure(
+        RecognitionConfig {
+            speech_contexts: vec![SpeechContext {
+                phrases: vec!["vLLM".to_owned()],
+                boost: 10.0,
+            }],
+            ..pcm16(AudioEncoding::LinearPcm, 16_000)
+        },
+        false,
+    );
+    first.runtime_config.insert("force_eou".to_owned(), "true".to_owned());
+    let status = stream(&served, vec![first]).await.unwrap_err();
+    assert_eq!(status.code(), Code::Unimplemented, "{}", status.message());
+    assert!(
+        status.message().contains("invalid_config_field (runtime_config)"),
+        "{}",
+        status.message()
+    );
 }
 
 #[tokio::test]

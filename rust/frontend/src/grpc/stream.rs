@@ -218,19 +218,19 @@ impl Frontend {
             )
             .to_status());
         };
-        if !runtime_config.is_empty() {
-            return Err(FrontendError::field(
+        let rider = (!runtime_config.is_empty()).then(|| {
+            FrontendError::field(
                 Code::InvalidConfigField,
                 "runtime_config",
                 "the request-level rider is not supported",
             )
-            .to_status());
-        }
+        });
         let validated = validate::recognition_config(
             &streaming.config.unwrap_or_default(),
             &self.served_model,
             &*self.factory,
             Rpc::StreamingRecognize,
+            rider,
         )
         .map_err(|error| error.to_status())?;
         let projection = Projection {

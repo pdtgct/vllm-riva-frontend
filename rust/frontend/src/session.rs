@@ -52,7 +52,29 @@ pub struct SegmentReport {
 impl SegmentReport {
     /// The audio the model has processed, in seconds.
     pub fn processed_seconds(&self) -> f32 {
-        self.processed_samples as f32 / SAMPLE_RATE_HZ as f32
+        // Divided in f64, as the Python frontend does, then narrowed.
+        (self.processed_samples as f64 / f64::from(SAMPLE_RATE_HZ)) as f32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A sample count that f32 cannot hold exactly still divides exactly.
+    #[test]
+    fn processed_seconds_divides_before_narrowing() {
+        let report = SegmentReport {
+            text: String::new(),
+            closed: None,
+            processed_samples: 16_777_219,
+            words: None,
+        };
+        assert_eq!(
+            report.processed_seconds(),
+            (16_777_219.0_f64 / 16_000.0) as f32
+        );
+        assert_ne!(report.processed_seconds(), 16_777_219_u64 as f32 / 16_000.0);
     }
 }
 

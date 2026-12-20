@@ -165,6 +165,7 @@ pub(crate) fn recognition_config(
     served_model: &str,
     factory: &dyn SessionFactory,
     rpc: Rpc,
+    rider: Option<FrontendError>,
 ) -> Result<Validated, FrontendError> {
     let capabilities = factory.capabilities();
     let mut rejections = Vec::new();
@@ -290,6 +291,9 @@ pub(crate) fn recognition_config(
             rejections.push(error);
             None
         });
+    // A rejection of the message that carried the configuration joins the
+    // configuration's own, last, so one status names them all.
+    rejections.extend(rider);
 
     match format {
         Some(format) if rejections.is_empty() => Ok(Validated {
