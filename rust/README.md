@@ -63,6 +63,9 @@ Verified: the gRPC surface against a mock session; session logic against the
 Python session code; the engine session against a scripted engine; checkpoint
 loading against a synthetic checkpoint; `frontend --dry-run` on the binary.
 
+vLLM's Python decoder reads the session's requests
+(`server/tests/python_wire.rs`, run with `--ignored`).
+
 Not yet verified: a run against the Python engine with the model plugin, and
 a stock Riva client against the binary. The Realtime bootstrap and WebSocket
 routes and the file route are tested against a scripted session.

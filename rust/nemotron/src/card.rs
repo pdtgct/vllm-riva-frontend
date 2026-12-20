@@ -20,6 +20,14 @@ use crate::timebase::FrameGeometry;
 /// header carries.
 pub const RIGHT_CONTEXTS: [u32; 5] = [0, 1, 3, 6, 13];
 
+/// The most labels one encoder frame emits.
+const MAX_SYMBOLS_PER_STEP: u32 = 10;
+/// The per-unit token bound of every geometry: the widest geometry's
+/// `right_context + 1` encoder frames of at most [`MAX_SYMBOLS_PER_STEP`]
+/// labels each, one optional end-of-utterance token and the park token. A
+/// stream's requests carry it as their token limit.
+pub const MAX_EMISSION_TOKENS: u32 = (RIGHT_CONTEXTS[4] + 1) * MAX_SYMBOLS_PER_STEP + 2;
+
 /// The stream chunk carrier's offset from the blank label.
 const CARRIER_OFFSET: u32 = 2;
 /// The end-of-utterance token's offset from the blank label.

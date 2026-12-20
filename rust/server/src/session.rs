@@ -27,7 +27,7 @@ use vllm_riva_frontend::session::{
     Capabilities, OpenOptions, SegmentReport, Session, SessionError, SessionFactory,
     SessionFailure, SessionRefusal,
 };
-use vllm_riva_nemotron::card::Card;
+use vllm_riva_nemotron::card::{Card, MAX_EMISSION_TOKENS};
 use vllm_riva_nemotron::options::resolve_window;
 use vllm_riva_nemotron::packer::{Packer, Unit};
 use vllm_riva_nemotron::segments::{
@@ -126,6 +126,8 @@ impl NemotronFactory {
         let park = self.card.blank + 1;
         EngineCoreSamplingParams {
             temperature: 0.0,
+            // A unit's whole emission fits the limit, so no unit ends on it.
+            max_tokens: MAX_EMISSION_TOKENS,
             eos_token_id: Some(park),
             all_stop_token_ids: [park].into(),
             extra_args: (!extra_args.is_empty()).then_some(extra_args),
