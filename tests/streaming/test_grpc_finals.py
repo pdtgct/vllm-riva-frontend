@@ -241,9 +241,18 @@ async def test_each_closed_segment_is_one_final_and_the_stream_goes_on(finals):
     await call.wait()
 
     call.assert_ok()
-    assert call.interims == ["we go", "we go to work", "it is", "it is time"]
-    assert call.finals == ["we go to work.", "it is time."]
-    first, last = (r.results[0] for r in call.final_responses)
+    # One response per audio message, then one finalization response; a
+    # message's interim is its last report's, when that report is open.
+    assert [
+        [(x.alternatives[0].transcript, x.is_final) for x in r.results]
+        for r in call.responses
+    ] == [
+        [("we go", False)],
+        [("we go to work.", True), ("it is", False)],
+        [("it is time", False)],
+        [("it is time.", True)],
+    ]
+    first, last = (x for r in call.responses for x in r.results if x.is_final)
     assert first.audio_processed == pytest.approx(10240 / 16000)
     assert last.audio_processed == pytest.approx(16000 / 16000)
     assert lease.names()[-3:] == ["flush", "finish", "release"]
@@ -303,6 +312,7 @@ async def test_finals_carry_words_and_interims_carry_none(finals):
             [
                 Report(0, "we", None, 0),
                 Report(0, "we go.", "model", 5120, words=words),
+                Report(1, "it", None, 5120),
             ]
         ),
     )
@@ -312,9 +322,10 @@ async def test_finals_carry_words_and_interims_carry_none(finals):
     await call.wait()
 
     call.assert_ok()
-    interim = call.interim_responses[0].results[0].alternatives[0]
-    assert len(interim.words) == 0
-    final = call.final_responses[0].results[0]
+    final, interim_result = call.final_responses[0].results
+    assert not interim_result.is_final
+    interim = interim_result.alternatives[0]
+    assert (interim.transcript, len(interim.words)) == ("it", 0)
     alternative = final.alternatives[0]
     assert [
         (w.word, w.start_time, w.end_time, w.confidence)
@@ -463,7 +474,9 @@ async def test_finals_the_tail_closes_precede_the_terminal_final(finals):
     # The tail's interim is not sent; its final precedes the terminal one.
     assert call.interims == ["we"]
     assert call.finals == ["we go", "it"]
-    seconds = [r.results[0].audio_processed for r in call.final_responses]
+    # Both finals travel in the one finalization response.
+    assert len(call.final_responses) == 1
+    seconds = [x.audio_processed for x in call.final_responses[0].results]
     assert seconds == pytest.approx([0.02, 340 / 16000])
 
 
@@ -532,3 +545,50 @@ async def test_decoding_waits_for_each_slice_to_be_fed(finals, monkeypatch):
     await call.wait()
     call.assert_ok()
     assert sum(decoded) == UNIT_SAMPLES + 320
+
+
+# @spec ING-GRPC-002, ING-LIFE-002
+async def test_n_messages_with_interims_off_get_n_plus_one_responses(finals):
+    """NVIDIA's public streaming client pairs response i with message i."""
+    call = start_stream(finals, [config_request(interim_results=False)])
+    lease = await opened(finals, call)
+    lease.script(
+        "feed",
+        Return([Report(0, "we", None, 320)]),
+        Return([Report(0, "we go.", "model", 640), Report(1, "it", None, 640)]),
+        Return([]),
+    )
+    lease.script("flush", Return(Report(1, "it is", "terminal", 1280)))
+    for _ in range(3):
+        call.push(audio_request(AUDIO))
+    call.half_close()
+    await call.wait()
+    call.assert_ok()
+    assert [
+        [(x.alternatives[0].transcript, x.is_final) for x in r.results]
+        for r in call.responses
+    ] == [[], [("we go.", True)], [], [("it is", True)]]
+
+
+# @spec ING-GRPC-002, ING-GRPC-016
+async def test_a_forced_feed_without_reports_keeps_the_audio_results(finals):
+    call = start_stream(finals, [config_request()])
+    lease = await opened(finals, call)
+    lease.script(
+        "feed",
+        Return([Report(0, "we go.", "model", 320), Report(1, "it", None, 320)]),
+        Return([]),
+    )
+    lease.script("flush", Return(Report(1, "", "terminal", 320)))
+    request = audio_request(AUDIO)
+    request.runtime_config["force_eou"] = "true"
+    call.push(request)
+    call.half_close()
+    await call.wait()
+    call.assert_ok()
+    # The forced feed returned nothing, so the audio feed's last report
+    # stays the message's last report.
+    assert [
+        [(x.alternatives[0].transcript, x.is_final) for x in r.results]
+        for r in call.responses
+    ] == [[("we go.", True), ("it", False)], [("", True)]]

@@ -116,7 +116,7 @@ async def test_session_opens_with_the_validated_locale(served):
 
 
 # @spec ING-GRPC-002, ING-CORE-019
-async def test_every_report_with_text_is_an_interim_changed_or_not(
+async def test_each_message_carries_its_last_open_report_as_the_interim(
     served,
 ):
     call = start_stream(served, [config_request(interim_results=True)])
@@ -133,11 +133,14 @@ async def test_every_report_with_text_is_an_interim_changed_or_not(
     await until(lambda: len(lease.accepted) >= 4, what="four feeds")
     call.half_close()
     await call.wait()
-    # One interim per unit report with text, as the NIM sends them; a feed
-    # that reports nothing sends nothing.
-    assert call.interims == ["hel", "hel", "hel", "hello"]
-    for response in call.interim_responses:
-        assert response.results[0].is_final is False
+    # One response per audio message: its last report, when open with text,
+    # is the one interim, changed or not; a feed that reports nothing gets a
+    # response with no results.
+    assert [
+        [(x.alternatives[0].transcript, x.is_final) for x in r.results]
+        for r in call.responses[:4]
+    ] == [[("hel", False)], [("hel", False)], [], [("hello", False)]]
+    assert len(call.responses) == 5
 
 
 # @spec ING-GRPC-002

@@ -67,15 +67,32 @@ reachable on the streaming surfaces for legal messages from the pre-submit layer
 reserved there. (It remains reachable from the model plugin's session capacity limits, errors
 leaf.)
 
-Response messages are `StreamingRecognizeResponse` with one result holding one alternative whose
-`transcript` is the text of one segment (see End-of-utterance below). `feed` returns segment
-reports in unit order; when `interim_results` is true, every report of an open segment with text is
-sent with `is_final=false`, one per unit, whether or not its text changed, and each segment the
-session closes with text that is not whitespace only is sent as one result with `is_final=true`.
-Client half-close maps to `flush` (session leaf): after `finish` and `release` succeed and before
-the server closes the stream, the servicer sends the finals of the segments the finalization tail
-closed and then exactly one terminal final, the terminal report's text, empty when it has none. The same finals,
-then gRPC `OK`, are what a shutdown finalization produces at drain (vehicle and session leaves). A
+The servicer writes exactly one `StreamingRecognizeResponse` for each request message after the
+first that it handles without ending the stream, and writes it once every `feed` call for that
+message has returned, the `force_segment` call of a `force_eou` rider included. A message on which
+the stream fails (a later `streaming_config`, a refused rider, a refused RIFF header, a failed
+`feed`, cancellation or a deadline) gets no response; the stream ends with its status instead. A
+message that calls no `feed` (bytes of a RIFF header not yet resolved, bytes past the header's
+`data` length, an empty `audio_content`, a `force_eou` the factory cannot honour) gets its response,
+with no results, once it is handled. The model plugin's `feed` returns only after the model has
+produced the outcome of every unit the call completed (`SESS-IN`), so the response follows the
+model's processing of the message's audio; audio short of a unit stays buffered in the session and
+is processed with a later message. The frontend relies on that behaviour and does not check it; the
+response count does not depend on it. Each result holds one alternative whose `transcript` is the
+text of one segment (see End-of-utterance below). `feed` returns segment reports in unit order;
+the message's response holds, in that order, one result with `is_final=true` for each segment the
+message's `feed` calls closed with text that is not whitespace only, then, when `interim_results`
+is true and the last report of all of the message's `feed` calls is an open segment report whose
+text is not whitespace only, one result with `is_final=false` holding that text, whether or not it
+changed. A message whose reports produce no result gets a response with no results; with
+`interim_results` true a client therefore receives at most one interim per message, not one per
+unit. Client half-close maps to
+`flush` (session leaf): after `finish` and `release` succeed and before the server closes the
+stream, the servicer writes one further response holding the finals of the segments the
+finalization tail closed and then exactly one terminal final, the terminal report's text, empty
+when it has none. The same response, then gRPC `OK`, is what a shutdown finalization produces at
+drain (vehicle and session leaves). A stream of N audio messages therefore carries N responses,
+then one finalization response. A
 final result also carries `audio_processed`: the report's `processed_samples` (the real 16 kHz
 samples in the units the model has completed, padding excluded) divided by 16000; an interim
 carries it too. The alternative's `confidence` is 1.0 on an interim and on a final with text and
@@ -116,8 +133,8 @@ fails until the field is dispositioned. Rejected fields answer `INVALID_ARGUMENT
 | `enable_word_time_offsets` | honoured on `StreamingRecognize` when the factory declares `supports_word_time_offsets`: words on finals; otherwise, and on `Recognize`, rejected when true |
 | `enable_separate_recognition_per_channel` | rejected when true (mono only) |
 | `model` | honoured: empty or the served identity; any other value is rejected naming `model` |
-| `speech_contexts` | rejected when non-empty (word boosting; `unsupported_capability`) |
-| `diarization_config` | rejected when `enable_speaker_diarization` is true or any field is set (`unsupported_capability`) |
+| `speech_contexts` | accepted when no context lists a phrase, whatever its `boost`; rejected when any context lists a phrase (word boosting; `unsupported_capability`) |
+| `diarization_config` | accepted when `enable_speaker_diarization` is false, whatever its other fields; rejected when it is true (`unsupported_capability`) |
 | `custom_configuration` | rejected when non-empty |
 | `endpointing_config` | on `StreamingRecognize`, dispositioned as End-of-utterance below states; on `Recognize`, rejected when any field is non-zero (`unsupported_capability`) |
 
@@ -366,7 +383,9 @@ The first update's sections are dispositioned field for field like the gRPC tabl
 `input_audio_transcription.language` follows the locale rule. While the factory's `default_locale`
 is set, the default object round-trips without rejection; when it is `None`, the default object's
 language is empty and the client must name a locale. A section becomes non-default only through
-its enable toggle, non-zero windows or non-emptiness. A non-empty `input_audio_transcription.prompt` and `modalities` other than
+its enable toggle, non-zero windows or non-emptiness; the gRPC table's acceptance of a phrase-free
+`speech_contexts` and a disabled `diarization_config` with other fields set does not extend to
+these sections. A non-empty `input_audio_transcription.prompt` and `modalities` other than
 `["text"]` are `invalid_config_field` naming `prompt` or `modalities`: they are scalar or
 default-shaped fields, not capability sections. `id`, `object`, `client_secret` and
 `provenance` are echo keys, not configuration. Unknown keys answer `invalid_config_field` naming the
@@ -412,8 +431,8 @@ client field selects it. Both open it with `strip_punctuation=True` when the fac
 of both dialects, so a client that omits the field gets text without punctuation, lowercased, as
 from the public Speech NIM. A forced end-of-utterance (`force_eou`, above) closes the open segment
 at the end of the audio the message carried; the session pads to the unit boundary and counts only
-real samples in `processed_samples`. A forced report with empty text sends nothing on gRPC and
-nothing on Realtime; the next final starts a new segment either way. Every stream ends with
+real samples in `processed_samples`. A forced report with empty text adds no result on gRPC and
+sends nothing on Realtime; the next final starts a new segment either way. Every stream ends with
 exactly one terminal final, empty when no text remains: on gRPC one `is_final=true` result, on
 Realtime the cumulative `completed` of a session that reached its first `commit`.
 
@@ -431,6 +450,8 @@ a black-box run against the public Speech NIM 1.5.1 (2026-12-13), not a merge ga
 | Streaming cadence | The model plugin's; the frontend passes none | A frontend constant; a `custom_configuration` key | The lookahead is the model's setting; Riva documents no key for it; one cadence for both streaming surfaces |
 | Configuration listing shape | One entry per type and locale, types `online` and `offline`, singular `language_code` | One entry per type listing every locale in `language_codes`; type `streaming` | The stock scripts select `online` or `offline` entries and group them by the singular `language_code`; the online filter excludes `streaming`, and a plural `language_codes` leaves the grouping key empty |
 | `verbatim_transcripts`, punctuation | `verbatim_transcripts` accepted under either value; `enable_automatic_punctuation` honoured on streams where the factory can strip, else accepted under either value | Reject the non-default | The canonical tools send a value by default; rejecting a default breaks the stock client; the public Speech NIM strips punctuation and lowercases when the field is false |
+| Streaming response framing | One response per request message after the first, written after `feed` returns for all of its audio, results possibly empty; one finalization response | One response per report; responses only when a report has text | NVIDIA's public streaming client (`nvidia-riva/cpp-clients`, `riva/clients/asr/streaming_recognize_client.cc`, `PostProcessResults`) pairs response i with request i and prints latency only when the response count equals the audio request count or that count plus one; NVIDIA's public Python client skips responses without results; one response per message keeps both clients and asrbench's `riva-grpc` latency comparable with a NIM row |
+| Empty `speech_contexts`, disabled diarization | On gRPC, accepted when no context lists a phrase, and a `diarization_config` with `enable_speaker_diarization` false; both are unset in meaning. Realtime keeps its section rule | Reject any non-empty list or any set field; relax the Realtime sections too | The public streaming client always sends one `SpeechContext`, with no phrases and `boost` 10 unless boosted words are given, and a `diarization_config` with `max_speaker_count` 4 and diarization off unless asked; neither asks for a capability. The Realtime sections keep their rule, which keeps the change to the dialect whose stock client needs it |
 | Streaming request-level rider | `runtime_config` accepted only as `{"force_eou": "true"}` or `{"force_eou": "false"}` on audio messages; anything else rejected | Ignore unknown keys | The public protocol documents `force_eou` for this map; rejecting every other key keeps the honest subset |
 | Receive cap | The route counts bytes and closes 1009 | Read the ASGI server's limit and fail if smaller; set the server limit | A plugin cannot set the ASGI server's frame limit and the server does not expose it uniformly; counting makes the cap independent of server settings. The server's own limit still bounds what arrives before the count |
 | WebSocket `none` format | Deferred-header mode, outside the honoured enum | Honour as an OpenAI enum value | It is a client-specific declaration; keeping it separate keeps the OpenAI enum exact |

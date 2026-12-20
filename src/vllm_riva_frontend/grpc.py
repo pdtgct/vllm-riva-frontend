@@ -61,7 +61,9 @@ _UNSPECIFIED = raudio.AudioEncoding.Value("ENCODING_UNSPECIFIED")
 #: The disposition of every ``RecognitionConfig`` field of the pinned stubs:
 #: ``honoured``, ``model_intrinsic`` (accepted under either value, output
 #: unchanged), ``rejected`` (``invalid_config_field`` when set) or
-#: ``capability`` (``unsupported_capability`` when set).
+#: ``capability`` (``unsupported_capability`` when set). A ``speech_contexts``
+#: in which no context lists a phrase and a ``diarization_config`` with
+#: ``enable_speaker_diarization`` false ask for nothing and count as unset.
 #: ``enable_word_time_offsets`` and ``endpointing_config`` are honoured on
 #: ``StreamingRecognize`` when the session factory supports them, and
 #: rejected otherwise and on ``Recognize``. ``enable_automatic_punctuation``
@@ -222,13 +224,15 @@ def validate_recognition_config(
                 f"this server serves {served_model!r}",
             )
         )
-    if len(config.speech_contexts):
+    # NVIDIA's public streaming client always sends one context without
+    # phrases and a disabled diarization section; neither asks for anything.
+    if any(len(context.phrases) for context in config.speech_contexts):
         rejections.append(
             _field_error(
                 "unsupported_capability", "speech_contexts", "word boosting"
             )
         )
-    if config.diarization_config.ListFields():
+    if config.diarization_config.enable_speaker_diarization:
         rejections.append(
             _field_error(
                 "unsupported_capability",
@@ -516,14 +520,14 @@ _TRIGGER = object()  # what a read returns once the shutdown trigger is seen
 
 
 # @spec ING-GRPC-026
-def _streaming_response(
+def _streaming_result(
     text: str,
     *,
     final: bool,
     audio_processed: float,
     confidence: float,
     words: tuple[tuple[str, int, int, float], ...] | None = None,
-) -> rasr.StreamingRecognizeResponse:
+) -> rasr.StreamingRecognitionResult:
     """Project one segment's text, its audio and its confidence.
 
     ``audio_processed`` is the real audio the model has processed when the
@@ -548,7 +552,7 @@ def _streaming_response(
     )
     if final:
         result.is_final = True
-    return rasr.StreamingRecognizeResponse(results=[result])
+    return result
 
 
 def _recognize_response(
@@ -725,6 +729,9 @@ class _RivaStream:
         await self._call(owner.open(locale=locale, **self._options))
         if audio is not None:
             owner.attach_frontend(audio)
+        # One response per audio message, written once every ``feed`` for
+        # it has returned, results possibly empty; NVIDIA's public streaming
+        # client pairs response i with message i.
         while True:
             message = await self._read()
             if message is _HALF_CLOSE or message is _TRIGGER:
@@ -742,7 +749,8 @@ class _RivaStream:
             )
             if refused:
                 raise await self._terminal(refused[0], "protocol")
-            await self._audio(message.audio_content, force=force)
+            reports = await self._audio(message.audio_content, force=force)
+            await self._respond(reports, interims=True)
         if self._riff:
             raise await self._terminal(
                 errors.FrontendError(
@@ -753,35 +761,47 @@ class _RivaStream:
                 "protocol",
             )
         report = await self._call(owner.finalize())
-        await self._send([*owner.tail_reports, report], interims=False)
+        await self._respond([*owner.tail_reports, report], interims=False)
 
-    async def _send(self, reports: list[Any], *, interims: bool) -> None:
-        """Write the responses of ``reports`` in the session's order.
+    async def _respond(self, reports: list[Any], *, interims: bool) -> None:
+        """Write one response holding the results of ``reports``.
 
-        Interims go out only when the client asked for them and the stream
-        is not finalizing, one per open report with text, changed or not;
-        each final carries its own segment's text.
+        Each final carries its own segment's text, in the session's order.
+        One interim follows when the client asked for them, the stream is
+        not finalizing, and the last report is open with text, changed or
+        not. The response has no results when neither applies.
         """
-        for event in self._projection.project(reports):
-            if isinstance(event, utterances.Final):
-                await self._write(
-                    _streaming_response(
-                        event.text,
-                        final=True,
-                        audio_processed=event.seconds,
-                        confidence=event.confidence,
-                        words=event.words,
-                    )
+        events = self._projection.project(reports)
+        results = [
+            _streaming_result(
+                event.text,
+                final=True,
+                audio_processed=event.seconds,
+                confidence=event.confidence,
+                words=event.words,
+            )
+            for event in events
+            if isinstance(event, utterances.Final)
+        ]
+        last = reports[-1] if reports else None
+        if (
+            interims
+            and self._interim
+            and last is not None
+            and last.reason is None
+            and str(last.text).strip()
+        ):
+            interim = events[-1]
+            assert isinstance(interim, utterances.Interim)
+            results.append(
+                _streaming_result(
+                    interim.text,
+                    final=False,
+                    audio_processed=interim.seconds,
+                    confidence=1.0,
                 )
-            elif interims and self._interim:
-                await self._write(
-                    _streaming_response(
-                        event.text,
-                        final=False,
-                        audio_processed=event.seconds,
-                        confidence=1.0,
-                    )
-                )
+            )
+        await self._write(rasr.StreamingRecognizeResponse(results=results))
 
     async def _configure(
         self, message: rasr.StreamingRecognizeRequest
@@ -839,8 +859,11 @@ class _RivaStream:
         )
 
     # @spec ING-CORE-019, ING-LIFE-065, ING-GRPC-016, ING-FE-023
-    async def _audio(self, data: bytes, *, force: bool = False) -> None:
+    async def _audio(self, data: bytes, *, force: bool = False) -> list[Any]:
         """Decode one message in bounded slices and feed each in turn.
+
+        Returns the segment reports of every ``feed`` call, in order; a
+        message that calls no ``feed`` returns none.
 
         A forced end-of-utterance follows the message's audio as a ``feed``
         of its own carrying the resampler's flushed lookahead (no samples
@@ -856,7 +879,7 @@ class _RivaStream:
         if self._riff is not None:
             resolved = await self._resolve_header(data)
             if resolved is None:
-                return
+                return []
             data = resolved
         if self._remaining is not None:
             data = data[: self._remaining]
@@ -864,16 +887,18 @@ class _RivaStream:
         audio = owner.frontend
         force = force and lease.supports(self._plugin.factory, "endpointing")
         if audio is None or (not data and not force):
-            return
+            return []
         bound = int(self._config.pre_submit_max_samples)
+        reports: list[Any] = []
         for piece in audio.decode(data, max_samples=bound):
-            reports = await self._call(owner.feed(piece))
-            await self._send(reports, interims=True)
+            reports.extend(await self._call(owner.feed(piece)))
         if force:
-            reports = await self._call(
-                owner.feed(audio.end_segment(), force_segment=True)
+            reports.extend(
+                await self._call(
+                    owner.feed(audio.end_segment(), force_segment=True)
+                )
             )
-            await self._send(reports, interims=True)
+        return reports
 
     async def _resolve_header(self, data: bytes) -> bytes | None:
         """Buffer deferred-header bytes; return the audio once resolved."""
