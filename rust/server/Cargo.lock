@@ -5016,7 +5016,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "vllm-bench"
 version = "0.1.0"
-source = "git+https://github.com/pdtgct/vllm?rev=0fc9deb83c9d96cd9cbca15ecc5f7c157abc9b9b#0fc9deb83c9d96cd9cbca15ecc5f7c157abc9b9b"
+source = "git+https://github.com/pdtgct/vllm?rev=12c5cec2295fae59f8f7eb3ffb47917b44802fd9#12c5cec2295fae59f8f7eb3ffb47917b44802fd9"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5060,12 +5060,12 @@ dependencies = [
 [[package]]
 name = "vllm-build-info"
 version = "0.1.0"
-source = "git+https://github.com/pdtgct/vllm?rev=0fc9deb83c9d96cd9cbca15ecc5f7c157abc9b9b#0fc9deb83c9d96cd9cbca15ecc5f7c157abc9b9b"
+source = "git+https://github.com/pdtgct/vllm?rev=12c5cec2295fae59f8f7eb3ffb47917b44802fd9#12c5cec2295fae59f8f7eb3ffb47917b44802fd9"
 
 [[package]]
 name = "vllm-chat"
 version = "0.1.0"
-source = "git+https://github.com/pdtgct/vllm?rev=0fc9deb83c9d96cd9cbca15ecc5f7c157abc9b9b#0fc9deb83c9d96cd9cbca15ecc5f7c157abc9b9b"
+source = "git+https://github.com/pdtgct/vllm?rev=12c5cec2295fae59f8f7eb3ffb47917b44802fd9#12c5cec2295fae59f8f7eb3ffb47917b44802fd9"
 dependencies = [
  "asynk-strim-attr",
  "chrono",
@@ -5110,7 +5110,7 @@ dependencies = [
 [[package]]
 name = "vllm-cmd"
 version = "0.1.0"
-source = "git+https://github.com/pdtgct/vllm?rev=0fc9deb83c9d96cd9cbca15ecc5f7c157abc9b9b#0fc9deb83c9d96cd9cbca15ecc5f7c157abc9b9b"
+source = "git+https://github.com/pdtgct/vllm?rev=12c5cec2295fae59f8f7eb3ffb47917b44802fd9#12c5cec2295fae59f8f7eb3ffb47917b44802fd9"
 dependencies = [
  "anyhow",
  "clap",
@@ -5143,7 +5143,7 @@ dependencies = [
 [[package]]
 name = "vllm-engine-core-client"
 version = "0.1.0"
-source = "git+https://github.com/pdtgct/vllm?rev=0fc9deb83c9d96cd9cbca15ecc5f7c157abc9b9b#0fc9deb83c9d96cd9cbca15ecc5f7c157abc9b9b"
+source = "git+https://github.com/pdtgct/vllm?rev=12c5cec2295fae59f8f7eb3ffb47917b44802fd9#12c5cec2295fae59f8f7eb3ffb47917b44802fd9"
 dependencies = [
  "arc-swap",
  "bytemuck",
@@ -5181,7 +5181,7 @@ dependencies = [
 [[package]]
 name = "vllm-llm"
 version = "0.1.0"
-source = "git+https://github.com/pdtgct/vllm?rev=0fc9deb83c9d96cd9cbca15ecc5f7c157abc9b9b#0fc9deb83c9d96cd9cbca15ecc5f7c157abc9b9b"
+source = "git+https://github.com/pdtgct/vllm?rev=12c5cec2295fae59f8f7eb3ffb47917b44802fd9#12c5cec2295fae59f8f7eb3ffb47917b44802fd9"
 dependencies = [
  "async-trait",
  "easy-ext",
@@ -5203,7 +5203,7 @@ dependencies = [
 [[package]]
 name = "vllm-managed-engine"
 version = "0.1.0"
-source = "git+https://github.com/pdtgct/vllm?rev=0fc9deb83c9d96cd9cbca15ecc5f7c157abc9b9b#0fc9deb83c9d96cd9cbca15ecc5f7c157abc9b9b"
+source = "git+https://github.com/pdtgct/vllm?rev=12c5cec2295fae59f8f7eb3ffb47917b44802fd9#12c5cec2295fae59f8f7eb3ffb47917b44802fd9"
 dependencies = [
  "anyhow",
  "clap",
@@ -5216,7 +5216,7 @@ dependencies = [
 [[package]]
 name = "vllm-metrics"
 version = "0.1.0"
-source = "git+https://github.com/pdtgct/vllm?rev=0fc9deb83c9d96cd9cbca15ecc5f7c157abc9b9b#0fc9deb83c9d96cd9cbca15ecc5f7c157abc9b9b"
+source = "git+https://github.com/pdtgct/vllm?rev=12c5cec2295fae59f8f7eb3ffb47917b44802fd9#12c5cec2295fae59f8f7eb3ffb47917b44802fd9"
 dependencies = [
  "itertools",
  "prometheus-client",
@@ -5230,7 +5230,7 @@ dependencies = [
 [[package]]
 name = "vllm-mm-cache"
 version = "0.1.0"
-source = "git+https://github.com/pdtgct/vllm?rev=0fc9deb83c9d96cd9cbca15ecc5f7c157abc9b9b#0fc9deb83c9d96cd9cbca15ecc5f7c157abc9b9b"
+source = "git+https://github.com/pdtgct/vllm?rev=12c5cec2295fae59f8f7eb3ffb47917b44802fd9#12c5cec2295fae59f8f7eb3ffb47917b44802fd9"
 dependencies = [
  "base64 0.22.1",
  "parking_lot",
@@ -5245,7 +5245,7 @@ dependencies = [
 [[package]]
 name = "vllm-parser"
 version = "0.1.0"
-source = "git+https://github.com/pdtgct/vllm?rev=0fc9deb83c9d96cd9cbca15ecc5f7c157abc9b9b#0fc9deb83c9d96cd9cbca15ecc5f7c157abc9b9b"
+source = "git+https://github.com/pdtgct/vllm?rev=12c5cec2295fae59f8f7eb3ffb47917b44802fd9#12c5cec2295fae59f8f7eb3ffb47917b44802fd9"
 dependencies = [
  "auto_impl",
  "easy-ext",
@@ -5268,7 +5268,7 @@ dependencies = [
 [[package]]
 name = "vllm-proto"
 version = "0.7.0"
-source = "git+https://github.com/pdtgct/vllm?rev=0fc9deb83c9d96cd9cbca15ecc5f7c157abc9b9b#0fc9deb83c9d96cd9cbca15ecc5f7c157abc9b9b"
+source = "git+https://github.com/pdtgct/vllm?rev=12c5cec2295fae59f8f7eb3ffb47917b44802fd9#12c5cec2295fae59f8f7eb3ffb47917b44802fd9"
 dependencies = [
  "prost",
  "prost-types",
@@ -5281,7 +5281,7 @@ dependencies = [
 [[package]]
 name = "vllm-remote-llm"
 version = "0.1.0"
-source = "git+https://github.com/pdtgct/vllm?rev=0fc9deb83c9d96cd9cbca15ecc5f7c157abc9b9b#0fc9deb83c9d96cd9cbca15ecc5f7c157abc9b9b"
+source = "git+https://github.com/pdtgct/vllm?rev=12c5cec2295fae59f8f7eb3ffb47917b44802fd9#12c5cec2295fae59f8f7eb3ffb47917b44802fd9"
 dependencies = [
  "asynk-strim-attr",
  "futures",
@@ -5376,7 +5376,7 @@ dependencies = [
 [[package]]
 name = "vllm-server"
 version = "0.1.0"
-source = "git+https://github.com/pdtgct/vllm?rev=0fc9deb83c9d96cd9cbca15ecc5f7c157abc9b9b#0fc9deb83c9d96cd9cbca15ecc5f7c157abc9b9b"
+source = "git+https://github.com/pdtgct/vllm?rev=12c5cec2295fae59f8f7eb3ffb47917b44802fd9#12c5cec2295fae59f8f7eb3ffb47917b44802fd9"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -5442,7 +5442,7 @@ dependencies = [
 [[package]]
 name = "vllm-shm-object-storage"
 version = "0.1.0"
-source = "git+https://github.com/pdtgct/vllm?rev=0fc9deb83c9d96cd9cbca15ecc5f7c157abc9b9b#0fc9deb83c9d96cd9cbca15ecc5f7c157abc9b9b"
+source = "git+https://github.com/pdtgct/vllm?rev=12c5cec2295fae59f8f7eb3ffb47917b44802fd9#12c5cec2295fae59f8f7eb3ffb47917b44802fd9"
 dependencies = [
  "hmac",
  "memmap2",
@@ -5457,7 +5457,7 @@ dependencies = [
 [[package]]
 name = "vllm-text"
 version = "0.1.0"
-source = "git+https://github.com/pdtgct/vllm?rev=0fc9deb83c9d96cd9cbca15ecc5f7c157abc9b9b#0fc9deb83c9d96cd9cbca15ecc5f7c157abc9b9b"
+source = "git+https://github.com/pdtgct/vllm?rev=12c5cec2295fae59f8f7eb3ffb47917b44802fd9#12c5cec2295fae59f8f7eb3ffb47917b44802fd9"
 dependencies = [
  "anyhow",
  "asynk-strim-attr",
@@ -5488,7 +5488,7 @@ dependencies = [
 [[package]]
 name = "vllm-tokenizer"
 version = "0.1.0"
-source = "git+https://github.com/pdtgct/vllm?rev=0fc9deb83c9d96cd9cbca15ecc5f7c157abc9b9b#0fc9deb83c9d96cd9cbca15ecc5f7c157abc9b9b"
+source = "git+https://github.com/pdtgct/vllm?rev=12c5cec2295fae59f8f7eb3ffb47917b44802fd9#12c5cec2295fae59f8f7eb3ffb47917b44802fd9"
 dependencies = [
  "base64 0.22.1",
  "fastokens",
@@ -5509,7 +5509,7 @@ dependencies = [
 [[package]]
 name = "vllm-tracing"
 version = "0.1.0"
-source = "git+https://github.com/pdtgct/vllm?rev=0fc9deb83c9d96cd9cbca15ecc5f7c157abc9b9b#0fc9deb83c9d96cd9cbca15ecc5f7c157abc9b9b"
+source = "git+https://github.com/pdtgct/vllm?rev=12c5cec2295fae59f8f7eb3ffb47917b44802fd9#12c5cec2295fae59f8f7eb3ffb47917b44802fd9"
 dependencies = [
  "indexmap 2.13.0",
  "serde",

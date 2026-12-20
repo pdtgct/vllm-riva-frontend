@@ -49,8 +49,10 @@ pub fn register_models(registry: &mut ModelRegistry) {
     registry.multimodal.register_speech_model(MODEL_TYPE);
 }
 
-/// How long before the server's shutdown deadline the Riva drain ends, so
-/// that every session has ended when the server shuts its engine client down.
+/// How long before the server's shutdown deadline the Riva grace ends. After
+/// the grace each session is told to stop and has two status flushes to end;
+/// one whose client takes no status, or whose admission is still pending, is
+/// left behind. A shutdown timeout below the margin leaves no grace.
 const DRAIN_MARGIN: Duration = Duration::from_secs(3);
 
 /// The engine of the running server.
