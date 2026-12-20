@@ -36,11 +36,12 @@ fn not_ready() -> (StatusCode, Json<Value>) {
     )
 }
 
-/// Ready while the frontend serves and nothing drains.
+/// Ready while the frontend serves, nothing drains and no session call has
+/// found the engine dead.
 // @spec ING-SHIM-009, ING-EP-065
 async fn health_ready(State(slot): State<FrontendSlot>) -> (StatusCode, Json<Value>) {
     match slot.get() {
-        Some(frontend) if frontend.is_serving() => (StatusCode::OK, health("ready", "ready")),
+        Some(frontend) if frontend.is_ready() => (StatusCode::OK, health("ready", "ready")),
         _ => not_ready(),
     }
 }

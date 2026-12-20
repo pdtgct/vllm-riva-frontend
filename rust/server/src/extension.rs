@@ -34,13 +34,18 @@ pub const CONFIG_ENV: &str = "VLLM_RIVA_CONFIG";
 /// The tokenizer mode the Nemotron ASR streaming plugin is served with.
 const TOKENIZER_MODE: &str = "nemotron_asr_streaming";
 
+/// The `model_type` of the Nemotron ASR streaming checkpoint's config.
+const MODEL_TYPE: &str = "nemotron3_5_asr";
+
 /// The model families this binary serves beside vLLM's own.
 ///
 /// The Nemotron ASR streaming checkpoint has no chat template: its sessions
 /// build engine requests themselves, so its tokenizer mode names no renderer
-/// of its own.
+/// of its own, and its audio enters through the Riva surface, never through
+/// a chat message.
 pub fn register_models(registry: &mut ModelRegistry) {
     registry.renderers.alias(TOKENIZER_MODE, "hf");
+    registry.multimodal.register_speech_model(MODEL_TYPE);
 }
 
 /// How long before the server's shutdown deadline the Riva drain ends, so
@@ -94,10 +99,11 @@ fn frontend_config() -> Result<FrontendConfig> {
 /// Serve the Riva surface beside the server's own routes.
 ///
 /// The frontend's HTTP routes join the server's own; they answer "not ready"
-/// until the Riva surface serves. The Riva listener starts once the server has connected its engine, and
-/// drains when `shutdown` is cancelled. A Riva surface that cannot start, or
-/// that stops serving, cancels `shutdown`: the process serves both surfaces
-/// or neither.
+/// until the Riva surface serves, and so does the server's `/ready`. The Riva
+/// listener starts once the server has connected its engine, and drains when
+/// `shutdown` is cancelled. A Riva surface that cannot start, that stops
+/// serving, or that finds the engine dead cancels `shutdown`: the process
+/// serves both surfaces or neither.
 pub fn riva_extension(server: Server, shutdown: CancellationToken) -> Result<Server> {
     let riva = frontend_config()?;
     let config = server.config().clone();
@@ -110,6 +116,8 @@ pub fn riva_extension(server: Server, shutdown: CancellationToken) -> Result<Ser
         }
         shutdown.cancel();
     });
+    let ready = routes.clone();
+    let server = server.ready_when(move || ready.is_ready());
     Ok(server.router_extension_with_server(move |router, handle| {
         // The receiver is gone only if the Riva task has already failed.
         let server = handle.clone();
@@ -153,6 +161,16 @@ async fn serve(
     slot.set(Arc::clone(&frontend));
     info!("the Riva surface is ready");
     let grace = config.shutdown_timeout.saturating_sub(DRAIN_MARGIN);
-    grpc::serve(frontend, listener, shutdown, grace).await?;
+    let serving = grpc::serve(Arc::clone(&frontend), listener, shutdown.clone(), grace);
+    tokio::pin!(serving);
+    tokio::select! {
+        result = &mut serving => result?,
+        () = frontend.faulted() => {
+            // @spec ING-EP-111
+            error!("a Riva session found the engine dead; shutting the server down");
+            shutdown.cancel();
+            serving.await?;
+        }
+    }
     Ok(())
 }

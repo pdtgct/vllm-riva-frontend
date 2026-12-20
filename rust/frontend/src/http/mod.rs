@@ -43,6 +43,12 @@ impl FrontendSlot {
     fn get(&self) -> Option<&Arc<Frontend>> {
         self.0.get()
     }
+
+    /// Whether the frontend serves and is ready, for a host's own readiness
+    /// route.
+    pub fn is_ready(&self) -> bool {
+        self.get().is_some_and(|frontend| frontend.is_ready())
+    }
 }
 
 /// Whether a request's headers pass the host's authentication.

@@ -313,6 +313,43 @@ async fn a_file_waits_for_its_turn_and_runs_within_its_bound() {
     "#]].assert_debug_eq(&[refusal(first), refusal(second)]);
 }
 
+// @spec ING-EP-065, ING-EP-111
+#[tokio::test]
+async fn a_dead_engine_ends_readiness_and_admission() {
+    let model = Arc::new(Scripted {
+        engine_dead: true,
+        ..Scripted::new()
+    });
+    let frontend = Frontend::new(
+        FrontendConfig::default(),
+        "parakeet",
+        Arc::new(ScriptedFactory(Arc::clone(&model))),
+    );
+    let slot = FrontendSlot::default();
+    slot.set(Arc::clone(&frontend));
+    let file = two_seconds();
+    assert!(slot.is_ready());
+
+    // The file that finds the engine dead is answered as its stream failed;
+    // the next is refused before it opens a stream.
+    let found = refusal(post(&slot, &[], &file).await);
+    frontend.faulted().await;
+    assert!(!slot.is_ready());
+    let refused = refusal(post(&slot, &[], &file).await);
+    expect_test::expect![[r#"
+        [
+            "503 ServiceUnavailableError [] service_unavailable: the engine is dead",
+            "503 ServiceUnavailableError [] service_unavailable: the engine is dead",
+        ]
+    "#]]
+    .assert_debug_eq(&[found, refused]);
+    assert_eq!(model.records().len(), 1);
+
+    let request = Request::get("/plugins/riva/v1/health/ready").body(Body::empty()).unwrap();
+    let response = router(slot, Arc::new(|_| true)).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), 503);
+}
+
 #[tokio::test]
 async fn words_are_answered_when_the_model_times_them() {
     let (slot, _model) = serving(

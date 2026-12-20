@@ -96,5 +96,6 @@ async fn every_route_is_behind_the_hosts_check_but_options() {
             "405 ",
             "200 {\"message\":\"live\",\"object\":\"health.response\",\"status\":\"live\"}",
         ]
-    "#]].assert_debug_eq(&answers);
+    "#]]
+    .assert_debug_eq(&answers);
 }

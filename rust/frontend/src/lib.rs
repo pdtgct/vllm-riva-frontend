@@ -9,6 +9,7 @@
 pub mod audio;
 pub mod config;
 pub mod error;
+mod fault;
 mod files;
 pub mod grpc;
 pub mod http;
@@ -42,6 +43,9 @@ pub struct Frontend {
     /// Cancelled when the drain's grace ends: every remaining stream and
     /// file ends with `UNAVAILABLE`.
     stopping: CancellationToken,
+    /// Cancelled when a session call finds the engine dead: the frontend is
+    /// not ready and admits nothing from then on.
+    fault: CancellationToken,
     /// The task of every admitted stream, so the listener's end can await
     /// them all.
     streams: TaskTracker,
@@ -54,7 +58,13 @@ impl Frontend {
         served_model: impl Into<String>,
         factory: Arc<dyn SessionFactory>,
     ) -> Arc<Self> {
+        let fault = CancellationToken::new();
+        let factory = Arc::new(fault::Observed {
+            factory,
+            fault: fault.clone(),
+        });
         Arc::new(Self {
+            fault,
             ingress: Arc::new(Semaphore::new(config.load_shed_max_sessions)),
             files: Arc::new(Semaphore::new(config.max_concurrent_files)),
             config,
@@ -75,13 +85,25 @@ impl Frontend {
         &self.served_model
     }
 
-    /// Whether the frontend admits new work.
-    pub fn is_serving(&self) -> bool {
-        !self.draining.is_cancelled()
+    /// Whether the frontend admits new work: nothing drains and no session
+    /// call has found the engine dead.
+    // @spec ING-EP-065, ING-EP-111
+    pub fn is_ready(&self) -> bool {
+        !self.draining.is_cancelled() && !self.fault.is_cancelled()
+    }
+
+    /// Completes when a session call finds the engine dead. A host ends the
+    /// process then; the frontend only stops admitting.
+    // @spec ING-EP-111
+    pub async fn faulted(&self) {
+        self.fault.cancelled().await;
     }
 
     /// Admit one stream or complete file, or refuse it at once.
     fn admit(&self) -> Result<OwnedSemaphorePermit, FrontendError> {
+        if self.fault.is_cancelled() {
+            return Err(engine_dead());
+        }
         self.ingress.clone().try_acquire_owned().map_err(|error| match error {
             TryAcquireError::Closed => shutting_down(),
             TryAcquireError::NoPermits => FrontendError::load_shed(format!(
@@ -97,6 +119,10 @@ impl Frontend {
         self.files.close();
         self.draining.cancel();
     }
+}
+
+fn engine_dead() -> FrontendError {
+    FrontendError::with_detail(Code::ServiceUnavailable, "the engine is dead")
 }
 
 fn shutting_down() -> FrontendError {

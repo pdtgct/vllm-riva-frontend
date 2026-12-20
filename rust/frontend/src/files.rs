@@ -12,7 +12,7 @@ use crate::audio::{Decoder, Format, FormatError, Sniff, sniff_riff};
 use crate::config::{FrontendConfig, seconds};
 use crate::error::{Code, FrontendError};
 use crate::session::{OpenOptions, SAMPLE_RATE_HZ, SegmentReport};
-use crate::{Frontend, shutting_down};
+use crate::{Frontend, engine_dead, shutting_down};
 
 /// The dialect's names for what a complete recording's errors point at.
 #[derive(Clone, Copy)]
@@ -149,9 +149,17 @@ impl Frontend {
         deadline: Option<Instant>,
     ) -> Result<Transcript, FrontendError> {
         let wait = seconds(self.config.file_gate_wait_timeout);
-        let _permit = match timeout(wait, self.files.clone().acquire_owned()).await {
-            Ok(Ok(permit)) => permit,
-            Ok(Err(_closed)) => return Err(shutting_down()),
+        let gate = async {
+            tokio::select! {
+                biased;
+                () = self.fault.cancelled() => None,
+                permit = self.files.clone().acquire_owned() => Some(permit),
+            }
+        };
+        let _permit = match timeout(wait, gate).await {
+            Ok(None) => return Err(engine_dead()),
+            Ok(Some(Ok(permit))) => permit,
+            Ok(Some(Err(_closed))) => return Err(shutting_down()),
             Err(_) => {
                 return Err(FrontendError::load_shed(format!(
                     "{} complete files are running",

@@ -18,7 +18,7 @@ use tonic::transport::Channel;
 use vllm_riva_frontend::http::{FrontendSlot, router};
 use vllm_riva_frontend::session::{
     Capabilities, CloseReason, OpenOptions, SegmentReport, Session, SessionError, SessionFactory,
-    SessionRefusal,
+    SessionFailure, SessionRefusal,
 };
 use vllm_riva_frontend::{Frontend, FrontendConfig, grpc};
 use vllm_riva_proto::asr::riva_speech_recognition_client::RivaSpeechRecognitionClient;
@@ -52,6 +52,8 @@ pub struct Scripted {
     pub stall: bool,
     /// Never return from `finish`.
     pub stall_finish: bool,
+    /// Fail every `feed` because the engine is dead.
+    pub engine_dead: bool,
     pub records: Mutex<Vec<Record>>,
     /// The samples every stream has been fed so far.
     pub fed: AtomicUsize,
@@ -97,6 +99,9 @@ impl Session for ScriptedSession {
     ) -> Result<Vec<SegmentReport>, SessionError> {
         if self.factory.stall {
             std::future::pending::<()>().await;
+        }
+        if self.factory.engine_dead {
+            return Err(SessionFailure::EngineDead.into());
         }
         let record = self.record.as_mut().unwrap();
         record.samples += samples.len();
