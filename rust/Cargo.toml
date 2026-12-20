@@ -1,5 +1,5 @@
 [workspace]
-members = ["frontend", "proto"]
+members = ["frontend", "nemotron", "proto"]
 resolver = "3"
 
 [workspace.package]
@@ -36,7 +36,9 @@ tonic-prost = "0.14.6"
 tonic-prost-build = "0.14.6"
 tonic-reflection = "0.14.6"
 tracing = "0.1.44"
+unicode-properties = "0.1.4"
 vllm-riva-frontend = { path = "frontend" }
+vllm-riva-nemotron = { path = "nemotron" }
 vllm-riva-proto = { path = "proto" }
 
 [profile.dev]

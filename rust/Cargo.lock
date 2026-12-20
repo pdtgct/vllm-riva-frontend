@@ -1197,6 +1197,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
+name = "unicode-properties"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "993ad287eb20e8ba755312801cfe1413e0f25d604075863acaddca10b04c1833"
+
+[[package]]
 name = "unicode-width"
 version = "0.1.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1220,6 +1226,18 @@ dependencies = [
  "tonic-reflection",
  "tracing",
  "vllm-riva-proto",
+]
+
+[[package]]
+name = "vllm-riva-nemotron"
+version = "0.1.0"
+dependencies = [
+ "expect-test",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "unicode-properties",
+ "vllm-riva-frontend",
 ]
 
 [[package]]
