@@ -102,7 +102,16 @@ name; the file route validates `model` as core's route does.
 The streaming and `Recognize` surfaces accept mono PCM16 at 8 or 16 kHz and mono G.711 μ-law and
 A-law at 8 kHz; 8 kHz input is resampled to 16 kHz with a pinned resampler whose identifier
 `/plugins/riva/v1/metadata` reports. Other formats, translation, diarization and word boosting are
-refused explicitly, naming the field.
+refused explicitly, naming the field; on Riva gRPC a `speech_contexts` entry with no phrases and a
+`diarization_config` with diarization off ask for nothing and are accepted, as NVIDIA's public
+streaming client sends both by default.
+
+Riva `StreamingRecognize` answers every audio message with exactly one response, written once the
+model has processed the message's audio: the finals the message closed and, with
+`interim_results` true, the open segment's latest text as one interim. A message that produces
+neither gets a response with no results, and half-close gets one response with the remaining
+finals. A stream of N audio messages therefore carries N + 1 responses, which NVIDIA's public
+streaming client needs to report latency.
 
 Streams carry one final per utterance when the model plugin's session factory serves endpointing:
 `endpointing_config.stop_history` sets the end-of-utterance window, rounded half-up to 80 ms

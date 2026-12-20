@@ -76,9 +76,20 @@ ACCEPTED: dict[str, list[dict[str, Any]]] = {
         {"enable_separate_recognition_per_channel": False}
     ],
     "model": [{"model": ""}, {"model": SERVED}],
-    "speech_contexts": [{"speech_contexts": []}],
+    # A context without phrases and a disabled diarization section ask for
+    # nothing; NVIDIA's public streaming client sends both by default.
+    "speech_contexts": [
+        {"speech_contexts": []},
+        {"speech_contexts": [rasr.SpeechContext()]},
+        {"speech_contexts": [rasr.SpeechContext(boost=10.0)]},
+    ],
     "diarization_config": [
-        {"diarization_config": rasr.SpeakerDiarizationConfig()}
+        {"diarization_config": rasr.SpeakerDiarizationConfig()},
+        {
+            "diarization_config": rasr.SpeakerDiarizationConfig(
+                max_speaker_count=4
+            )
+        },
     ],
     "custom_configuration": [{"custom_configuration": {}}],
     # Only stop_history reaches the session; the other fields are accepted
@@ -163,16 +174,6 @@ REJECTED: list[tuple[str, dict[str, Any], grpc.StatusCode, str]] = [
         {
             "diarization_config": rasr.SpeakerDiarizationConfig(
                 enable_speaker_diarization=True
-            )
-        },
-        UNIMPLEMENTED,
-        "unsupported_capability",
-    ),
-    (
-        "diarization_config",
-        {
-            "diarization_config": rasr.SpeakerDiarizationConfig(
-                max_speaker_count=2
             )
         },
         UNIMPLEMENTED,
@@ -464,3 +465,39 @@ def test_recognize_refuses_any_non_zero_endpointing_field(fields, refused):
     named = [(e.code, e.fields) for e in errors]
     expected = [("unsupported_capability", ("endpointing_config",))]
     assert named == (expected if refused else [])
+
+
+# @spec ING-GRPC-023, ING-GRPC-005
+def test_ask_nothing_sections_are_unset_for_both_rpcs():
+    """The validator serves ``StreamingRecognize`` and ``Recognize`` alike."""
+    from vllm_riva_frontend.grpc import validate_recognition_config
+
+    config = recognition_config(
+        speech_contexts=[rasr.SpeechContext(boost=10.0)],
+        diarization_config=rasr.SpeakerDiarizationConfig(max_speaker_count=4),
+    )
+    for streaming in (True, False):
+        assert (
+            validate_recognition_config(
+                config,
+                served_model=SERVED,
+                locales=frozenset({"en-US", "auto"}),
+                default_locale="auto",
+                streaming=streaming,
+            )
+            == []
+        )
+    phrases = recognition_config(
+        speech_contexts=[
+            rasr.SpeechContext(),
+            rasr.SpeechContext(phrases=["x"]),
+        ]
+    )
+    (boost,) = validate_recognition_config(
+        phrases,
+        served_model=SERVED,
+        locales=frozenset({"en-US", "auto"}),
+        default_locale="auto",
+    )
+    assert boost.code == "unsupported_capability"
+    assert "speech_contexts" in boost.fields

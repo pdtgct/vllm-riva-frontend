@@ -55,8 +55,9 @@ async def test_only_the_configuration_is_read_before_open_returns(
 
     block.release()
     await call.settle()
-    # No invented configuration or admission acknowledgement.
-    assert call.responses == []
+    # No invented configuration or admission acknowledgement: the one
+    # response is the audio message's own, with no results (ING-GRPC-002).
+    assert [list(r.results) for r in call.responses] == [[]]
     assert len(call.requests.delivered) == 2
     call.half_close()
     await call.wait()

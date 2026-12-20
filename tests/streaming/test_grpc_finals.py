@@ -241,9 +241,18 @@ async def test_each_closed_segment_is_one_final_and_the_stream_goes_on(finals):
     await call.wait()
 
     call.assert_ok()
-    assert call.interims == ["we go", "we go to work", "it is", "it is time"]
-    assert call.finals == ["we go to work.", "it is time."]
-    first, last = (r.results[0] for r in call.final_responses)
+    # One response per audio message, then one finalization response; a
+    # message's interim is its last report's, when that report is open.
+    assert [
+        [(x.alternatives[0].transcript, x.is_final) for x in r.results]
+        for r in call.responses
+    ] == [
+        [("we go", False)],
+        [("we go to work.", True), ("it is", False)],
+        [("it is time", False)],
+        [("it is time.", True)],
+    ]
+    first, last = (x for r in call.responses for x in r.results if x.is_final)
     assert first.audio_processed == pytest.approx(10240 / 16000)
     assert last.audio_processed == pytest.approx(16000 / 16000)
     assert lease.names()[-3:] == ["flush", "finish", "release"]
@@ -303,6 +312,7 @@ async def test_finals_carry_words_and_interims_carry_none(finals):
             [
                 Report(0, "we", None, 0),
                 Report(0, "we go.", "model", 5120, words=words),
+                Report(1, "it", None, 5120),
             ]
         ),
     )
@@ -312,9 +322,10 @@ async def test_finals_carry_words_and_interims_carry_none(finals):
     await call.wait()
 
     call.assert_ok()
-    interim = call.interim_responses[0].results[0].alternatives[0]
-    assert len(interim.words) == 0
-    final = call.final_responses[0].results[0]
+    final, interim_result = call.final_responses[0].results
+    assert not interim_result.is_final
+    interim = interim_result.alternatives[0]
+    assert (interim.transcript, len(interim.words)) == ("it", 0)
     alternative = final.alternatives[0]
     assert [
         (w.word, w.start_time, w.end_time, w.confidence)
@@ -407,6 +418,8 @@ async def test_a_factory_without_endpointing_gets_no_force(plain):
     await call.wait()
     call.assert_ok()
     assert lease.forces == [False]
+    # The message and half-close each get one response.
+    assert len(call.responses) == 2
 
 
 # @spec ING-GRPC-016
@@ -463,7 +476,9 @@ async def test_finals_the_tail_closes_precede_the_terminal_final(finals):
     # The tail's interim is not sent; its final precedes the terminal one.
     assert call.interims == ["we"]
     assert call.finals == ["we go", "it"]
-    seconds = [r.results[0].audio_processed for r in call.final_responses]
+    # Both finals travel in the one finalization response.
+    assert len(call.final_responses) == 1
+    seconds = [x.audio_processed for x in call.final_responses[0].results]
     assert seconds == pytest.approx([0.02, 340 / 16000])
 
 
@@ -487,6 +502,7 @@ async def test_shutdown_finalization_after_segment_finals(clock):
         assert call.status == grpc.StatusCode.OK, call.details
         assert call.finals == ["we go.", "it"]
         assert call.responses[-1] is call.final_responses[-1]
+        assert _framing(call) == [[("we go.", True)], [("it", True)]]
         await served.clock.advance(10)
         await asyncio.wait_for(drain, 5.0)
 
@@ -524,11 +540,150 @@ async def test_decoding_waits_for_each_slice_to_be_fed(finals, monkeypatch):
     await until(lambda: block.entered.is_set(), what="feed")
 
     # While the first slice's feed is suspended, no later slice is decoded,
-    # not even eagerly inside the decoder.
+    # not even eagerly inside the decoder, and the message has no response.
     assert decoded == [1600]
     assert len(expanded) == 1
+    assert call.responses == []
     block.release()
     call.half_close()
     await call.wait()
     call.assert_ok()
     assert sum(decoded) == UNIT_SAMPLES + 320
+    # One response for the message after all its feeds, one for half-close.
+    assert len(call.responses) == 2
+
+
+# @spec ING-GRPC-002, ING-LIFE-002
+async def test_n_messages_with_interims_off_get_n_plus_one_responses(finals):
+    """NVIDIA's public streaming client pairs response i with message i."""
+    call = start_stream(finals, [config_request(interim_results=False)])
+    lease = await opened(finals, call)
+    lease.script(
+        "feed",
+        Return([Report(0, "we", None, 320)]),
+        Return([Report(0, "we go.", "model", 640), Report(1, "it", None, 640)]),
+        Return([]),
+    )
+    lease.script("flush", Return(Report(1, "it is", "terminal", 1280)))
+    for _ in range(3):
+        call.push(audio_request(AUDIO))
+    call.half_close()
+    await call.wait()
+    call.assert_ok()
+    assert [
+        [(x.alternatives[0].transcript, x.is_final) for x in r.results]
+        for r in call.responses
+    ] == [[], [("we go.", True)], [], [("it is", True)]]
+
+
+# @spec ING-GRPC-002, ING-GRPC-016
+async def test_a_forced_feed_without_reports_keeps_the_audio_results(finals):
+    call = start_stream(finals, [config_request()])
+    lease = await opened(finals, call)
+    lease.script(
+        "feed",
+        Return([Report(0, "we go.", "model", 320), Report(1, "it", None, 320)]),
+        Return([]),
+    )
+    lease.script("flush", Return(Report(1, "", "terminal", 320)))
+    request = audio_request(AUDIO)
+    request.runtime_config["force_eou"] = "true"
+    call.push(request)
+    call.half_close()
+    await call.wait()
+    call.assert_ok()
+    # The forced feed returned nothing, so the audio feed's last report
+    # stays the message's last report.
+    assert [
+        [(x.alternatives[0].transcript, x.is_final) for x in r.results]
+        for r in call.responses
+    ] == [[("we go.", True), ("it", False)], [("", True)]]
+
+
+def _framing(call):
+    return [
+        [(x.alternatives[0].transcript, x.is_final) for x in r.results]
+        for r in call.responses
+    ]
+
+
+# @spec ING-GRPC-028, ING-LIFE-002, ING-LIFE-017
+async def test_shutdown_finalization_sends_tail_and_terminal_finals_together(
+    clock,
+):
+    options = riva_options(session_idle_timeout=59)
+    async with serving(
+        clock=clock, options=options, factory=_factory(clock)
+    ) as served:
+        config = recognition_config(sample_rate_hertz=8_000)
+        call = start_stream(served, [config_request(config)])
+        lease = await opened(served, call)
+        lease.script(
+            "feed",
+            Return([Report(0, "we", None, 0)]),
+            # The drained resampler tail closes the segment at drain.
+            Return(
+                [Report(0, "we go", "model", 320), Report(1, "i", None, 320)]
+            ),
+        )
+        lease.script("flush", Return(Report(1, "it", "terminal", 340)))
+        call.push(audio_request(b"\x01\x00" * 160))
+        await until(lambda: lease.accepted, what="feed")
+        drain = asyncio.create_task(
+            drain_plugin(served.plugin, served.state, 60.0)
+        )
+        await served.clock.advance(49.5)
+        await call.wait()
+        assert call.status == grpc.StatusCode.OK, call.details
+        assert _framing(call) == [
+            [("we", False)],
+            [("we go", True), ("it", True)],
+        ]
+        await served.clock.advance(10)
+        await asyncio.wait_for(drain, 5.0)
+
+
+# @spec ING-GRPC-002
+async def test_empty_audio_gets_a_response_with_no_results(finals):
+    call = start_stream(finals, [config_request()])
+    lease = await opened(finals, call)
+    lease.script("flush", Return(Report(0, "", "terminal", 0)))
+    call.push(audio_request(b""))
+    call.half_close()
+    await call.wait()
+    call.assert_ok()
+    assert _framing(call) == [[], [("", True)]]
+
+
+# @spec ING-GRPC-002, ING-CORE-019
+async def test_a_blank_last_report_sends_no_interim(finals):
+    call = start_stream(finals, [config_request()])
+    lease = await opened(finals, call)
+    lease.script(
+        "feed", Return([Report(0, "we", None, 0), Report(0, " ", None, 320)])
+    )
+    lease.script("flush", Return(Report(0, "", "terminal", 320)))
+    call.push(audio_request(AUDIO))
+    call.half_close()
+    await call.wait()
+    call.assert_ok()
+    assert _framing(call) == [[], [("", True)]]
+
+
+# @spec ING-GRPC-002, ING-GRPC-016
+async def test_a_forced_close_leaves_no_stale_interim(finals):
+    call = start_stream(finals, [config_request()])
+    lease = await opened(finals, call)
+    lease.script(
+        "feed",
+        Return([Report(0, "we", None, 0)]),
+        Return([Report(0, "we go.", "forced", 320)]),
+    )
+    lease.script("flush", Return(Report(1, "", "terminal", 320)))
+    request = audio_request(AUDIO)
+    request.runtime_config["force_eou"] = "true"
+    call.push(request)
+    call.half_close()
+    await call.wait()
+    call.assert_ok()
+    assert _framing(call) == [[("we go.", True)], [("", True)]]
