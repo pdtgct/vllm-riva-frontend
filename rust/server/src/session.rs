@@ -126,7 +126,9 @@ impl NemotronFactory {
         let park = self.card.blank + 1;
         EngineCoreSamplingParams {
             temperature: 0.0,
-            // A unit's whole emission fits the limit, so no unit ends on it.
+            // The Python session sets no limit, and the model bounds each
+            // unit itself. The limit here is that bound, so no unit ends on
+            // it; the engine client's default is far below one.
             max_tokens: MAX_EMISSION_TOKENS,
             eos_token_id: Some(park),
             all_stop_token_ids: [park].into(),

@@ -139,9 +139,9 @@ async fn the_python_engine_decodes_a_streams_requests() {
         String::from_utf8(output.stdout).unwrap().lines().map(str::to_owned).collect();
     expect_test::expect![[r#"
         [
-            "{\"id\": \"riva\", \"prompt\": null, \"sampling\": {\"eos\": 5, \"extra_args\": {\"endpoint_policy\": {\"mode\": \"window\", \"window_frames\": 3}, \"label_confidence\": true}, \"max_tokens\": 142, \"output_kind\": \"CUMULATIVE\", \"stop_token_ids\": [], \"temperature\": 0.0}}",
-            "{\"features\": [{\"dtype\": \"torch.float32\", \"fields\": [\"audio\"], \"hash_is_identifier\": true, \"header\": [3, 1280, 0, 0, 3, 0], \"identifier\": \"unit\", \"modality\": \"audio\", \"position\": [0, 1], \"shape\": [17927]}], \"id\": \"riva\", \"prompt\": [6], \"sampling\": {\"eos\": 5, \"extra_args\": {\"endpoint_policy\": {\"mode\": \"window\", \"window_frames\": 3}, \"label_confidence\": true}, \"max_tokens\": 142, \"output_kind\": \"CUMULATIVE\", \"stop_token_ids\": [], \"temperature\": 0.0}}",
-            "{\"id\": \"riva\", \"prompt\": [0], \"sampling\": {\"eos\": 5, \"extra_args\": {\"endpoint_policy\": {\"mode\": \"window\", \"window_frames\": 3}, \"label_confidence\": true}, \"max_tokens\": 142, \"output_kind\": \"CUMULATIVE\", \"stop_token_ids\": [], \"temperature\": 0.0}}",
+            "{\"id\": \"riva\", \"prompt\": null, \"sampling\": {\"eos\": 5, \"extra_args\": {\"endpoint_policy\": {\"mode\": \"window\", \"window_frames\": 3}, \"label_confidence\": true}, \"max_tokens\": 141, \"output_kind\": \"CUMULATIVE\", \"stop_token_ids\": [], \"temperature\": 0.0}}",
+            "{\"features\": [{\"dtype\": \"torch.float32\", \"fields\": [\"audio\"], \"hash_is_identifier\": true, \"header\": [3, 1280, 0, 0, 3, 0], \"identifier\": \"unit\", \"modality\": \"audio\", \"position\": [0, 1], \"shape\": [17927]}], \"id\": \"riva\", \"prompt\": [6], \"sampling\": {\"eos\": 5, \"extra_args\": {\"endpoint_policy\": {\"mode\": \"window\", \"window_frames\": 3}, \"label_confidence\": true}, \"max_tokens\": 141, \"output_kind\": \"CUMULATIVE\", \"stop_token_ids\": [], \"temperature\": 0.0}}",
+            "{\"id\": \"riva\", \"prompt\": [0], \"sampling\": {\"eos\": 5, \"extra_args\": {\"endpoint_policy\": {\"mode\": \"window\", \"window_frames\": 3}, \"label_confidence\": true}, \"max_tokens\": 141, \"output_kind\": \"CUMULATIVE\", \"stop_token_ids\": [], \"temperature\": 0.0}}",
         ]
     "#]].assert_debug_eq(&decoded);
 }
