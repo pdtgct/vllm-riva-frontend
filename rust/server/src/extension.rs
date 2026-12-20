@@ -3,7 +3,7 @@
 //! The Riva surface as an extension of vLLM's Rust frontend.
 
 use std::any::Any;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
@@ -51,7 +51,7 @@ pub fn register_models(registry: &mut ModelRegistry) {
 
 /// How long before the server's shutdown deadline the Riva drain ends, so
 /// that every session has ended when the server shuts its engine client down.
-const DRAIN_MARGIN: Duration = Duration::from_secs(1);
+const DRAIN_MARGIN: Duration = Duration::from_secs(3);
 
 /// The engine of the running server.
 ///
@@ -75,7 +75,8 @@ impl ServerEngine {
     /// factory outlives the Riva listener; the handle must not, or the
     /// server would wait for it until its shutdown deadline.
     fn release(&self) {
-        self.0.lock().expect("no holder panics").take();
+        // Also called while a panic unwinds, where a second panic aborts.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
     }
 }
 
@@ -131,10 +132,11 @@ pub fn riva_extension(server: Server, shutdown: CancellationToken) -> Result<Ser
     let server = server.realtime_model(Arc::new(realtime.clone()));
     let server = server.task(async move {
         let served = serve(riva, config, handle_rx, slot, realtime, shutdown.clone()).await;
-        if let Err(error) = &served {
-            error!(error = format!("{error:#}"), "the Riva surface failed");
+        match &served {
+            // The server shuts down once it has taken the error.
+            Err(error) => error!(error = format!("{error:#}"), "the Riva surface failed"),
+            Ok(()) => shutdown.cancel(),
         }
-        shutdown.cancel();
         served
     });
     let ready = routes.clone();

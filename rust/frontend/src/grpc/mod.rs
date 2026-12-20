@@ -185,11 +185,11 @@ pub async fn serve(
     frontend.streams.close();
     tokio::select! {
         () = frontend.streams.wait() => {}
-        () = grace_ended.cancelled() => {
-            frontend.stopping.cancel();
-            frontend.streams.wait().await;
-        }
+        () = grace_ended.cancelled() => frontend.stopping.cancel(),
     }
+    // A session told to stop ends with its status; one that cannot send it,
+    // to a client that has stopped reading, is left behind.
+    let _ = tokio::time::timeout(STATUS_FLUSH, frontend.streams.wait()).await;
     grace_timer.abort();
     result
 }
