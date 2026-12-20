@@ -16,6 +16,7 @@ repository = "https://github.com/pdtgct/vllm-riva-frontend"
 [workspace.dependencies]
 async-trait = "0.1.89"
 axum = "0.8.8"
+base64 = "0.22.1"
 bytes = "1.12.0"
 expect-test = "1.5.1"
 futures = "0.3.31"
@@ -33,6 +34,8 @@ tokio = { version = "1.47.1", features = [
     "sync",
     "time",
 ] }
+# The version axum's WebSocket support uses, for its error type.
+tokio-tungstenite = "0.29.0"
 tokio-stream = { version = "0.1", features = ["net"] }
 tokio-util = { version = "0.7.18", features = ["rt"] }
 tonic = "0.14.6"
@@ -43,6 +46,7 @@ tonic-reflection = "0.14.6"
 tower = { version = "0.5.3", features = ["util"] }
 tracing = "0.1.44"
 unicode-properties = "0.1.4"
+uuid = { version = "1.22.0", features = ["v4"] }
 vllm-riva-frontend = { path = "frontend" }
 vllm-riva-nemotron = { path = "nemotron" }
 vllm-riva-proto = { path = "proto" }

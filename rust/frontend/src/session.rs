@@ -152,6 +152,10 @@ pub trait Session: Send {
         force_segment: bool,
     ) -> Result<Vec<SegmentReport>, SessionError>;
 
+    /// Change the locale of the audio fed after this call. A refusal
+    /// ([`SessionRefusal::Locale`]) keeps the prior locale and the session.
+    async fn update_locale(&mut self, locale: &str) -> Result<(), SessionError>;
+
     /// Send the final tail and end the stream normally. Returns the reports
     /// the tail produced; the last is the stream's terminal report.
     async fn finish(self: Box<Self>) -> Result<Vec<SegmentReport>, SessionError>;

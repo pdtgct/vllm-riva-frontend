@@ -6,6 +6,7 @@
 //! Realtime WebSocket closes and HTTP statuses, so a failure means the same
 //! thing on every surface.
 
+use std::borrow::Cow;
 use std::fmt;
 
 use crate::session::{SessionError, SessionFailure, SessionRefusal};
@@ -20,10 +21,17 @@ pub enum Code {
     ConfigurationTimeout,
     RequestTimeout,
     RequestTooLarge,
+    /// A message arrived while the session was finalizing.
+    SessionTerminal,
     ProtocolOrder,
+    /// A Realtime event is malformed or unknown.
+    InvalidEvent,
     InvalidConfigField,
     UnsupportedCapability,
     UnknownLocale,
+    /// A later Realtime update changed a field that is fixed at
+    /// configuration. Never terminal.
+    ConfigChangeRejected,
     UnsupportedFormat,
     InvalidAudio,
     BufferOverflow,
@@ -41,7 +49,10 @@ impl Code {
             Self::ConfigurationTimeout => "configuration_timeout",
             Self::RequestTimeout => "request_timeout",
             Self::RequestTooLarge => "request_too_large",
+            Self::SessionTerminal => "session_terminal",
             Self::ProtocolOrder => "protocol_order",
+            Self::InvalidEvent => "invalid_event",
+            Self::ConfigChangeRejected => "config_change_rejected",
             Self::InvalidConfigField => "invalid_config_field",
             Self::UnsupportedCapability => "unsupported_capability",
             Self::UnknownLocale => "unknown_locale",
@@ -63,8 +74,10 @@ impl Code {
             Self::FinalizationTimeout | Self::ConfigurationTimeout | Self::RequestTimeout => {
                 tonic::Code::DeadlineExceeded
             }
-            Self::ProtocolOrder => tonic::Code::FailedPrecondition,
-            Self::InvalidConfigField
+            Self::ProtocolOrder | Self::SessionTerminal => tonic::Code::FailedPrecondition,
+            Self::InvalidEvent
+            | Self::ConfigChangeRejected
+            | Self::InvalidConfigField
             | Self::UnknownLocale
             | Self::UnsupportedFormat
             | Self::InvalidAudio => tonic::Code::InvalidArgument,
@@ -80,13 +93,39 @@ impl Code {
             Self::IdleTimeout | Self::ConfigurationTimeout | Self::RequestTimeout => 408,
             Self::FinalizationTimeout => 504,
             Self::RequestTooLarge | Self::BufferOverflow => 413,
+            Self::SessionTerminal => 409,
             Self::ProtocolOrder
+            | Self::InvalidEvent
+            | Self::ConfigChangeRejected
             | Self::InvalidConfigField
             | Self::UnknownLocale
             | Self::UnsupportedFormat
             | Self::InvalidAudio => 400,
             Self::UnsupportedCapability => 501,
             Self::Internal => 500,
+        }
+    }
+
+    /// The WebSocket close code of a Realtime connection the code ends.
+    pub fn realtime_close(self) -> u16 {
+        match self {
+            Self::ServiceUnavailable | Self::Busy => 1013,
+            Self::RequestTooLarge => 1009,
+            Self::SessionTerminal
+            | Self::ProtocolOrder
+            | Self::InvalidEvent
+            | Self::InvalidConfigField
+            | Self::UnsupportedCapability
+            | Self::UnknownLocale
+            | Self::UnsupportedFormat
+            | Self::InvalidAudio => 1008,
+            Self::IdleTimeout
+            | Self::FinalizationTimeout
+            | Self::ConfigurationTimeout
+            | Self::RequestTimeout
+            | Self::ConfigChangeRejected
+            | Self::BufferOverflow
+            | Self::Internal => 1011,
         }
     }
 
@@ -100,7 +139,10 @@ impl Code {
             Self::ConfigurationTimeout => "configuration did not complete within its bound",
             Self::RequestTimeout => "the request exceeded its time bound",
             Self::RequestTooLarge => "the request exceeds a size limit",
+            Self::SessionTerminal => "the session is finalizing and accepts no further message",
             Self::ProtocolOrder => "a message arrived out of protocol order",
+            Self::InvalidEvent => "the event is malformed or unknown",
+            Self::ConfigChangeRejected => "the field cannot change after configuration",
             Self::InvalidConfigField => "a configuration field is invalid",
             Self::UnsupportedCapability => "the capability is not served",
             Self::UnknownLocale => "the locale is not served",
@@ -122,7 +164,7 @@ pub enum Authority {
 }
 
 impl Authority {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::LoadShed => "load_shed",
             Self::Provider => "provider",
@@ -136,7 +178,7 @@ pub struct FrontendError {
     pub code: Code,
     pub detail: String,
     /// The request fields at fault, by their dialect names, in order.
-    pub fields: Vec<&'static str>,
+    pub fields: Vec<Cow<'static, str>>,
     /// Set on [`Code::Busy`] only.
     pub authority: Option<Authority>,
 }
@@ -169,9 +211,26 @@ impl FrontendError {
         }
     }
 
-    pub fn with_fields(mut self, fields: impl IntoIterator<Item = &'static str>) -> Self {
-        self.fields = fields.into_iter().collect();
+    pub fn with_fields<F: Into<Cow<'static, str>>>(
+        mut self,
+        fields: impl IntoIterator<Item = F>,
+    ) -> Self {
+        self.fields = fields.into_iter().map(Into::into).collect();
         self
+    }
+
+    /// `<code>: <detail>`, the text every dialect leads with.
+    pub fn message(&self) -> String {
+        // A busy error leads with its authority on every surface.
+        match self.authority {
+            Some(authority) => format!(
+                "{}: authority: {}; {}",
+                self.code.as_str(),
+                authority.as_str(),
+                self.detail
+            ),
+            None => format!("{}: {}", self.code.as_str(), self.detail),
+        }
     }
 
     /// The gRPC status: `<code>: <detail>`, then `(fields: a, b)` when the
@@ -183,12 +242,7 @@ impl FrontendError {
 
 impl fmt::Display for FrontendError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: ", self.code.as_str())?;
-        // A busy error leads with its authority on every surface.
-        if let Some(authority) = self.authority {
-            write!(f, "authority: {}; ", authority.as_str())?;
-        }
-        f.write_str(&self.detail)?;
+        f.write_str(&self.message())?;
         if !self.fields.is_empty() {
             write!(f, " (fields: {})", self.fields.join(", "))?;
         }

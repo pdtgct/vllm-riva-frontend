@@ -68,6 +68,7 @@ pub struct NemotronFactory {
     geometry: FrameGeometry,
     frame_ms: u32,
     locales: Vec<String>,
+    locale_rows: Arc<BTreeMap<String, u32>>,
     default_locale: String,
     pending_inputs: usize,
 }
@@ -92,6 +93,7 @@ impl NemotronFactory {
             frame_ms: geometry.frame_ms().ok_or(FactoryRefused::FrameDuration)?,
             geometry,
             locales: card.locales.keys().cloned().collect(),
+            locale_rows: Arc::new(card.locales.clone()),
             default_locale,
             vocabulary: Arc::new(vocabulary),
             card,
@@ -196,6 +198,7 @@ impl SessionFactory for NemotronFactory {
             stream,
             template,
             carrier_token_id: self.card.carrier_token_id,
+            locales: Arc::clone(&self.locale_rows),
             packer,
             segmenter,
             geometry: self.geometry,
@@ -228,6 +231,7 @@ struct NemotronSession {
     /// The stream's request without content: its ID and parameters.
     template: EngineCoreRequest,
     carrier_token_id: u32,
+    locales: Arc<BTreeMap<String, u32>>,
     packer: Packer,
     segmenter: Segmenter,
     geometry: FrameGeometry,
@@ -434,6 +438,14 @@ impl Session for NemotronSession {
             reports.push(self.segmenter.force());
         }
         Ok(reports)
+    }
+
+    async fn update_locale(&mut self, locale: &str) -> Result<(), SessionError> {
+        let Some(row) = self.locales.get(locale) else {
+            return Err(SessionRefusal::Locale.into());
+        };
+        self.packer.set_locale_row(*row);
+        Ok(())
     }
 
     // @spec SESS-FLUSH-001, SESS-FLUSH-002, SESS-SEG-008

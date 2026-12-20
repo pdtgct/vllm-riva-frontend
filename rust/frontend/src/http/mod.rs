@@ -8,6 +8,7 @@
 //! [`FrontendSlot`] when a request arrives.
 
 mod operational;
+mod realtime;
 
 use std::sync::{Arc, OnceLock};
 
@@ -38,7 +39,12 @@ impl FrontendSlot {
 }
 
 /// The frontend's HTTP routes.
-// TODO: the Realtime bootstrap and WebSocket routes and the file route.
+// TODO: the file route.
 pub fn router(frontend: FrontendSlot) -> Router {
-    Router::new().nest(PLUGIN_PREFIX, operational::routes()).with_state(frontend)
+    Router::new()
+        .nest(
+            PLUGIN_PREFIX,
+            operational::routes().merge(realtime::routes()),
+        )
+        .with_state(frontend)
 }

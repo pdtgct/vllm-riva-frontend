@@ -46,6 +46,15 @@ pub struct FrontendConfig {
     pub session_finalization_timeout: f64,
     /// The longest stream; unbounded when unset.
     pub max_session_duration: Option<f64>,
+    /// The largest Realtime WebSocket message.
+    pub ws_receive_max_bytes: usize,
+    /// The largest Realtime event, read before any JSON or base64 decode.
+    pub ws_event_envelope_max_bytes: usize,
+    /// The most 16 kHz samples a Realtime connection holds before its first
+    /// `input_audio_buffer.commit`.
+    pub realtime_precommit_max_samples: usize,
+    /// The largest cumulative transcript of one Realtime connection.
+    pub realtime_transcript_max_bytes: usize,
     /// How long one response may wait for the client to take it.
     pub response_send_timeout: f64,
     /// The deployment's image, as the metadata route shows it.
@@ -77,6 +86,10 @@ impl Default for FrontendConfig {
             session_call_timeout: 45.0,
             session_finalization_timeout: 30.0,
             max_session_duration: None,
+            ws_receive_max_bytes: 16_777_216,
+            ws_event_envelope_max_bytes: 8_388_608,
+            realtime_precommit_max_samples: 480_000,
+            realtime_transcript_max_bytes: 1_048_576,
             response_send_timeout: 60.0,
             deployment_image: "unspecified".to_owned(),
             pin: "unspecified".to_owned(),
@@ -149,6 +162,24 @@ impl FrontendConfig {
             self.max_session_duration.is_none_or(seconds),
         );
         positive("response_send_timeout", seconds(self.response_send_timeout));
+        positive("ws_receive_max_bytes", self.ws_receive_max_bytes > 0);
+        positive(
+            "ws_event_envelope_max_bytes",
+            self.ws_event_envelope_max_bytes > 0,
+        );
+        positive(
+            "realtime_precommit_max_samples",
+            self.realtime_precommit_max_samples > 0,
+        );
+        positive(
+            "realtime_transcript_max_bytes",
+            self.realtime_transcript_max_bytes > 0,
+        );
+        if self.ws_receive_max_bytes < self.ws_event_envelope_max_bytes {
+            failures.push(
+                "ws_receive_max_bytes must be at least ws_event_envelope_max_bytes".to_owned(),
+            );
+        }
         if self.unary_max_encoded_audio_bytes > self.grpc_receive_max_bytes {
             failures.push(
                 "unary_max_encoded_audio_bytes must not exceed grpc_receive_max_bytes".to_owned(),

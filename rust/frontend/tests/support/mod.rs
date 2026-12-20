@@ -15,6 +15,7 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::Channel;
+use vllm_riva_frontend::http::{FrontendSlot, router};
 use vllm_riva_frontend::session::{
     Capabilities, CloseReason, OpenOptions, SegmentReport, Session, SessionError, SessionFactory,
     SessionRefusal,
@@ -49,6 +50,8 @@ pub struct Scripted {
     pub refuse: bool,
     /// Never return from `feed`.
     pub stall: bool,
+    /// Never return from `finish`.
+    pub stall_finish: bool,
     pub records: Mutex<Vec<Record>>,
     /// The samples every stream has been fed so far.
     pub fed: AtomicUsize,
@@ -105,7 +108,18 @@ impl Session for ScriptedSession {
         ])
     }
 
+    async fn update_locale(&mut self, locale: &str) -> Result<(), SessionError> {
+        if !self.factory.locales.iter().any(|served| served == locale) {
+            return Err(SessionRefusal::Locale.into());
+        }
+        self.record.as_mut().unwrap().options.locale = locale.to_owned();
+        Ok(())
+    }
+
     async fn finish(mut self: Box<Self>) -> Result<Vec<SegmentReport>, SessionError> {
+        if self.factory.stall_finish {
+            std::future::pending::<()>().await;
+        }
         let report = self.report(Some(CloseReason::Terminal));
         self.record.as_mut().unwrap().end = End::Finished;
         Ok(vec![report])
@@ -155,6 +169,8 @@ impl SessionFactory for ScriptedFactory {
 /// A frontend served on a loopback port.
 pub struct Served {
     pub address: SocketAddr,
+    /// The address of a server of the frontend's HTTP routes.
+    pub http: SocketAddr,
     pub model: Arc<Scripted>,
     pub shutdown: CancellationToken,
     pub listener: JoinHandle<Result<(), tonic::transport::Error>>,
@@ -179,9 +195,15 @@ impl Served {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let shutdown = CancellationToken::new();
+        let slot = FrontendSlot::default();
+        slot.set(Arc::clone(&frontend));
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http = http_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(http_listener, router(slot)).await });
         let listener = tokio::spawn(grpc::serve(frontend, listener, shutdown.clone(), grace));
         Self {
             address,
+            http,
             model,
             shutdown,
             listener,

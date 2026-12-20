@@ -64,6 +64,6 @@ Python session code; the engine session against a scripted engine; checkpoint
 loading against a synthetic checkpoint; `frontend --dry-run` on the binary.
 
 Not yet verified: a run against the Python engine with the model plugin, and
-a stock Riva client against the binary. Not yet built: the Realtime
-bootstrap and WebSocket routes, the file route, and authentication of the
-frontend's routes.
+a stock Riva client against the binary. The Realtime bootstrap and WebSocket
+routes are tested against a scripted session. Not yet built: the file route
+and authentication of the frontend's routes.

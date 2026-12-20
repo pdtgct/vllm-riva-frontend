@@ -167,6 +167,45 @@ pub struct RiffHeader {
     pub data_length: Option<usize>,
 }
 
+impl RiffHeader {
+    /// The accepted cell of the header, checked against what the stream
+    /// declared.
+    ///
+    /// A declared non-zero rate or channel count is a constraint the header
+    /// must match; the header's cell must be on the accept-matrix.
+    pub fn cell(&self, declared_rate: u32, declared_channels: u32) -> Result<Format, FormatError> {
+        let mut fields = Vec::new();
+        let mut details = Vec::new();
+        if declared_rate != 0 && self.sample_rate_hz != declared_rate {
+            fields.push(FormatField::SampleRate);
+            details.push(format!(
+                "the header's {} Hz is not the declared {declared_rate} Hz",
+                self.sample_rate_hz
+            ));
+        }
+        if declared_channels != 0 && self.channels != declared_channels {
+            fields.push(FormatField::Channels);
+            details.push(format!(
+                "the header's {} channels are not the declared {declared_channels}",
+                self.channels
+            ));
+        }
+        let encoding = self.encoding.as_ref().map(|e| *e).map_err(String::as_str);
+        let cell = Format::validate(encoding, self.sample_rate_hz, self.channels);
+        if let Err(error) = &cell {
+            fields.extend(&error.fields);
+            details.push(error.detail.clone());
+        }
+        match cell {
+            Ok(cell) if fields.is_empty() => Ok(cell),
+            _ => Err(FormatError {
+                fields,
+                detail: details.join("; "),
+            }),
+        }
+    }
+}
+
 /// The outcome of [`sniff_riff`] on the bytes seen so far.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Sniff {
@@ -422,6 +461,18 @@ impl Decoder {
                 .then(|| Box::new(Resampler::new())),
             residual: Vec::new(),
         }
+    }
+
+    /// The cell this decoder decodes.
+    pub fn format(&self) -> Format {
+        self.format
+    }
+
+    /// How many 16 kHz samples `byte_count` more bytes add, counting the
+    /// held residual and the samples the resampler still delays.
+    pub fn incoming_samples(&self, byte_count: usize) -> usize {
+        let whole = (self.residual.len() + byte_count) / self.format.encoding.bytes_per_sample();
+        (whole * 16_000).div_ceil(self.format.sample_rate.hz() as usize)
     }
 
     /// [`RESAMPLER_ID`] when this cell is resampled.

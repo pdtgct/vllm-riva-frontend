@@ -62,10 +62,10 @@ pub(crate) fn format_error(error: FormatError) -> FrontendError {
 fn primary(rejections: Vec<FrontendError>) -> FrontendError {
     let code = rejections[0].code;
     let (same, others): (Vec<_>, Vec<_>) = rejections.into_iter().partition(|e| e.code == code);
-    let mut fields: Vec<&'static str> = Vec::new();
+    let mut fields = Vec::new();
     for field in same.iter().flat_map(|e| &e.fields) {
         if !fields.contains(field) {
-            fields.push(field);
+            fields.push(field.clone());
         }
     }
     let mut detail = same.iter().map(|e| e.detail.as_str()).collect::<Vec<_>>().join("; ");
@@ -311,41 +311,10 @@ pub(crate) fn recognition_config(
 }
 
 /// Resolve a parsed header against what the configuration declared.
-///
-/// A declared non-zero rate or channel count is a constraint the header must
-/// match; the header's cell must be on the accept-matrix.
 pub(crate) fn header_format(
     header: &RiffHeader,
     declared_rate: u32,
     declared_channels: u32,
 ) -> Result<Format, FrontendError> {
-    let mut fields = Vec::new();
-    let mut details = Vec::new();
-    if declared_rate != 0 && header.sample_rate_hz != declared_rate {
-        fields.push(FormatField::SampleRate);
-        details.push(format!(
-            "the header's {} Hz is not the declared {declared_rate} Hz",
-            header.sample_rate_hz
-        ));
-    }
-    if declared_channels != 0 && header.channels != declared_channels {
-        fields.push(FormatField::Channels);
-        details.push(format!(
-            "the header's {} channels are not the declared {declared_channels}",
-            header.channels
-        ));
-    }
-    let encoding = header.encoding.as_ref().map(|e| *e).map_err(String::as_str);
-    let cell = Format::validate(encoding, header.sample_rate_hz, header.channels);
-    if let Err(error) = &cell {
-        fields.extend(&error.fields);
-        details.push(error.detail.clone());
-    }
-    match cell {
-        Ok(cell) if fields.is_empty() => Ok(cell),
-        _ => Err(format_error(FormatError {
-            fields,
-            detail: details.join("; "),
-        })),
-    }
+    header.cell(declared_rate, declared_channels).map_err(format_error)
 }
