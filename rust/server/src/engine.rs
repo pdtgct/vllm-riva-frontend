@@ -2,8 +2,8 @@
 
 //! The engine as a session sees it: persistent-state streams.
 //!
-//! [`StreamEngine`] is the one seam between the session and vLLM's engine-core
-//! client, so the session's logic runs in tests against a scripted engine.
+//! A session reaches vLLM's engine-core client only through [`StreamEngine`],
+//! so the session's logic runs in tests against a scripted engine.
 
 use std::collections::VecDeque;
 
@@ -37,7 +37,9 @@ pub trait EngineStream: Send {
     /// ends the stream. No input may follow.
     async fn close(&mut self, close: EngineCoreRequest) -> Result<(), SessionFailure>;
 
-    /// The next output, or `None` after the stream's last.
+    /// The next output, or `None` after the stream's last. Dropped before
+    /// it returns, the call loses no output: a caller may wait for an output
+    /// and for something else at once.
     async fn next(&mut self) -> Result<Option<EngineCoreOutput>, SessionFailure>;
 }
 

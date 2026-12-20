@@ -9,12 +9,16 @@
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
+use tokio::sync::mpsc;
+use tokio_util::task::AbortOnDropHandle;
 use vllm_riva_frontend::SessionFactory as _;
-use vllm_riva_frontend::session::{SegmentReport, Session as _, SessionError, SessionFailure};
+use vllm_riva_frontend::session::{SegmentReport, SessionError, SessionFailure};
 use vllm_riva_nemotron::segments::TextOptions;
-use vllm_server::{RealtimeEnd, RealtimeError, RealtimeModel, RealtimeText, RealtimeTranscription};
+use vllm_server::{
+    RealtimeEnd, RealtimeError, RealtimeModel, RealtimeOutput, RealtimeText, RealtimeTranscription,
+};
 
-use crate::session::{NemotronFactory, NemotronSession};
+use crate::session::{NemotronFactory, NemotronSession, Step};
 
 /// Called when a transcription finds the engine dead.
 pub type EngineDead = Arc<dyn Fn() + Send + Sync>;
@@ -97,27 +101,71 @@ impl RealtimeModel for NemotronRealtime {
         }
         let locale = language.unwrap_or(self.factory.default_locale());
         let session = self.factory.open_stream(locale, None, TextOptions::default()).await;
+        let session = session.map_err(|error| failed(&self.engine_dead, error))?;
+        let (audio, queued) = mpsc::unbounded_channel();
+        let (produced, outputs) = mpsc::unbounded_channel();
+        let engine_dead = Arc::clone(&self.engine_dead);
+        let stream = tokio::spawn(async move {
+            let mut stream = Stream {
+                session,
+                transcript: Transcript::default(),
+                produced,
+            };
+            if let Err(error) = stream.run(queued).await {
+                let _ = stream.produced.send(Err(failed(&engine_dead, error)));
+            }
+        });
         Ok(Box::new(Transcription {
-            session: session.map_err(|error| failed(&self.engine_dead, error))?,
-            engine_dead: Arc::clone(&self.engine_dead),
-            closed: String::new(),
-            sent: 0,
+            audio,
+            outputs,
+            _stream: AbortOnDropHandle::new(stream),
         }))
     }
 }
 
+/// The route's side of a transcription. Its stream runs as a task, which
+/// sends the audio the route queues and reports each engine output as it
+/// arrives. Dropping the transcription aborts the task and, with the task's
+/// session, the engine's stream.
 struct Transcription {
-    session: NemotronSession,
-    engine_dead: EngineDead,
+    /// The audio the route hands over; `None` ends it. The queue has no
+    /// bound, as the Python route's has none.
+    audio: mpsc::UnboundedSender<Option<Vec<f32>>>,
+    outputs: mpsc::UnboundedReceiver<Result<RealtimeOutput, RealtimeError>>,
+    _stream: AbortOnDropHandle<()>,
+}
+
+#[async_trait]
+impl RealtimeTranscription for Transcription {
+    fn feed(&mut self, samples: Vec<f32>) {
+        // A stream that has failed takes no audio; its error is an output.
+        let _ = self.audio.send(Some(samples));
+    }
+
+    fn end(&mut self) {
+        let _ = self.audio.send(None);
+    }
+
+    async fn next_output(&mut self) -> Result<RealtimeOutput, RealtimeError> {
+        match self.outputs.recv().await {
+            Some(output) => output,
+            None => Err(RealtimeError::new("the transcription has ended")),
+        }
+    }
+}
+
+/// The transcript of a stream as its segment reports build it.
+#[derive(Default)]
+struct Transcript {
     /// The text of the stream's closed segments.
     closed: String,
-    /// The bytes of the transcript already returned.
+    /// The bytes of the transcript already reported.
     sent: usize,
 }
 
-impl Transcription {
-    /// What `reports` add to the transcript returned so far.
-    fn added(&mut self, reports: Vec<SegmentReport>) -> Result<RealtimeText, RealtimeError> {
+impl Transcript {
+    /// What `reports` add to the transcript reported so far.
+    fn added(&mut self, reports: Vec<SegmentReport>) -> Result<String, SessionError> {
         let mut transcript = None;
         for report in reports {
             let whole = format!("{}{}", self.closed, report.text);
@@ -130,31 +178,87 @@ impl Transcription {
             // Without cleanup a segment's text only grows.
             Some(transcript) => match transcript.get(self.sent..) {
                 Some(added) => added.to_owned(),
-                None => return Err(RealtimeError::new("the transcript lost text it had")),
+                None => {
+                    return Err(SessionFailure::Other {
+                        message: "the transcript lost text it had".to_string(),
+                    }
+                    .into());
+                }
             },
             None => String::new(),
         };
         self.sent += text.len();
-        Ok(RealtimeText {
-            text,
-            tokens: self.session.take_tokens(),
-        })
+        Ok(text)
     }
 }
 
-#[async_trait]
-impl RealtimeTranscription for Transcription {
-    async fn feed(&mut self, samples: &[f32]) -> Result<RealtimeText, RealtimeError> {
-        let reports = self.session.feed(samples, false).await;
-        self.added(reports.map_err(|error| failed(&self.engine_dead, error))?)
+/// The task's side of a transcription.
+struct Stream {
+    session: NemotronSession,
+    transcript: Transcript,
+    produced: mpsc::UnboundedSender<Result<RealtimeOutput, RealtimeError>>,
+}
+
+impl Stream {
+    /// Send the queued audio and report every engine output, until the
+    /// stream ends or the route drops the transcription.
+    async fn run(
+        &mut self,
+        mut queued: mpsc::UnboundedReceiver<Option<Vec<f32>>>,
+    ) -> Result<(), SessionError> {
+        let mut ended = false;
+        loop {
+            tokio::select! {
+                audio = queued.recv(), if !ended => {
+                    // Reports that a unit waited for at the engine's bound
+                    // on pending inputs.
+                    let mut reports = Vec::new();
+                    match audio {
+                        Some(Some(samples)) => {
+                            self.session.submit(&samples, false, &mut reports).await?;
+                        }
+                        Some(None) => {
+                            self.session.close_input(&mut reports).await?;
+                            ended = true;
+                        }
+                        None => return Ok(()),
+                    }
+                    if !reports.is_empty() {
+                        self.text(reports)?;
+                    }
+                }
+                step = self.session.next_step(), if ended || self.session.has_outstanding() => {
+                    match step? {
+                        Step::Report(report) => self.text(report.into_iter().collect())?,
+                        Step::Ended(terminal) => {
+                            let last = self.added(vec![terminal])?;
+                            let _ = self.produced.send(Ok(RealtimeOutput::End(RealtimeEnd {
+                                last,
+                                // TODO: confirm against the Python route's
+                                // usage on a GPU.
+                                prompt_tokens: NemotronFactory::UNIT_PROMPT_TOKENS,
+                            })));
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
     }
 
-    async fn finish(mut self: Box<Self>) -> Result<RealtimeEnd, RealtimeError> {
-        let reports = self.session.end().await;
-        Ok(RealtimeEnd {
-            last: self.added(reports.map_err(|error| failed(&self.engine_dead, error))?)?,
-            // TODO: confirm against the Python route's usage on a GPU.
-            prompt_tokens: NemotronFactory::UNIT_PROMPT_TOKENS,
+    /// What `reports` add to the transcript, with the tokens the engine
+    /// generated since the last call.
+    fn added(&mut self, reports: Vec<SegmentReport>) -> Result<RealtimeText, SessionError> {
+        Ok(RealtimeText {
+            text: self.transcript.added(reports)?,
+            tokens: self.session.take_tokens(),
         })
+    }
+
+    /// Report an unfinished engine output.
+    fn text(&mut self, reports: Vec<SegmentReport>) -> Result<(), SessionError> {
+        let added = self.added(reports)?;
+        let _ = self.produced.send(Ok(RealtimeOutput::Text(added)));
+        Ok(())
     }
 }

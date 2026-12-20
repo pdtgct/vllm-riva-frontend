@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The session seam: what a speech dialect needs of a streaming model.
+//! The session interface: what a speech dialect needs of a streaming model.
 //!
 //! A [`SessionFactory`] opens one [`Session`] per live stream. The dialects in
 //! this crate know nothing else of the model or the engine behind it: an

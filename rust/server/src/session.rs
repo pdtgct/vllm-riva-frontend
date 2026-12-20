@@ -228,6 +228,7 @@ impl NemotronFactory {
             pending_inputs: self.pending_inputs,
             outstanding: VecDeque::new(),
             tokens: 0,
+            closed: false,
         })
     }
 
@@ -273,6 +274,16 @@ pub(crate) struct NemotronSession {
     /// The tokens of the completion reports taken since
     /// [`Self::take_tokens`].
     tokens: usize,
+    /// The close signal has been sent.
+    closed: bool,
+}
+
+/// What the engine's next output means for a stream read output by output.
+pub(crate) enum Step {
+    /// A completion report; the segment report it caused, if any.
+    Report(Option<SegmentReport>),
+    /// The stream ended normally; its terminal report.
+    Ended(SegmentReport),
 }
 
 impl NemotronSession {
@@ -338,25 +349,21 @@ impl NemotronSession {
     }
 
     /// Take the oldest outstanding unit's completion report.
-    // @spec SESS-EXP-001
     async fn take_report(
         &mut self,
         reports: &mut Vec<SegmentReport>,
     ) -> Result<(), SessionFailure> {
-        match self.take().await? {
-            Taken::Report(report) => {
-                reports.extend(report);
-                Ok(())
-            }
-            // The engine ends a stream whose input is open only when it
-            // expires or fails it.
-            Taken::Ended(Some(EngineCoreFinishReason::Abort)) => Err(SessionFailure::Expired),
-            Taken::Ended(reason) => Err(abnormal(format!(
-                "the engine ended the stream while its input was open: {reason:?}"
-            ))),
+        match self.next_step().await? {
+            Step::Report(report) => reports.extend(report),
+            // Only a closed stream ends normally, and a closed stream sends
+            // no unit.
+            Step::Ended(_) => return Err(abnormal("the stream ended with a unit to send")),
         }
+        Ok(())
     }
 
+    /// Take the engine's next output. Dropped before it returns, the call
+    /// loses no output ([`EngineStream::next`]).
     // @spec SESS-ENG-003, SESS-TXT-001
     async fn take(&mut self) -> Result<Taken, SessionFailure> {
         let Some(output) = self.stream.next().await? else {
@@ -455,23 +462,8 @@ impl Session for NemotronSession {
         samples: &[f32],
         force_segment: bool,
     ) -> Result<Vec<SegmentReport>, SessionError> {
-        let now_ms = now().as_millis() as u64;
-        let size = self.packer.unit_samples();
-        let mut units: Vec<_> = (self.packer.append(samples, now_ms).into_iter())
-            .map(|unit| (unit, self.regular_frames(size, false)))
-            .collect();
-        if force_segment {
-            // A forced end of utterance: the remainder, padded with zeros to
-            // one ordinary unit, then the forced boundary.
-            let remainder = self.packer.buffered();
-            if let Some(padded) = self.packer.pad(now_ms) {
-                units.push((padded, self.regular_frames(remainder, true)));
-            }
-        }
         let mut reports = Vec::new();
-        for (unit, frames) in units {
-            self.send(unit, frames, &mut reports).await?;
-        }
+        self.submit(samples, force_segment, &mut reports).await?;
         while !self.outstanding.is_empty() {
             self.take_report(&mut reports).await?;
         }
@@ -491,53 +483,107 @@ impl Session for NemotronSession {
 
     // @spec SESS-FLUSH-001, SESS-FLUSH-002, SESS-SEG-008
     async fn finish(mut self: Box<Self>) -> Result<Vec<SegmentReport>, SessionError> {
-        self.end().await
+        let mut reports = Vec::new();
+        self.close_input(&mut reports).await?;
+        loop {
+            match self.next_step().await? {
+                Step::Report(report) => reports.extend(report),
+                Step::Ended(terminal) => {
+                    reports.push(terminal);
+                    return Ok(reports);
+                }
+            }
+        }
     }
 }
 
+/// The stream read output by output, for a caller that sends its audio and
+/// takes its text independently.
 impl NemotronSession {
-    /// [`Session::finish`], leaving the session to be dropped.
-    pub(crate) async fn end(&mut self) -> Result<Vec<SegmentReport>, SessionError> {
-        let session = self;
-        let valid = session.packer.buffered();
+    /// Whether a unit was sent whose completion report has not arrived.
+    pub(crate) fn has_outstanding(&self) -> bool {
+        !self.outstanding.is_empty()
+    }
+
+    /// Pack `samples` and send the units they complete, without waiting for
+    /// their reports. A unit the engine's bound on pending inputs holds back
+    /// waits for earlier reports, which go to `reports`. `force_segment`
+    /// also sends the remainder, padded with zeros to one ordinary unit.
+    pub(crate) async fn submit(
+        &mut self,
+        samples: &[f32],
+        force_segment: bool,
+        reports: &mut Vec<SegmentReport>,
+    ) -> Result<(), SessionFailure> {
+        let now_ms = now().as_millis() as u64;
+        let size = self.packer.unit_samples();
+        let mut units: Vec<_> = (self.packer.append(samples, now_ms).into_iter())
+            .map(|unit| (unit, self.regular_frames(size, false)))
+            .collect();
+        if force_segment {
+            // A forced end of utterance: the remainder, padded with zeros to
+            // one ordinary unit, then the forced boundary.
+            let remainder = self.packer.buffered();
+            if let Some(padded) = self.packer.pad(now_ms) {
+                units.push((padded, self.regular_frames(remainder, true)));
+            }
+        }
+        for (unit, frames) in units {
+            self.send(unit, frames, reports).await?;
+        }
+        Ok(())
+    }
+
+    /// Send the final tail and the close signal. No input may follow.
+    pub(crate) async fn close_input(
+        &mut self,
+        reports: &mut Vec<SegmentReport>,
+    ) -> Result<(), SessionFailure> {
+        let valid = self.packer.buffered();
         let frames = UnitFrames {
-            n_u: session.geometry.final_tail(valid as u32),
+            n_u: self.geometry.final_tail(valid as u32),
             real_samples: valid as u32,
             padded_b: None,
             final_tail: true,
         };
         let packer = std::mem::replace(
-            &mut session.packer,
+            &mut self.packer,
             Packer::new(0, 0, 0).expect("the narrowest geometry fits the row"),
         );
         let tail = packer.close(now().as_millis() as u64);
-        let mut reports = Vec::new();
         // The final tail is the stream's last input; the close follows it at
         // once.
-        session.send(tail, frames, &mut reports).await?;
+        self.send(tail, frames, reports).await?;
         let close = EngineCoreRequest {
             prompt_token_ids: Some(vec![0].into()),
-            ..session.template.clone()
+            ..self.template.clone()
         };
-        session.stream.close(close).await?;
-        loop {
-            match session.take().await? {
-                Taken::Report(report) => reports.extend(report),
-                Taken::Ended(Some(EngineCoreFinishReason::Stop))
-                    if session.outstanding.is_empty() =>
-                {
-                    break;
-                }
-                Taken::Ended(reason) => {
-                    return Err(abnormal(format!(
-                        "the stream ended with {} of its units unreported: {reason:?}",
-                        session.outstanding.len()
-                    ))
-                    .into());
-                }
+        self.stream.close(close).await?;
+        self.closed = true;
+        Ok(())
+    }
+
+    /// Take the engine's next output. Dropped before it returns, the call
+    /// loses no output.
+    // @spec SESS-EXP-001
+    pub(crate) async fn next_step(&mut self) -> Result<Step, SessionFailure> {
+        match self.take().await? {
+            Taken::Report(report) => Ok(Step::Report(report)),
+            Taken::Ended(Some(EngineCoreFinishReason::Stop))
+                if self.closed && self.outstanding.is_empty() =>
+            {
+                Ok(Step::Ended(self.segmenter.terminal()))
             }
+            Taken::Ended(reason) if self.closed => Err(abnormal(format!(
+                "the stream ended with {} of its units unreported: {reason:?}",
+                self.outstanding.len()
+            ))),
+            // The engine ends a stream whose input is open only when it
+            // expires or fails it.
+            Taken::Ended(Some(EngineCoreFinishReason::Abort)) => Err(SessionFailure::Expired),
+            Taken::Ended(reason) => Err(abnormal(format!(
+                "the engine ended the stream while its input was open: {reason:?}"
+            ))),
         }
-        reports.push(session.segmenter.terminal());
-        Ok(reports)
     }
 }

@@ -21,7 +21,7 @@ use vllm_riva_nemotron::vocabulary::Vocabulary;
 use vllm_riva_server::engine::{EngineStream, StreamEngine};
 use vllm_riva_server::realtime::NemotronRealtime;
 use vllm_riva_server::session::NemotronFactory;
-use vllm_server::RealtimeModel as _;
+use vllm_server::{RealtimeModel as _, RealtimeOutput};
 
 const PIECES: [&str; 8] = ["<unk>", "▁", "▁he", "llo", "▁wor", "ld", ".", "▁a"];
 const BLANK: u32 = PIECES.len() as u32;
@@ -417,11 +417,21 @@ async fn a_realtime_transcription_returns_what_each_call_adds() {
     let refused = model.open(None, "names").await.err();
     let mut transcription = model.open(Some("en-US"), "").await.unwrap();
     let unit = vec![0.25; 1280];
+    // Each engine output is one output of the transcription, while the
+    // audio's end is still to come.
     let mut added = Vec::new();
     for _ in 0..2 {
-        added.push(transcription.feed(&unit).await.unwrap());
+        transcription.feed(unit.clone());
+        added.push(transcription.next_output().await.unwrap());
     }
-    let end = transcription.finish().await.unwrap();
+    transcription.end();
+    let end = loop {
+        match transcription.next_output().await.unwrap() {
+            RealtimeOutput::End(end) => break end,
+            text => added.push(text),
+        }
+    };
+    let after = transcription.next_output().await.unwrap_err();
     expect_test::expect![[r#"
         (
             [
@@ -450,14 +460,24 @@ async fn a_realtime_transcription_returns_what_each_call_adds() {
                 },
             ),
             [
-                RealtimeText {
-                    text: "hello",
-                    tokens: 2,
-                },
-                RealtimeText {
-                    text: " world.",
-                    tokens: 3,
-                },
+                Text(
+                    RealtimeText {
+                        text: "hello",
+                        tokens: 2,
+                    },
+                ),
+                Text(
+                    RealtimeText {
+                        text: " world.",
+                        tokens: 3,
+                    },
+                ),
+                Text(
+                    RealtimeText {
+                        text: "",
+                        tokens: 0,
+                    },
+                ),
             ],
             RealtimeEnd {
                 last: RealtimeText {
@@ -465,6 +485,9 @@ async fn a_realtime_transcription_returns_what_each_call_adds() {
                     tokens: 0,
                 },
                 prompt_tokens: 1,
+            },
+            RealtimeError {
+                message: "the transcription has ended",
             },
             [
                 "admit: temperature 0 eos Some(9) extra []",
@@ -479,6 +502,6 @@ async fn a_realtime_transcription_returns_what_each_call_adds() {
             ],
         )
     "#]]
-    .assert_debug_eq(&(languages, refused, added, end, log(&engine)));
+    .assert_debug_eq(&(languages, refused, added, end, after, log(&engine)));
     assert!(!*dead.lock().unwrap());
 }

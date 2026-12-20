@@ -22,14 +22,20 @@ unchanged and remains the reference.
 entry point of vllm-project/vllm#74422 and the core branch
 `rust-frontend-engine-extension`:
 
-1. It registers the plugin's tokenizer mode and the checkpoint's model type
-   as a speech model, so `vllm serve` and `frontend --dry-run` accept the
-   model and the flags it is served with. `vllm-rs` without the extension
-   refuses the model at startup.
-2. Its server callback takes a handle to the running server, reaches the
-   engine-core client through it, and serves the Riva gRPC surface on its own
-   listener. The frontend's HTTP routes (under `/plugins/riva/v1/`) join the
-   server's router. A session is one persistent-state stream on the engine: each
+1. It registers the plugin's tokenizer mode, a processor spec that declares
+   no chat media for the checkpoint's model type, and the capability it
+   serves for that model type: speech-to-text. The Python launcher passes
+   the model's capabilities (`transcription`, `persistent_state`) to the
+   binary. A binary that has not declared a capability that needs routes
+   refuses the model at startup, so `vllm-rs` without the extension refuses
+   this model, and `vllm serve` and `frontend --dry-run` with it accept it.
+2. Its server callback reads the same capability list and refuses a model
+   the Riva surface has no service for. It takes a handle to the running
+   server and serves the Riva gRPC surface on its own listener. The handle
+   keeps nothing of the server alive; each session takes a lease on the
+   server and reaches the engine-core client through the lease. The
+   frontend's HTTP routes (under `/plugins/riva/v1/`) join the server's
+   router. A session is one persistent-state stream on the engine: each
    audio unit is one stream input, and each completion report becomes a
    segment report.
 3. It registers the model as the server's realtime model, so the server's
@@ -45,8 +51,13 @@ A session call that finds the engine dead ends the frontend's readiness,
 closes admission, and shuts the server down.
 
 The Riva listener drains on the server's shutdown signal. The server keeps
-its engine client until the extension drops the handle. A Riva surface that
-cannot start stops the process.
+its engine client until the last session has returned its lease, or until
+its shutdown deadline. A Riva surface that cannot start stops the process.
+
+The `frontend` crate is generic over its session factory and names no
+model. The `server` crate chooses the factory in one place (`ModelAdapter`
+in `server/src/extension.rs`); the Nemotron ASR streaming adapter is the
+only one today.
 
 The extension has no command-line flags of its own, because the `vllm-rs`
 command line is closed. `VLLM_RIVA_CONFIG` names a JSON file of frontend
@@ -63,8 +74,8 @@ cargo test --workspace
 
 The binary builds against the branch `rust-frontend-engine-extension` of
 `pdtgct/vllm`, pinned by commit in `server/Cargo.toml`: the extension entry
-point, the server handle, and persistent-state streams in the Rust
-engine-core client. The repository is private, so Cargo fetches it with the
+point, the server handle and its leases, the model's capabilities, and
+persistent-state streams in the Rust engine-core client. The repository is private, so Cargo fetches it with the
 git command line:
 
 ```bash
@@ -136,11 +147,11 @@ third A40 run on the core at `7861675e30` checked the first three:
 Not yet verified on a GPU: the file route, an engine that dies during a
 stream, concurrent streams, and latency against the Python frontend.
 
-On `/v1/realtime`, two behaviors differ from the Python route. The server
-sends one `transcription.delta` for each audio append that brought tokens,
-where Python sends one for each engine output. A `session.update` whose
-language has no served locale is refused with `invalid_language`, where
-Python fails the next commit.
+On `/v1/realtime`, the server sends one `transcription.delta` for each
+engine output that carries tokens, as the Python route does, while audio
+still arrives. One behavior differs from the Python route: a
+`session.update` whose language has no served locale is refused with
+`invalid_language`, where Python fails the next commit.
 
 The Linux build needs the OpenSSL headers (`libssl-dev` on Debian and
 Ubuntu). The Realtime bootstrap and WebSocket

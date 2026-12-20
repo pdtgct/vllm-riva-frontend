@@ -2,28 +2,32 @@
 
 //! The Riva surface as an extension of vLLM's Rust frontend.
 
-use std::any::Any;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use async_trait::async_trait;
+use llm_multimodal::registry::{ModelRegistryError, RegistryResult};
+use llm_multimodal::{
+    Modality, ModelMetadata, ModelProcessorSpec, PreprocessedEncoderInputs, PromptReplacement,
+    TokenId,
+};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
-use vllm_chat::ModelRegistry;
-use vllm_engine_core_client::EngineCoreClient;
+use vllm_chat::{ModelCapability, ModelRegistry};
+use vllm_engine_core_client::protocol::output::EngineCoreOutput;
 use vllm_engine_core_client::protocol::request::EngineCoreRequest;
-use vllm_llm::EngineCoreLlm;
 use vllm_riva_frontend::http::FrontendSlot;
-use vllm_riva_frontend::session::{SessionError, SessionRefusal};
-use vllm_riva_frontend::{Frontend, FrontendConfig, grpc, http};
-use vllm_server::{Server, ServerConfig, ServerHandle};
+use vllm_riva_frontend::session::{SessionError, SessionFailure, SessionRefusal};
+use vllm_riva_frontend::{Frontend, FrontendConfig, SessionFactory, grpc, http};
+use vllm_server::{Server, ServerConfig, ServerHandle, ServerLease};
 
 use crate::checkpoint::Checkpoint;
 use crate::engine::{EngineStream, StreamEngine};
-use crate::realtime::{NemotronRealtime, RealtimeSlot};
+use crate::realtime::{EngineDead, NemotronRealtime, RealtimeSlot};
 use crate::session::NemotronFactory;
 
 /// The environment variable that names a JSON file of [`FrontendConfig`]
@@ -38,15 +42,61 @@ const TOKENIZER_MODE: &str = "nemotron_asr_streaming";
 /// The `model_type` of the Nemotron ASR streaming checkpoint's config.
 const MODEL_TYPE: &str = "nemotron3_5_asr";
 
+/// The Nemotron ASR streaming checkpoint as vLLM's chat routes see it: a
+/// model that takes no media in a chat message. Its audio enters through the
+/// Riva surface and `/v1/realtime`, whose sessions build engine requests
+/// themselves.
+struct NoChatMedia;
+
+fn no_chat_media<T>() -> RegistryResult<T> {
+    Err(ModelRegistryError::UnsupportedModel(
+        "the model takes no media in a chat message".to_string(),
+    ))
+}
+
+impl ModelProcessorSpec for NoChatMedia {
+    fn name(&self) -> &'static str {
+        MODEL_TYPE
+    }
+
+    fn matches(&self, metadata: &ModelMetadata) -> bool {
+        metadata.config_model_type() == Some(MODEL_TYPE)
+    }
+
+    fn placeholder_token(&self, _metadata: &ModelMetadata) -> RegistryResult<String> {
+        no_chat_media()
+    }
+
+    fn placeholder_token_id(&self, _metadata: &ModelMetadata) -> RegistryResult<TokenId> {
+        no_chat_media()
+    }
+
+    fn modality_limits(
+        &self,
+        _metadata: &ModelMetadata,
+    ) -> RegistryResult<HashMap<Modality, usize>> {
+        Ok(HashMap::new())
+    }
+
+    fn prompt_replacements(
+        &self,
+        _metadata: &ModelMetadata,
+        _preprocessed: &PreprocessedEncoderInputs,
+    ) -> RegistryResult<Vec<PromptReplacement>> {
+        Ok(Vec::new())
+    }
+}
+
 /// The model families this binary serves beside vLLM's own.
 ///
 /// The Nemotron ASR streaming checkpoint has no chat template: its sessions
 /// build engine requests themselves, so its tokenizer mode names no renderer
-/// of its own, and its audio enters through the Riva surface, never through
-/// a chat message.
+/// of its own. The binary declares that it serves the checkpoint's
+/// speech-to-text, which vLLM's Rust frontend has no routes for.
 pub fn register_models(registry: &mut ModelRegistry) {
     registry.renderers.alias(TOKENIZER_MODE, "hf");
-    registry.multimodal.register_speech_model(MODEL_TYPE);
+    registry.multimodal.register(&NoChatMedia);
+    registry.served.serve(MODEL_TYPE, ModelCapability::Transcription);
 }
 
 /// How long before the server's shutdown deadline the Riva grace ends. After
@@ -57,34 +107,16 @@ const DRAIN_MARGIN: Duration = Duration::from_secs(3);
 
 /// The engine of the running server.
 ///
-/// It keeps the server's handle, and so the engine client, until the Riva
-/// listener has drained.
-struct ServerEngine(Mutex<Option<ServerHandle>>);
+/// The handle keeps nothing of the server alive. Each stream holds a lease
+/// on the server until the stream is dropped, so the server shuts its engine
+/// client down once the last session has ended.
+struct ServerEngine(ServerHandle);
 
-impl ServerEngine {
-    fn new(server: ServerHandle) -> Result<Self> {
-        if client(&server).is_none() {
-            bail!(
-                "the Riva surface needs a server that drives engine core itself; this server's \
-                 Llm is not an EngineCoreLlm"
-            );
-        }
-        Ok(Self(Mutex::new(Some(server))))
+fn shutting_down() -> SessionError {
+    SessionRefusal::Unavailable {
+        message: "the server is shutting down".to_string(),
     }
-
-    /// Drop the server's handle. The server's state holds the session
-    /// factory through its realtime model and readiness check, so the
-    /// factory outlives the Riva listener; the handle must not, or the
-    /// server would wait for it until its shutdown deadline.
-    fn release(&self) {
-        // Also called while a panic unwinds, where a second panic aborts.
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
-    }
-}
-
-fn client(server: &ServerHandle) -> Option<&EngineCoreClient> {
-    let llm: &dyn Any = server.llm();
-    llm.downcast_ref::<EngineCoreLlm>().map(EngineCoreLlm::engine_core_client)
+    .into()
 }
 
 #[async_trait]
@@ -93,16 +125,63 @@ impl StreamEngine for ServerEngine {
         &self,
         admission: EngineCoreRequest,
     ) -> Result<Box<dyn EngineStream>, SessionError> {
-        let server = self.0.lock().expect("no holder panics").clone();
-        let Some(server) = server else {
-            return Err(SessionRefusal::Unavailable {
-                message: "the server is shutting down".to_string(),
-            }
-            .into());
-        };
-        let client = client(&server).expect("checked when the engine was built");
-        client.open(admission).await
+        let lease = self.0.lease().ok_or_else(shutting_down)?;
+        let client = lease.engine_core_client().expect("checked when the Riva surface started");
+        let stream = client.open(admission).await?;
+        Ok(Box::new(LeasedStream {
+            stream,
+            _lease: lease,
+        }))
     }
+}
+
+/// A stream and the lease that keeps its engine client. The stream is
+/// dropped first.
+struct LeasedStream {
+    stream: Box<dyn EngineStream>,
+    _lease: ServerLease,
+}
+
+#[async_trait]
+impl EngineStream for LeasedStream {
+    async fn send(&mut self, input: EngineCoreRequest) -> Result<(), SessionFailure> {
+        self.stream.send(input).await
+    }
+
+    async fn close(&mut self, close: EngineCoreRequest) -> Result<(), SessionFailure> {
+        self.stream.close(close).await
+    }
+
+    async fn next(&mut self) -> Result<Option<EngineCoreOutput>, SessionFailure> {
+        self.stream.next().await
+    }
+}
+
+/// What a model gives the Riva surface: the sessions its services run on and,
+/// when it has one, its implementation of vLLM's `/v1/realtime`.
+///
+/// The frontend crate is generic over the session factory. This is where the
+/// binary chooses the factory from what the launcher reports of the model.
+struct ModelAdapter {
+    sessions: Arc<dyn SessionFactory>,
+    realtime: NemotronRealtime,
+}
+
+/// Refuse a model the Riva surface has no service for. The surface serves
+/// speech recognition on persistent-state streams.
+fn check_capabilities(capabilities: &[ModelCapability]) -> Result<()> {
+    for needed in [
+        ModelCapability::Transcription,
+        ModelCapability::PersistentState,
+    ] {
+        if !capabilities.contains(&needed) {
+            bail!(
+                "the Riva surface serves speech recognition on persistent-state streams; the \
+                 launcher reports no {needed} for this model"
+            );
+        }
+    }
+    Ok(())
 }
 
 fn frontend_config() -> Result<FrontendConfig> {
@@ -127,11 +206,15 @@ fn frontend_config() -> Result<FrontendConfig> {
 pub fn riva_extension(server: Server, shutdown: CancellationToken) -> Result<Server> {
     let riva = frontend_config()?;
     let config = server.config().clone();
+    check_capabilities(&config.model_capabilities)?;
     let (handle_tx, handle_rx) = oneshot::channel();
     let slot = FrontendSlot::default();
     let routes = slot.clone();
     let realtime = RealtimeSlot::default();
-    let server = server.realtime_model(Arc::new(realtime.clone()));
+    let server = server.realtime_model({
+        let realtime = realtime.clone();
+        move |_server| Arc::new(realtime)
+    });
     let server = server.task(async move {
         let served = serve(riva, config, handle_rx, slot, realtime, shutdown.clone()).await;
         match &served {
@@ -176,11 +259,20 @@ async fn serve(
         // The server ended before it built its router.
         return Ok(());
     };
-    let served_model = handle
-        .served_model_names()
-        .first()
-        .cloned()
-        .context("the server serves no model name")?;
+    let served_model = {
+        let Some(lease) = handle.lease() else {
+            // The server shut down before the Riva surface started.
+            return Ok(());
+        };
+        if lease.engine_core_client().is_none() {
+            bail!(
+                "the Riva surface needs a server that drives engine core itself; this server \
+                 was given another Llm"
+            );
+        }
+        let names = lease.served_model_names();
+        names.first().cloned().context("the server serves no model name")?
+    };
     // The server also shuts itself down, when its engine dies or one of its
     // listeners fails; the Riva surface drains on either signal.
     let stop = CancellationToken::new();
@@ -195,20 +287,18 @@ async fn serve(
             stop.cancel();
         }
     });
-    // Released on every way out of this function, a panic included: the
-    // server shuts its engine client down only once the handle is dropped.
-    let engine = Release(Arc::new(ServerEngine::new(handle)?));
-    let factory = Arc::new(NemotronFactory::new(
-        Arc::clone(&engine.0) as _,
-        checkpoint.card,
-        checkpoint.vocabulary,
-    )?);
-    let frontend = Frontend::new(riva, served_model, Arc::clone(&factory) as _);
-    let faulted = Arc::clone(&frontend);
-    realtime.set(NemotronRealtime::new(
-        factory,
-        Arc::new(move || faulted.engine_dead()),
-    ));
+    let dead = Arc::new(OnceLock::<Arc<Frontend>>::new());
+    let adapter = nemotron(Arc::new(ServerEngine(handle)), checkpoint, {
+        let dead = Arc::clone(&dead);
+        Arc::new(move || {
+            if let Some(frontend) = dead.get() {
+                frontend.engine_dead();
+            }
+        })
+    })?;
+    let frontend = Frontend::new(riva, served_model, adapter.sessions);
+    let _ = dead.set(Arc::clone(&frontend));
+    realtime.set(adapter.realtime);
     slot.set(Arc::clone(&frontend));
     info!("the Riva surface is ready");
     let grace = config.shutdown_timeout.saturating_sub(DRAIN_MARGIN);
@@ -223,15 +313,46 @@ async fn serve(
             serving.await
         }
     };
-    drop(engine);
     Ok(served?)
 }
 
-/// Releases the engine's server handle when dropped.
-struct Release(Arc<ServerEngine>);
+/// The adapter of the Nemotron ASR streaming checkpoint.
+fn nemotron(
+    engine: Arc<dyn StreamEngine>,
+    checkpoint: Checkpoint,
+    engine_dead: EngineDead,
+) -> Result<ModelAdapter> {
+    let factory = Arc::new(NemotronFactory::new(
+        engine,
+        checkpoint.card,
+        checkpoint.vocabulary,
+    )?);
+    Ok(ModelAdapter {
+        sessions: Arc::clone(&factory) as _,
+        realtime: NemotronRealtime::new(factory, engine_dead),
+    })
+}
 
-impl Drop for Release {
-    fn drop(&mut self) {
-        self.0.release();
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_model_without_the_served_capabilities_is_refused() {
+        use ModelCapability::{PersistentState, Transcription};
+
+        assert!(check_capabilities(&[PersistentState, Transcription]).is_ok());
+        let refused: Vec<_> = [&[][..], &[Transcription], &[PersistentState]]
+            .into_iter()
+            .map(|capabilities| check_capabilities(capabilities).unwrap_err().to_string())
+            .collect();
+        expect_test::expect![[r#"
+            [
+                "the Riva surface serves speech recognition on persistent-state streams; the launcher reports no speech-to-text for this model",
+                "the Riva surface serves speech recognition on persistent-state streams; the launcher reports no persistent state for this model",
+                "the Riva surface serves speech recognition on persistent-state streams; the launcher reports no speech-to-text for this model",
+            ]
+        "#]]
+        .assert_debug_eq(&refused);
     }
 }
