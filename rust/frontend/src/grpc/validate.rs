@@ -261,14 +261,17 @@ pub(crate) fn recognition_config(
             format_args!("this server serves {served_model:?}"),
         ));
     }
-    if !config.speech_contexts.is_empty() {
+    // NVIDIA's public streaming client always sends one context without
+    // phrases and a disabled diarization section; neither asks for anything.
+    // @spec ING-GRPC-023
+    if config.speech_contexts.iter().any(|context| !context.phrases.is_empty()) {
         rejections.push(FrontendError::field(
             Code::UnsupportedCapability,
             "speech_contexts",
             "word boosting",
         ));
     }
-    if config.diarization_config.is_some_and(|d| d != Default::default()) {
+    if config.diarization_config.is_some_and(|d| d.enable_speaker_diarization) {
         rejections.push(FrontendError::field(
             Code::UnsupportedCapability,
             "diarization_config",

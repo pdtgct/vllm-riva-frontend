@@ -42,19 +42,39 @@ enum Audio {
 /// Turns the session's reports into the responses to send.
 ///
 /// An open report with text is an interim, sent when the client asked for
-/// interims. A closed report with text is a final carrying its own segment's
-/// text; an empty one sends nothing, except the terminal report, which is
-/// always sent.
+/// interims and it is the last report of its audio message. A closed report
+/// with text is a final carrying its own segment's text; an empty one adds
+/// no result, except the terminal report, which always adds one.
 struct Projection {
     interim_results: bool,
 }
 
 impl Projection {
-    fn response(&self, report: SegmentReport) -> Option<StreamingRecognizeResponse> {
+    /// One response for the reports of one audio message, or of the finish:
+    /// the finals in order, then the last report as one interim when it is
+    /// open with text and the client asked for interims. The response has no
+    /// results when neither applies, and is sent all the same: NVIDIA's
+    /// public streaming client (nvidia-riva/cpp-clients) pairs response i
+    /// with audio message i.
+    // @spec ING-GRPC-002, ING-GRPC-005, ING-GRPC-026
+    fn response(&self, reports: Vec<SegmentReport>) -> StreamingRecognizeResponse {
+        let last = reports.len().saturating_sub(1);
+        let results = reports
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, report)| self.result(report, index == last))
+            .collect();
+        StreamingRecognizeResponse {
+            results,
+            ..Default::default()
+        }
+    }
+
+    fn result(&self, report: SegmentReport, last: bool) -> Option<StreamingRecognitionResult> {
         let empty = report.text.trim().is_empty();
         let audio_processed = report.processed_seconds();
         let (is_final, confidence) = match report.closed {
-            None if empty || !self.interim_results => return None,
+            None if empty || !last || !self.interim_results => return None,
             None => (false, 1.0),
             Some(CloseReason::Terminal) => (true, if empty { 0.0 } else { 1.0 }),
             Some(_) if empty => return None,
@@ -67,22 +87,19 @@ impl Projection {
             confidence: word.confidence,
             ..WordInfo::default()
         });
-        Some(StreamingRecognizeResponse {
-            results: vec![StreamingRecognitionResult {
-                alternatives: vec![SpeechRecognitionAlternative {
-                    transcript: report.text,
-                    confidence,
-                    words: if is_final {
-                        words.collect()
-                    } else {
-                        Vec::new()
-                    },
-                    ..Default::default()
-                }],
-                is_final,
-                audio_processed,
+        Some(StreamingRecognitionResult {
+            alternatives: vec![SpeechRecognitionAlternative {
+                transcript: report.text,
+                confidence,
+                words: if is_final {
+                    words.collect()
+                } else {
+                    Vec::new()
+                },
                 ..Default::default()
             }],
+            is_final,
+            audio_processed,
             ..Default::default()
         })
     }
@@ -269,15 +286,11 @@ impl Frontend {
             if !data.is_empty() {
                 idle = seconds(config.session_idle_timeout);
             }
-            self.feed(
-                &mut audio,
-                &mut session,
-                &data,
-                force && can_force,
-                &projection,
-                responses,
-            )
-            .await?;
+            // One response per audio message, written once every feed for
+            // it has returned; a message that feeds nothing is answered at
+            // once, and one on which the stream fails gets none.
+            let reports = self.feed(&mut audio, &mut session, &data, force && can_force).await?;
+            self.send(responses, Ok(projection.response(reports))).await?;
         }
 
         let decoder = match &mut audio {
@@ -300,16 +313,16 @@ impl Frontend {
     }
 
     /// Decode one message in bounded pieces and feed each in turn; reads
-    /// stay paused meanwhile, which is the stream's backpressure.
+    /// stay paused meanwhile, which is the stream's backpressure. Returns
+    /// the reports of every feed, in order.
+    // @spec ING-CORE-019
     async fn feed(
         &self,
         audio: &mut Audio,
         session: &mut Box<dyn Session>,
         mut data: &[u8],
         force: bool,
-        projection: &Projection,
-        responses: &Responses,
-    ) -> Result<(), Status> {
+    ) -> Result<Vec<SegmentReport>, Status> {
         let joined;
         if let Audio::Header {
             buffered,
@@ -321,7 +334,7 @@ impl Frontend {
             let header = match sniff_riff(buffered, self.config.max_riff_header_bytes)
                 .map_err(|error| validate::format_error(error).to_status())?
             {
-                Sniff::Incomplete => return Ok(()),
+                Sniff::Incomplete => return Ok(Vec::new()),
                 Sniff::Header(header) => header,
             };
             let format = validate::header_format(&header, *sample_rate_hz, *channels)
@@ -340,27 +353,29 @@ impl Frontend {
             data = &data[..data.len().min(*remaining)];
             *remaining -= data.len();
         }
+        let mut reports = Vec::new();
         for piece in decoder.decode(data, self.config.pre_submit_max_samples) {
             let call = session.feed(&piece, false);
-            let reports = self
-                .bounded(self.config.session_call_timeout, Code::RequestTimeout, call)
-                .await?;
-            self.send_reports(reports, projection, responses).await?;
+            reports.extend(
+                self.bounded(self.config.session_call_timeout, Code::RequestTimeout, call)
+                    .await?,
+            );
         }
         if force {
             // The forced segment holds every sample the client sent: the
             // resampler's lookahead is flushed into it.
             let tail = decoder.end_segment();
             let call = session.feed(&tail, true);
-            let reports = self
-                .bounded(self.config.session_call_timeout, Code::RequestTimeout, call)
-                .await?;
-            self.send_reports(reports, projection, responses).await?;
+            reports.extend(
+                self.bounded(self.config.session_call_timeout, Code::RequestTimeout, call)
+                    .await?,
+            );
         }
-        Ok(())
+        Ok(reports)
     }
 
     /// Feed the finalization tail, end the session and send its finals.
+    // @spec ING-LIFE-002
     async fn finish(
         &self,
         mut session: Box<dyn Session>,
@@ -379,23 +394,12 @@ impl Frontend {
                 Ok(reports)
             })
             .await?;
-        // A stream that is finalizing sends finals only.
+        // A stream that is finalizing sends finals only, in one response:
+        // the tail's finals and the terminal final.
         let finals = Projection {
             interim_results: false,
         };
-        self.send_reports(reports, &finals, responses).await
-    }
-
-    async fn send_reports(
-        &self,
-        reports: Vec<SegmentReport>,
-        projection: &Projection,
-        responses: &Responses,
-    ) -> Result<(), Status> {
-        for response in reports.into_iter().filter_map(|report| projection.response(report)) {
-            self.send(responses, Ok(response)).await?;
-        }
-        Ok(())
+        self.send(responses, Ok(finals.response(reports))).await
     }
 }
 

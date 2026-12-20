@@ -17,7 +17,8 @@ use vllm_riva_proto::AudioEncoding;
 use vllm_riva_proto::asr::streaming_recognize_request::StreamingRequest;
 use vllm_riva_proto::asr::{
     EndpointingConfig, RecognitionConfig, RecognizeRequest, RivaSpeechRecognitionConfigRequest,
-    StreamingRecognitionConfig, StreamingRecognizeRequest, StreamingRecognizeResponse,
+    SpeakerDiarizationConfig, SpeechContext, StreamingRecognitionConfig, StreamingRecognizeRequest,
+    StreamingRecognizeResponse,
 };
 
 fn pcm16(encoding: AudioEncoding, sample_rate_hertz: i32) -> RecognitionConfig {
@@ -105,6 +106,85 @@ async fn a_stream_gets_interims_then_one_final() {
     let record = &served.records(1).await[0];
     assert_eq!((record.samples, &record.end), (32_000, &End::Finished));
     assert_eq!(record.options.locale, "en-US");
+}
+
+/// NVIDIA's public streaming client (nvidia-riva/cpp-clients) pairs response
+/// i with audio message i, and reports latency only when the counts agree.
+// @spec ING-GRPC-002, ING-GRPC-005, ING-LIFE-002
+#[tokio::test]
+async fn each_audio_message_gets_one_response_and_the_finish_one_more() {
+    let served = Served::start(FrontendConfig::default(), Scripted::new()).await;
+    for interim_results in [true, false] {
+        let messages = vec![
+            configure(pcm16(AudioEncoding::LinearPcm, 16_000), interim_results),
+            audio(vec![0; 16_000]),
+            audio(Vec::new()),
+            audio(vec![0; 32_000]),
+            audio(vec![0; 16_001]),
+        ];
+        let responses = stream(&served, messages).await.unwrap();
+        let results: Vec<usize> = responses.iter().map(|r| r.results.len()).collect();
+        // Four audio messages and the finish. A message that brings no text,
+        // the empty message and, without interims, every audio message get a
+        // response with no results.
+        let per_message = if interim_results {
+            [0, 0, 1, 1]
+        } else {
+            [0, 0, 0, 0]
+        };
+        assert_eq!(
+            results[..4],
+            per_message,
+            "interim_results={interim_results}"
+        );
+        assert_eq!(results[4..], [1]);
+        assert!(responses[4].results[0].is_final);
+    }
+}
+
+// @spec ING-GRPC-023
+#[tokio::test]
+async fn sections_that_ask_for_nothing_are_accepted() {
+    let served = Served::start(FrontendConfig::default(), Scripted::new()).await;
+    // What NVIDIA's public streaming client always sends.
+    let config = RecognitionConfig {
+        speech_contexts: vec![SpeechContext {
+            phrases: Vec::new(),
+            boost: 10.0,
+        }],
+        diarization_config: Some(SpeakerDiarizationConfig {
+            enable_speaker_diarization: false,
+            max_speaker_count: 4,
+        }),
+        ..pcm16(AudioEncoding::LinearPcm, 16_000)
+    };
+    let messages = vec![configure(config.clone(), false), audio(vec![0; 64_000])];
+    let responses = stream(&served, messages).await.unwrap();
+    assert_eq!(lines(&responses), ["\"one one\" final @2 confidence 1"]);
+
+    let asking = RecognitionConfig {
+        speech_contexts: vec![SpeechContext {
+            phrases: vec!["vLLM".to_owned()],
+            boost: 10.0,
+        }],
+        diarization_config: Some(SpeakerDiarizationConfig {
+            enable_speaker_diarization: true,
+            max_speaker_count: 4,
+        }),
+        ..config
+    };
+    let status = stream(&served, vec![configure(asking, false)]).await.unwrap_err();
+    assert_eq!(status.code(), Code::Unimplemented, "{}", status.message());
+    assert!(
+        status.message().contains("speech_contexts"),
+        "{}",
+        status.message()
+    );
+    assert!(
+        status.message().contains("diarization_config"),
+        "{}",
+        status.message()
+    );
 }
 
 #[tokio::test]
@@ -419,6 +499,8 @@ async fn shutdown_finalizes_open_streams_and_refuses_new_ones() {
     served.fed(16_000).await;
 
     served.shutdown.cancel();
+    // The audio message's own response, which has no results.
+    assert!(responses.message().await.unwrap().unwrap().results.is_empty());
     let last = responses.message().await.unwrap().unwrap();
     assert_eq!(lines(&[last]), ["\"one\" final @1 confidence 1"]);
     assert!(responses.message().await.unwrap().is_none());
