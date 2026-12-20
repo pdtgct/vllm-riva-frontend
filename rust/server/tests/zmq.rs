@@ -198,7 +198,8 @@ async fn a_session_runs_over_the_engine_clients_transport() {
             "\"hello world\" None at 2560",
             "\"hello world\" Some(Terminal) at 2560",
         ]
-    "#]].assert_debug_eq(&texts);
+    "#]]
+    .assert_debug_eq(&texts);
 
     let mut seen = Vec::new();
     while let Ok(line) = seen_rx.try_recv() {
