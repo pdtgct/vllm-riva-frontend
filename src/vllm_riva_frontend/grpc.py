@@ -784,15 +784,15 @@ class _RivaStream:
             if isinstance(event, utterances.Final)
         ]
         last = reports[-1] if reports else None
+        interim = events[-1] if events else None
         if (
             interims
             and self._interim
             and last is not None
             and last.reason is None
             and str(last.text).strip()
+            and isinstance(interim, utterances.Interim)
         ):
-            interim = events[-1]
-            assert isinstance(interim, utterances.Interim)
             results.append(
                 _streaming_result(
                     interim.text,
