@@ -44,6 +44,15 @@ pub trait EngineStream: Send {
 fn failure(error: Error) -> SessionFailure {
     match error {
         Error::EngineCoreDead | Error::EngineDisconnected { .. } => SessionFailure::EngineDead,
+        // The client hands one failure to every stream it ends.
+        Error::Shared(shared)
+            if matches!(
+                *shared,
+                Error::EngineCoreDead | Error::EngineDisconnected { .. }
+            ) =>
+        {
+            SessionFailure::EngineDead
+        }
         error => SessionFailure::Other {
             message: error.to_string(),
         },
@@ -117,5 +126,24 @@ impl EngineStream for ClientStream {
                 None => return Ok(None),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    // The client ends every open stream with one shared failure when the
+    // engine dies; a session must still see a dead engine.
+    #[test]
+    fn a_shared_engine_death_is_a_dead_engine() {
+        let shared = Error::Shared(Arc::new(Error::EngineCoreDead));
+        assert!(matches!(failure(shared), SessionFailure::EngineDead));
+        assert!(matches!(
+            failure(Error::EngineCoreDead),
+            SessionFailure::EngineDead
+        ));
     }
 }

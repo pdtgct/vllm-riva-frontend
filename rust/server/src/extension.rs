@@ -117,9 +117,10 @@ fn frontend_config() -> Result<FrontendConfig> {
 /// The frontend's HTTP routes join the server's own; they answer "not ready"
 /// until the Riva surface serves, and so does the server's `/ready`. The Riva
 /// listener starts once the server has connected its engine, and drains when
-/// `shutdown` is cancelled. A Riva surface that cannot start, that stops
-/// serving, or that finds the engine dead cancels `shutdown`: the process
-/// serves both surfaces or neither.
+/// `shutdown` is cancelled or the server shuts itself down. A Riva surface
+/// that stops serving or that finds the engine dead cancels `shutdown`: the
+/// process serves both surfaces or neither. One that cannot start, or whose
+/// listener fails, also fails the server, so the process exits with an error.
 pub fn riva_extension(server: Server, shutdown: CancellationToken) -> Result<Server> {
     let riva = frontend_config()?;
     let config = server.config().clone();
@@ -128,12 +129,13 @@ pub fn riva_extension(server: Server, shutdown: CancellationToken) -> Result<Ser
     let routes = slot.clone();
     let realtime = RealtimeSlot::default();
     let server = server.realtime_model(Arc::new(realtime.clone()));
-    tokio::spawn(async move {
-        let serving = serve(riva, config, handle_rx, slot, realtime, shutdown.clone());
-        if let Err(error) = serving.await {
+    let server = server.task(async move {
+        let served = serve(riva, config, handle_rx, slot, realtime, shutdown.clone()).await;
+        if let Err(error) = &served {
             error!(error = format!("{error:#}"), "the Riva surface failed");
         }
         shutdown.cancel();
+        served
     });
     let ready = routes.clone();
     let server = server.ready_when(move || ready.is_ready());
@@ -175,9 +177,25 @@ async fn serve(
         .first()
         .cloned()
         .context("the server serves no model name")?;
-    let engine = Arc::new(ServerEngine::new(handle)?);
+    // The server also shuts itself down, when its engine dies or one of its
+    // listeners fails; the Riva surface drains on either signal.
+    let stop = CancellationToken::new();
+    tokio::spawn({
+        let (shutdown, draining, stop) =
+            (shutdown.clone(), handle.draining().clone(), stop.clone());
+        async move {
+            tokio::select! {
+                () = shutdown.cancelled() => {}
+                () = draining.cancelled() => {}
+            }
+            stop.cancel();
+        }
+    });
+    // Released on every way out of this function, a panic included: the
+    // server shuts its engine client down only once the handle is dropped.
+    let engine = Release(Arc::new(ServerEngine::new(handle)?));
     let factory = Arc::new(NemotronFactory::new(
-        Arc::clone(&engine) as _,
+        Arc::clone(&engine.0) as _,
         checkpoint.card,
         checkpoint.vocabulary,
     )?);
@@ -190,7 +208,7 @@ async fn serve(
     slot.set(Arc::clone(&frontend));
     info!("the Riva surface is ready");
     let grace = config.shutdown_timeout.saturating_sub(DRAIN_MARGIN);
-    let serving = grpc::serve(Arc::clone(&frontend), listener, shutdown.clone(), grace);
+    let serving = grpc::serve(Arc::clone(&frontend), listener, stop, grace);
     tokio::pin!(serving);
     let served = tokio::select! {
         result = &mut serving => result,
@@ -201,6 +219,15 @@ async fn serve(
             serving.await
         }
     };
-    engine.release();
+    drop(engine);
     Ok(served?)
+}
+
+/// Releases the engine's server handle when dropped.
+struct Release(Arc<ServerEngine>);
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        self.0.release();
+    }
 }

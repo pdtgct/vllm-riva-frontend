@@ -160,13 +160,20 @@ pub async fn serve(
         .serve_with_incoming_shutdown(TcpListenerStream::new(listener), drain);
     tokio::pin!(serve);
 
-    let grace_ended = async {
-        shutdown.cancelled().await;
-        tokio::time::sleep(grace).await;
-    };
+    // The grace bounds every stream and file, not only the gRPC calls: the
+    // listener can finish while an HTTP session still runs.
+    let grace_ended = CancellationToken::new();
+    let grace_timer = tokio::spawn({
+        let grace_ended = grace_ended.clone();
+        async move {
+            shutdown.cancelled().await;
+            tokio::time::sleep(grace).await;
+            grace_ended.cancel();
+        }
+    });
     let result = tokio::select! {
         result = &mut serve => result,
-        () = grace_ended => {
+        () = grace_ended.cancelled() => {
             frontend.stopping.cancel();
             // Each remaining stream ends with its status; then the listener
             // is dropped with whatever is left, such as a health `Watch`.
@@ -176,6 +183,13 @@ pub async fn serve(
         }
     };
     frontend.streams.close();
-    frontend.streams.wait().await;
+    tokio::select! {
+        () = frontend.streams.wait() => {}
+        () = grace_ended.cancelled() => {
+            frontend.stopping.cancel();
+            frontend.streams.wait().await;
+        }
+    }
+    grace_timer.abort();
     result
 }

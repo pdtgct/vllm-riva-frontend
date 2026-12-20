@@ -445,6 +445,27 @@ async fn the_drain_finalizes_a_started_session_and_closes_going_away() {
 }
 
 /// `POST` the bootstrap route over a plain TCP connection.
+// The gRPC listener has no call and finishes at once; the grace still ends
+// the HTTP session that the model stalls.
+#[tokio::test]
+async fn the_grace_bounds_a_session_when_no_grpc_call_is_open() {
+    let stalled = Scripted {
+        stall: true,
+        ..Scripted::new()
+    };
+    let grace = std::time::Duration::from_millis(50);
+    let served = Served::start_with_grace(FrontendConfig::default(), stalled, grace).await;
+    let mut client = Client::connect(&served).await;
+    client.update(json!({})).await;
+    client.append(1.0, None).await;
+    client.event("input_audio_buffer.commit").await;
+    client.take(2).await;
+
+    served.shutdown.cancel();
+    let listener = tokio::time::timeout(std::time::Duration::from_secs(10), served.listener);
+    listener.await.expect("the drain ended within its grace").unwrap().unwrap();
+}
+
 async fn reqwest_free_post(served: &Served) -> String {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let mut stream = TcpStream::connect(served.http).await.unwrap();

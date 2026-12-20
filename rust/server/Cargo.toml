@@ -31,20 +31,20 @@ vllm-riva-nemotron = { path = "../nemotron" }
 # The vLLM branch `rust-frontend-engine-extension`: the extension entry point
 # (vllm-project/vllm#74422), the server handle, and persistent-state streams
 # in the engine-core client.
-vllm-chat = { git = "https://github.com/pdtgct/vllm", rev = "de35ef185bfae8b213f74107b6d2be2e54ab6f8a" }
-vllm-cmd = { git = "https://github.com/pdtgct/vllm", rev = "de35ef185bfae8b213f74107b6d2be2e54ab6f8a" }
-vllm-engine-core-client = { git = "https://github.com/pdtgct/vllm", rev = "de35ef185bfae8b213f74107b6d2be2e54ab6f8a" }
-vllm-llm = { git = "https://github.com/pdtgct/vllm", rev = "de35ef185bfae8b213f74107b6d2be2e54ab6f8a" }
-vllm-server = { git = "https://github.com/pdtgct/vllm", rev = "de35ef185bfae8b213f74107b6d2be2e54ab6f8a" }
-vllm-text = { git = "https://github.com/pdtgct/vllm", rev = "de35ef185bfae8b213f74107b6d2be2e54ab6f8a" }
-vllm-tokenizer = { git = "https://github.com/pdtgct/vllm", rev = "de35ef185bfae8b213f74107b6d2be2e54ab6f8a" }
+vllm-chat = { git = "https://github.com/pdtgct/vllm", rev = "cb0d06162960f36e6c8e11d29c020a0db8606cc0" }
+vllm-cmd = { git = "https://github.com/pdtgct/vllm", rev = "cb0d06162960f36e6c8e11d29c020a0db8606cc0" }
+vllm-engine-core-client = { git = "https://github.com/pdtgct/vllm", rev = "cb0d06162960f36e6c8e11d29c020a0db8606cc0" }
+vllm-llm = { git = "https://github.com/pdtgct/vllm", rev = "cb0d06162960f36e6c8e11d29c020a0db8606cc0" }
+vllm-server = { git = "https://github.com/pdtgct/vllm", rev = "cb0d06162960f36e6c8e11d29c020a0db8606cc0" }
+vllm-text = { git = "https://github.com/pdtgct/vllm", rev = "cb0d06162960f36e6c8e11d29c020a0db8606cc0" }
+vllm-tokenizer = { git = "https://github.com/pdtgct/vllm", rev = "cb0d06162960f36e6c8e11d29c020a0db8606cc0" }
 
 [dev-dependencies]
 expect-test = "1.5.1"
 rmp-serde = "1.3.1"
 rmpv = "1.3.0"
 tempfile = "3.23.0"
-vllm-engine-core-client = { git = "https://github.com/pdtgct/vllm", rev = "de35ef185bfae8b213f74107b6d2be2e54ab6f8a", features = ["test-util"] }
+vllm-engine-core-client = { git = "https://github.com/pdtgct/vllm", rev = "cb0d06162960f36e6c8e11d29c020a0db8606cc0", features = ["test-util"] }
 zeromq = { git = "https://github.com/zeromq/zmq.rs", rev = "67dcba97559ebe8e8206dab753710d8b9cb07591", default-features = false }
 
 # vLLM's workspace patches `pcre2`; a patch applies only from the root
