@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The frontend's options and their defaults.
+
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use serde::Deserialize;
+
+/// The frontend's options. Every option has a default, so an empty object is
+/// a complete configuration; an unknown key is an error.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FrontendConfig {
+    /// The address of the Riva gRPC listener.
+    pub grpc_bind: SocketAddr,
+    /// The largest gRPC request message.
+    pub grpc_receive_max_bytes: usize,
+    /// The interval of HTTP/2 keepalive pings; off when unset.
+    pub grpc_keepalive_seconds: Option<f64>,
+    /// The largest encoded audio of one `Recognize` request.
+    pub unary_max_encoded_audio_bytes: usize,
+    /// The longest decoded audio of one `Recognize` request.
+    pub unary_max_decoded_duration_seconds: f64,
+    /// How many bytes a deferred RIFF/WAVE header may span.
+    pub max_riff_header_bytes: usize,
+    /// How many streams and complete files the frontend serves at once.
+    pub load_shed_max_sessions: usize,
+    /// How many complete files run at once; the rest wait.
+    pub max_concurrent_files: usize,
+    /// How long a complete file waits for its turn.
+    pub file_gate_wait_timeout: f64,
+    /// The most samples handed to a session in one call.
+    pub pre_submit_max_samples: usize,
+    /// How long a stream may take to send its configuration.
+    pub preconfiguration_timeout: f64,
+    /// How long a configured stream may take to send its first audio.
+    pub first_audio_timeout: f64,
+    /// How long a stream may go without sending audio.
+    pub session_idle_timeout: f64,
+    /// How long one session call may take.
+    pub session_call_timeout: f64,
+    /// How long the final tail may take.
+    pub session_finalization_timeout: f64,
+    /// The longest stream; unbounded when unset.
+    pub max_session_duration: Option<f64>,
+    /// How long one response may wait for the client to take it.
+    pub response_send_timeout: f64,
+}
+
+impl Default for FrontendConfig {
+    fn default() -> Self {
+        Self {
+            grpc_bind: SocketAddr::from(([0, 0, 0, 0], 50051)),
+            grpc_receive_max_bytes: 33_619_968,
+            grpc_keepalive_seconds: None,
+            unary_max_encoded_audio_bytes: 33_554_432,
+            unary_max_decoded_duration_seconds: 600.0,
+            max_riff_header_bytes: 1_048_576,
+            load_shed_max_sessions: 64,
+            max_concurrent_files: 1,
+            file_gate_wait_timeout: 30.0,
+            pre_submit_max_samples: 65_536,
+            preconfiguration_timeout: 30.0,
+            first_audio_timeout: 10.0,
+            session_idle_timeout: 45.0,
+            session_call_timeout: 45.0,
+            session_finalization_timeout: 30.0,
+            max_session_duration: None,
+            response_send_timeout: 60.0,
+        }
+    }
+}
+
+/// Every problem of a configuration, so one start reports them all.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("invalid riva frontend configuration: {}", failures.join("; "))]
+pub struct ConfigError {
+    pub failures: Vec<String>,
+}
+
+impl FrontendConfig {
+    /// Parse a JSON object of options and validate it.
+    pub fn from_json(json: &str) -> Result<Self, ConfigError> {
+        let config: Self = serde_json::from_str(json).map_err(|error| ConfigError {
+            failures: vec![error.to_string()],
+        })?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let mut failures = Vec::new();
+        let mut positive = |name: &str, ok: bool| {
+            if !ok {
+                failures.push(format!("{name} must be positive and finite"));
+            }
+        };
+        let seconds = |value: f64| value.is_finite() && value > 0.0;
+        positive("grpc_receive_max_bytes", self.grpc_receive_max_bytes > 0);
+        positive(
+            "grpc_keepalive_seconds",
+            self.grpc_keepalive_seconds.is_none_or(seconds),
+        );
+        positive(
+            "unary_max_encoded_audio_bytes",
+            self.unary_max_encoded_audio_bytes > 0,
+        );
+        positive(
+            "unary_max_decoded_duration_seconds",
+            seconds(self.unary_max_decoded_duration_seconds),
+        );
+        positive("max_riff_header_bytes", self.max_riff_header_bytes > 0);
+        positive("load_shed_max_sessions", self.load_shed_max_sessions > 0);
+        positive("max_concurrent_files", self.max_concurrent_files > 0);
+        positive(
+            "file_gate_wait_timeout",
+            seconds(self.file_gate_wait_timeout),
+        );
+        // One resampled input sample is two output samples.
+        positive("pre_submit_max_samples", self.pre_submit_max_samples >= 2);
+        positive(
+            "preconfiguration_timeout",
+            seconds(self.preconfiguration_timeout),
+        );
+        positive("first_audio_timeout", seconds(self.first_audio_timeout));
+        positive("session_idle_timeout", seconds(self.session_idle_timeout));
+        positive("session_call_timeout", seconds(self.session_call_timeout));
+        positive(
+            "session_finalization_timeout",
+            seconds(self.session_finalization_timeout),
+        );
+        positive(
+            "max_session_duration",
+            self.max_session_duration.is_none_or(seconds),
+        );
+        positive("response_send_timeout", seconds(self.response_send_timeout));
+        if self.unary_max_encoded_audio_bytes > self.grpc_receive_max_bytes {
+            failures.push(
+                "unary_max_encoded_audio_bytes must not exceed grpc_receive_max_bytes".to_owned(),
+            );
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(ConfigError { failures })
+        }
+    }
+}
+
+/// A validated option in seconds as a [`Duration`].
+pub(crate) fn seconds(value: f64) -> Duration {
+    Duration::from_secs_f64(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_object_is_the_defaults() {
+        assert_eq!(
+            FrontendConfig::from_json("{}"),
+            Ok(FrontendConfig::default())
+        );
+    }
+
+    #[test]
+    fn every_failure_is_reported_at_once() {
+        let error = FrontendConfig::from_json(
+            r#"{"session_idle_timeout": 0, "load_shed_max_sessions": 0,
+                "unary_max_encoded_audio_bytes": 99999999}"#,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.failures,
+            [
+                "load_shed_max_sessions must be positive and finite",
+                "session_idle_timeout must be positive and finite",
+                "unary_max_encoded_audio_bytes must not exceed grpc_receive_max_bytes",
+            ]
+        );
+        assert!(FrontendConfig::from_json(r#"{"grpc_port": 1}"#).is_err());
+    }
+}

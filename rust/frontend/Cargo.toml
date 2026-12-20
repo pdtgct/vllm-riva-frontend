@@ -1,0 +1,26 @@
+[package]
+name = "vllm-riva-frontend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Riva and Speech NIM speech dialects over a streaming session"
+
+[dependencies]
+async-trait.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tokio-util.workspace = true
+tonic.workspace = true
+tonic-health.workspace = true
+tonic-reflection.workspace = true
+tracing.workspace = true
+vllm-riva-proto.workspace = true
+
+[dev-dependencies]
+expect-test.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
