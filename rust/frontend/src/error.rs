@@ -207,6 +207,9 @@ impl From<SessionError> for FrontendError {
                     authority: Some(Authority::Provider),
                     ..Self::with_detail(Code::Busy, "the engine refused the stream")
                 },
+                SessionRefusal::Endpointing { message } => {
+                    Self::field(Code::InvalidConfigField, "endpointing_config", message)
+                }
                 SessionRefusal::Unavailable { message } => {
                     Self::with_detail(Code::ServiceUnavailable, message)
                 }

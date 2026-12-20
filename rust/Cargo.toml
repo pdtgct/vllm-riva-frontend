@@ -1,5 +1,8 @@
 [workspace]
 members = ["frontend", "nemotron", "proto"]
+# `server` links vLLM's Rust frontend and is a workspace of its own, so the
+# crates here build without a vLLM checkout.
+exclude = ["server"]
 resolver = "3"
 
 [workspace.package]

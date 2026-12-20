@@ -99,6 +99,10 @@ pub enum SessionRefusal {
     /// The engine has no free stream slot.
     #[error("the engine has no capacity for the stream")]
     Capacity,
+    /// The model does not serve the value a stream set for an endpointing
+    /// option.
+    #[error("{message}")]
+    Endpointing { message: String },
     /// The engine cannot take a stream now, for example while it is paused.
     #[error("{message}")]
     Unavailable { message: String },

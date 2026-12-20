@@ -7,6 +7,7 @@ repository.workspace = true
 description = "Session logic for Nemotron ASR streaming: units in, segment reports out"
 
 [dependencies]
+serde_json.workspace = true
 thiserror.workspace = true
 unicode-properties.workspace = true
 vllm-riva-frontend.workspace = true

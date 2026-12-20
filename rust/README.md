@@ -1,0 +1,65 @@
+# Rust Riva frontend
+
+An alternative to the Python frontend in this repository: the Riva speech
+surface served from vLLM's Rust frontend (`vllm-rs`). The Python package is
+unchanged and remains the reference.
+
+## Layout
+
+| Crate | Owns |
+| --- | --- |
+| `proto` (`vllm-riva-proto`) | The Riva protocol bindings, built from `nvidia-riva/common`. |
+| `frontend` (`vllm-riva-frontend`) | The Riva gRPC surface: request validation, audio decode, the error catalog, and the `Session` and `SessionFactory` traits it serves from. It knows no model and no engine. |
+| `nemotron` (`vllm-riva-nemotron`) | Nemotron ASR streaming session logic with no I/O: the audio packer, frame arithmetic, endpointing options, label vocabulary, segmenter, and the checkpoint card. `tests/parity.rs` holds it to the Python session code on 200 recorded streams. |
+| `server` (`vllm-riva-server`, binary `vllm-riva-rs`) | The composition: `vllm-rs` with one frontend extension that serves the Riva surface from Nemotron sessions on the server's engine. |
+
+`proto`, `frontend` and `nemotron` form one workspace and build on their own.
+`server` links vLLM's Rust frontend and is a workspace of its own.
+
+## How the extension works
+
+`vllm-riva-rs` is `vllm-rs` with two additions, both through the extension
+entry point of vllm-project/vllm#74422:
+
+1. It registers the plugin's tokenizer mode, so `frontend --dry-run` accepts
+   the flags the model is served with.
+2. Its server callback takes a handle to the running server, reaches the
+   engine-core client through it, and serves the Riva gRPC surface on its own
+   listener. A session is one persistent-state stream on the engine: each
+   audio unit is one stream input, and each completion report becomes a
+   segment report.
+
+The Riva listener drains on the server's shutdown signal. The server keeps
+its engine client until the extension drops the handle. A Riva surface that
+cannot start stops the process.
+
+The extension has no command-line flags of its own, because the `vllm-rs`
+command line is closed. `VLLM_RIVA_CONFIG` names a JSON file of frontend
+options (`grpc_bind` and the limits in `frontend/src/config.rs`); unset,
+every option has its default.
+
+## Building
+
+The self-contained crates:
+
+```bash
+cargo test --workspace
+```
+
+The binary needs the vLLM branch `rust-frontend-engine-extension` (the
+extension entry point, the server handle, and persistent-state streams in the
+Rust engine client) checked out at `.vllm` in the repository root:
+
+```bash
+cargo build --manifest-path server/Cargo.toml
+```
+
+## Status
+
+Verified: the gRPC surface against a mock session; session logic against the
+Python session code; the engine session against a scripted engine; checkpoint
+loading against a synthetic checkpoint; `frontend --dry-run` on the binary.
+
+Not yet verified: a run against the Python engine with the model plugin, and
+a stock Riva client against the binary. Not yet built: the realtime
+WebSocket, file and operational routes.
