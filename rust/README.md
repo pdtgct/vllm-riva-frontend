@@ -82,29 +82,43 @@ vLLM's Python decoder reads the session's requests
 through the engine-core client's ZMQ transport against a mock engine
 (`server/tests/zmq.rs`).
 
-Not yet verified: a run against the Python engine with the model plugin, and
-a stock Riva client against the binary. A first run on a GPU (2026-12-20)
-built the binary on Linux and started it under `vllm serve`, and stopped
-before it served a stream, for three reasons, each since fixed and not yet
-rerun on a GPU:
+On an NVIDIA A40 (2026-12-20), one `vllm serve` on the core at `de35ef185b`
+(the first run at `0545f81c45`) with the model plugin at `bfd501a4e5`, compiled, with the default graph and
+scheduling settings, served the same probes through this binary and then
+through the Python frontend:
 
-- `vllm serve` refused to start a Rust frontend for a model that supports
-  transcription. The launcher now passes the fact to the binary, which
-  refuses the model unless an extension registered it.
-- The binary refused the checkpoint as multimodal, because
-  `processor_config.json` names a feature extractor. A registered speech
-  model now loads with no multimodal spec.
-- The model plugin's `main` runs on the release core
-  (`stage2-d4-token-values-20261214`), and this binary needs the core that
-  `rust-frontend-engine-extension` is built on. The plugin branch
-  `port/rebased-core-20261220` builds its state spec for either core.
+- The stock Riva Python client's 144 `StreamingRecognize` runs returned the
+  same responses from both frontends: every transcript, word time,
+  confidence and `audio_processed` value is equal.
+- The 16 Riva Realtime runs returned the same events in the same order; three
+  runs differ in the last digits of a word confidence (at most 3e-8).
+- `/v1/realtime` returned the same text and usage as the Python route for
+  three recordings (English and Chinese), `prompt_tokens` 1 included, with
+  one `transcription.delta` fewer per recording.
+- During the 222 s of engine startup nothing listened on the HTTP port;
+  `/health`, `/ready` and the Riva readiness route then answered 200 in the
+  same second, because the binary listens once it has connected the engine.
 
-On `/v1/realtime`, three behaviors differ from the Python route. The server
+The run found three defects, each fixed with a test or a rerun:
+
+- vLLM's Rust server served connections without upgrades, so a WebSocket
+  closed after its handshake.
+- Riva streams were opened without the punctuation cleanup rules that the
+  Python frontend applies to every stream.
+- The server waited out its shutdown deadline (60 s, where the Python
+  frontend stopped in 6 s), because the session factory kept the server's
+  handle. The engine now gives the handle up once the Riva listener has
+  drained, and a second run on an A40 stopped in 9 s with the engine client
+  shut down.
+
+Not yet verified on a GPU: the file route, a dead engine, concurrent
+streams, and latency against the Python frontend.
+
+On `/v1/realtime`, two behaviors differ from the Python route. The server
 sends one `transcription.delta` for each audio append that brought tokens,
 where Python sends one for each engine output. A `session.update` whose
 language has no served locale is refused with `invalid_language`, where
-Python fails the next commit. The usage's `prompt_tokens` is 1, which has
-not been compared with the Python route.
+Python fails the next commit.
 
 The Linux build needs the OpenSSL headers (`libssl-dev` on Debian and
 Ubuntu). The Realtime bootstrap and WebSocket
