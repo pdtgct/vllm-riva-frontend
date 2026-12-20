@@ -3,7 +3,7 @@
 //! The Riva surface as an extension of vLLM's Rust frontend.
 
 use std::any::Any;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
@@ -17,7 +17,7 @@ use vllm_engine_core_client::EngineCoreClient;
 use vllm_engine_core_client::protocol::request::EngineCoreRequest;
 use vllm_llm::EngineCoreLlm;
 use vllm_riva_frontend::http::FrontendSlot;
-use vllm_riva_frontend::session::SessionError;
+use vllm_riva_frontend::session::{SessionError, SessionRefusal};
 use vllm_riva_frontend::{Frontend, FrontendConfig, grpc, http};
 use vllm_server::{Server, ServerConfig, ServerHandle};
 
@@ -57,24 +57,31 @@ const DRAIN_MARGIN: Duration = Duration::from_secs(1);
 ///
 /// It keeps the server's handle, and so the engine client, until the Riva
 /// listener has drained.
-struct ServerEngine(ServerHandle);
+struct ServerEngine(Mutex<Option<ServerHandle>>);
 
 impl ServerEngine {
     fn new(server: ServerHandle) -> Result<Self> {
-        let engine = Self(server);
-        if engine.client().is_none() {
+        if client(&server).is_none() {
             bail!(
                 "the Riva surface needs a server that drives engine core itself; this server's \
                  Llm is not an EngineCoreLlm"
             );
         }
-        Ok(engine)
+        Ok(Self(Mutex::new(Some(server))))
     }
 
-    fn client(&self) -> Option<&EngineCoreClient> {
-        let llm: &dyn Any = self.0.llm();
-        llm.downcast_ref::<EngineCoreLlm>().map(EngineCoreLlm::engine_core_client)
+    /// Drop the server's handle. The server's state holds the session
+    /// factory through its realtime model and readiness check, so the
+    /// factory outlives the Riva listener; the handle must not, or the
+    /// server would wait for it until its shutdown deadline.
+    fn release(&self) {
+        self.0.lock().expect("no holder panics").take();
     }
+}
+
+fn client(server: &ServerHandle) -> Option<&EngineCoreClient> {
+    let llm: &dyn Any = server.llm();
+    llm.downcast_ref::<EngineCoreLlm>().map(EngineCoreLlm::engine_core_client)
 }
 
 #[async_trait]
@@ -83,7 +90,14 @@ impl StreamEngine for ServerEngine {
         &self,
         admission: EngineCoreRequest,
     ) -> Result<Box<dyn EngineStream>, SessionError> {
-        let client = self.client().expect("checked when the engine was built");
+        let server = self.0.lock().expect("no holder panics").clone();
+        let Some(server) = server else {
+            return Err(SessionRefusal::Unavailable {
+                message: "the server is shutting down".to_string(),
+            }
+            .into());
+        };
+        let client = client(&server).expect("checked when the engine was built");
         client.open(admission).await
     }
 }
@@ -163,7 +177,7 @@ async fn serve(
         .context("the server serves no model name")?;
     let engine = Arc::new(ServerEngine::new(handle)?);
     let factory = Arc::new(NemotronFactory::new(
-        engine,
+        Arc::clone(&engine) as _,
         checkpoint.card,
         checkpoint.vocabulary,
     )?);
@@ -178,14 +192,15 @@ async fn serve(
     let grace = config.shutdown_timeout.saturating_sub(DRAIN_MARGIN);
     let serving = grpc::serve(Arc::clone(&frontend), listener, shutdown.clone(), grace);
     tokio::pin!(serving);
-    tokio::select! {
-        result = &mut serving => result?,
+    let served = tokio::select! {
+        result = &mut serving => result,
         () = frontend.faulted() => {
             // @spec ING-EP-111
             error!("a Riva session found the engine dead; shutting the server down");
             shutdown.cancel();
-            serving.await?;
+            serving.await
         }
-    }
-    Ok(())
+    };
+    engine.release();
+    Ok(served?)
 }
