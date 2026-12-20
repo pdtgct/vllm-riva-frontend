@@ -64,7 +64,9 @@ Python session code; the engine session against a scripted engine; checkpoint
 loading against a synthetic checkpoint; `frontend --dry-run` on the binary.
 
 vLLM's Python decoder reads the session's requests
-(`server/tests/python_wire.rs`, run with `--ignored`).
+(`server/tests/python_wire.rs`, run with `--ignored`), and a session runs
+through the engine-core client's ZMQ transport against a mock engine
+(`server/tests/zmq.rs`).
 
 Not yet verified: a run against the Python engine with the model plugin, and
 a stock Riva client against the binary. The Realtime bootstrap and WebSocket

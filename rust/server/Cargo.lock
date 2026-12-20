@@ -5168,6 +5168,7 @@ dependencies = [
  "sha2",
  "socket2",
  "task-local",
+ "tempfile",
  "thiserror",
  "thiserror-ext",
  "tokio",
@@ -5351,6 +5352,8 @@ dependencies = [
  "async-trait",
  "expect-test",
  "futures",
+ "rmp-serde",
+ "rmpv",
  "serde_json",
  "tempfile",
  "thiserror",
@@ -5367,6 +5370,7 @@ dependencies = [
  "vllm-server",
  "vllm-text",
  "vllm-tokenizer",
+ "zeromq",
 ]
 
 [[package]]
