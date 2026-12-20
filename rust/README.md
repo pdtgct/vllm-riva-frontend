@@ -46,12 +46,14 @@ The self-contained crates:
 cargo test --workspace
 ```
 
-The binary needs the vLLM branch `rust-frontend-engine-extension` (the
-extension entry point, the server handle, and persistent-state streams in the
-Rust engine client) checked out at `.vllm` in the repository root:
+The binary builds against the branch `rust-frontend-engine-extension` of
+`pdtgct/vllm`, pinned by commit in `server/Cargo.toml`: the extension entry
+point, the server handle, and persistent-state streams in the Rust
+engine-core client. The repository is private, so Cargo fetches it with the
+git command line:
 
 ```bash
-cargo build --manifest-path server/Cargo.toml
+CARGO_NET_GIT_FETCH_WITH_CLI=true cargo build --manifest-path server/Cargo.toml
 ```
 
 ## Status

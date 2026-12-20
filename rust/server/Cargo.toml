@@ -28,17 +28,16 @@ tracing = "0.1.44"
 uuid = { version = "1.22.0", features = ["v4"] }
 vllm-riva-frontend = { path = "../frontend" }
 vllm-riva-nemotron = { path = "../nemotron" }
-# TODO: a git dependency on the vLLM branch that carries the extension entry
-# point (vllm-project/vllm#74422), the server handle and stream inputs. Until
-# then the build needs that branch checked out at `.vllm` in the repository
-# root.
-vllm-chat = { path = "../../.vllm/rust/src/chat" }
-vllm-cmd = { path = "../../.vllm/rust/src/cmd" }
-vllm-engine-core-client = { path = "../../.vllm/rust/src/engine-core-client" }
-vllm-llm = { path = "../../.vllm/rust/src/llm" }
-vllm-server = { path = "../../.vllm/rust/src/server" }
-vllm-text = { path = "../../.vllm/rust/src/text" }
-vllm-tokenizer = { path = "../../.vllm/rust/src/tokenizer" }
+# The vLLM branch `rust-frontend-engine-extension`: the extension entry point
+# (vllm-project/vllm#74422), the server handle, and persistent-state streams
+# in the engine-core client.
+vllm-chat = { git = "https://github.com/pdtgct/vllm", rev = "7b5cb0b7920a0a9ae90b06dca345aef5e458b6ad" }
+vllm-cmd = { git = "https://github.com/pdtgct/vllm", rev = "7b5cb0b7920a0a9ae90b06dca345aef5e458b6ad" }
+vllm-engine-core-client = { git = "https://github.com/pdtgct/vllm", rev = "7b5cb0b7920a0a9ae90b06dca345aef5e458b6ad" }
+vllm-llm = { git = "https://github.com/pdtgct/vllm", rev = "7b5cb0b7920a0a9ae90b06dca345aef5e458b6ad" }
+vllm-server = { git = "https://github.com/pdtgct/vllm", rev = "7b5cb0b7920a0a9ae90b06dca345aef5e458b6ad" }
+vllm-text = { git = "https://github.com/pdtgct/vllm", rev = "7b5cb0b7920a0a9ae90b06dca345aef5e458b6ad" }
+vllm-tokenizer = { git = "https://github.com/pdtgct/vllm", rev = "7b5cb0b7920a0a9ae90b06dca345aef5e458b6ad" }
 
 [dev-dependencies]
 expect-test = "1.5.1"
