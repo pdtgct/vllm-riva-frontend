@@ -35,6 +35,10 @@ struct Script {
     answers: VecDeque<EngineCoreOutput>,
     /// The terminal output's finish reason.
     terminal: Option<EngineCoreFinishReason>,
+    /// Outputs the engine sends a stream unasked, once it is open.
+    unsolicited: VecDeque<EngineCoreOutput>,
+    /// Whether a stream with no output waits, as the engine's does, or ends.
+    idle_waits: bool,
     log: Vec<String>,
 }
 
@@ -79,7 +83,7 @@ impl StreamEngine for ScriptedEngine {
             .into()),
             None => Ok(Box::new(ScriptedStream {
                 script: Arc::clone(&self.0),
-                ready: VecDeque::new(),
+                ready: std::mem::take(&mut script.unsolicited),
             })),
         }
     }
@@ -131,6 +135,9 @@ impl EngineStream for ScriptedStream {
     }
 
     async fn next(&mut self) -> Result<Option<EngineCoreOutput>, SessionFailure> {
+        if self.ready.is_empty() && self.script.lock().unwrap().idle_waits {
+            return std::future::pending().await;
+        }
         self.script.lock().unwrap().log.push("output".to_string());
         Ok(self.ready.pop_front())
     }
@@ -405,6 +412,7 @@ async fn a_realtime_transcription_returns_what_each_call_adds() {
         report(&[(4, 0.5), (5, 0.7), (6, 0.6)]),
         report(&[]),
     ]);
+    engine.0.lock().unwrap().idle_waits = true;
     let dead = Arc::new(Mutex::new(false));
     let seen = Arc::clone(&dead);
     let model = NemotronRealtime::new(
@@ -504,4 +512,71 @@ async fn a_realtime_transcription_returns_what_each_call_adds() {
     "#]]
     .assert_debug_eq(&(languages, refused, added, end, after, log(&engine)));
     assert!(!*dead.lock().unwrap());
+}
+
+/// The outputs of a transcription until it ends or fails, as lines.
+async fn outputs(transcription: &mut Box<dyn vllm_server::RealtimeTranscription>) -> Vec<String> {
+    let mut lines = Vec::new();
+    loop {
+        match transcription.next_output().await {
+            Ok(RealtimeOutput::Text(text)) => lines.push(format!("text {text:?}")),
+            Ok(RealtimeOutput::End(end)) => {
+                lines.push(format!("end {end:?}"));
+                return lines;
+            }
+            Err(error) => {
+                lines.push(format!("error {}", error.message));
+                return lines;
+            }
+        }
+    }
+}
+
+// One append that brings more units than the engine's bound on pending inputs
+// admits still gives one output for each engine output.
+#[tokio::test]
+async fn a_realtime_transcription_reports_each_engine_output_at_the_bound() {
+    let engine = scripted([
+        report(&[(2, 0.9)]),
+        report(&[]),
+        report(&[(3, 0.8), (4, 0.5)]),
+        report(&[]),
+    ]);
+    engine.0.lock().unwrap().idle_waits = true;
+    let factory = factory(&engine).with_pending_inputs(1);
+    let model = NemotronRealtime::new(Arc::new(factory), Arc::new(|| {}));
+    let mut transcription = model.open(None, "").await.unwrap();
+    transcription.feed(vec![0.25; 3 * 1280]);
+    transcription.end();
+    expect_test::expect![[r#"
+        [
+            "text RealtimeText { text: \"he\", tokens: 1 }",
+            "text RealtimeText { text: \"\", tokens: 0 }",
+            "text RealtimeText { text: \"llo wor\", tokens: 2 }",
+            "text RealtimeText { text: \"\", tokens: 0 }",
+            "end RealtimeEnd { last: RealtimeText { text: \"\", tokens: 0 }, prompt_tokens: 1 }",
+        ]
+    "#]]
+    .assert_debug_eq(&outputs(&mut transcription).await);
+}
+
+// The engine expires a stream that waits for audio; the transcription reports
+// it without more audio.
+#[tokio::test]
+async fn a_realtime_transcription_reports_an_idle_streams_end() {
+    let engine = scripted([]);
+    {
+        let mut script = engine.0.lock().unwrap();
+        script.idle_waits = true;
+        script.unsolicited.push_back(EngineCoreOutput {
+            finish_reason: Some(EngineCoreFinishReason::Abort),
+            terminal: true,
+            ..Default::default()
+        });
+    }
+    let model = NemotronRealtime::new(Arc::new(factory(&engine)), Arc::new(|| {}));
+    let mut transcription = model.open(None, "").await.unwrap();
+    let ended = outputs(&mut transcription).await;
+    assert_eq!(ended.len(), 1, "{ended:?}");
+    assert!(ended[0].starts_with("error "), "{ended:?}");
 }

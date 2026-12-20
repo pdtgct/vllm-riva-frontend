@@ -6,6 +6,7 @@
 //! disabled, as the Python frontend's route runs the model: the route passes
 //! no endpoint policy.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
@@ -125,7 +126,8 @@ impl RealtimeModel for NemotronRealtime {
 
 /// The route's side of a transcription. Its stream runs as a task, which
 /// sends the audio the route queues and reports each engine output as it
-/// arrives. Dropping the transcription aborts the task and, with the task's
+/// arrives. Neither queue has a bound: the Python route's has none, and the
+/// route's contract gives `feed` no way to wait. Dropping the transcription aborts the task and, with the task's
 /// session, the engine's stream.
 struct Transcription {
     /// The audio the route hands over; `None` ends it. The queue has no
@@ -200,48 +202,56 @@ struct Stream {
 }
 
 impl Stream {
-    /// Send the queued audio and report every engine output, until the
-    /// stream ends or the route drops the transcription.
+    /// Send the queued audio as the engine's bound on pending inputs admits
+    /// it, and report every engine output as one output, until the stream
+    /// ends or the route drops the transcription.
     async fn run(
         &mut self,
         mut queued: mpsc::UnboundedReceiver<Option<Vec<f32>>>,
     ) -> Result<(), SessionError> {
+        // The units packed and not yet sent; the final tail is the last.
+        let mut units = VecDeque::new();
         let mut ended = false;
+        let mut closed = false;
         loop {
+            while self.session.admits_input() {
+                let Some((unit, frames)) = units.pop_front() else {
+                    break;
+                };
+                self.session.send_unit(unit, frames).await?;
+            }
+            if ended && units.is_empty() && !closed {
+                // The close follows the final tail at once.
+                self.session.send_close().await?;
+                closed = true;
+            }
             tokio::select! {
-                audio = queued.recv(), if !ended => {
-                    // Reports that a unit waited for at the engine's bound
-                    // on pending inputs.
-                    let mut reports = Vec::new();
-                    match audio {
-                        Some(Some(samples)) => {
-                            self.session.submit(&samples, false, &mut reports).await?;
-                        }
-                        Some(None) => {
-                            self.session.close_input(&mut reports).await?;
-                            ended = true;
-                        }
-                        None => return Ok(()),
+                audio = queued.recv(), if !ended => match audio {
+                    Some(Some(samples)) => units.extend(self.session.pack(&samples, false)),
+                    Some(None) => {
+                        units.push_back(self.session.pack_tail());
+                        ended = true;
                     }
-                    if !reports.is_empty() {
-                        self.text(reports)?;
+                    None => return Ok(()),
+                },
+                // Also while no unit is outstanding: the engine may expire
+                // or fail an idle stream.
+                step = self.session.next_step() => match step? {
+                    Step::Report(report) => {
+                        let added = self.added(report.into_iter().collect())?;
+                        let _ = self.produced.send(Ok(RealtimeOutput::Text(added)));
                     }
-                }
-                step = self.session.next_step(), if ended || self.session.has_outstanding() => {
-                    match step? {
-                        Step::Report(report) => self.text(report.into_iter().collect())?,
-                        Step::Ended(terminal) => {
-                            let last = self.added(vec![terminal])?;
-                            let _ = self.produced.send(Ok(RealtimeOutput::End(RealtimeEnd {
-                                last,
-                                // TODO: confirm against the Python route's
-                                // usage on a GPU.
-                                prompt_tokens: NemotronFactory::UNIT_PROMPT_TOKENS,
-                            })));
-                            return Ok(());
-                        }
+                    Step::Ended(terminal) => {
+                        let last = self.added(vec![terminal])?;
+                        let _ = self.produced.send(Ok(RealtimeOutput::End(RealtimeEnd {
+                            last,
+                            // TODO: confirm against the Python route's
+                            // usage on a GPU.
+                            prompt_tokens: NemotronFactory::UNIT_PROMPT_TOKENS,
+                        })));
+                        return Ok(());
                     }
-                }
+                },
             }
         }
     }
@@ -253,12 +263,5 @@ impl Stream {
             text: self.transcript.added(reports)?,
             tokens: self.session.take_tokens(),
         })
-    }
-
-    /// Report an unfinished engine output.
-    fn text(&mut self, reports: Vec<SegmentReport>) -> Result<(), SessionError> {
-        let added = self.added(reports)?;
-        let _ = self.produced.send(Ok(RealtimeOutput::Text(added)));
-        Ok(())
     }
 }

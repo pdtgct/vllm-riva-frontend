@@ -339,13 +339,10 @@ impl NemotronSession {
         frames: UnitFrames,
         reports: &mut Vec<SegmentReport>,
     ) -> Result<(), SessionFailure> {
-        while self.outstanding.len() >= self.pending_inputs {
+        while !self.admits_input() {
             self.take_report(reports).await?;
         }
-        let request = self.unit_request(unit);
-        self.stream.send(request).await?;
-        self.outstanding.push_back(frames);
-        Ok(())
+        self.send_unit(unit, frames).await
     }
 
     /// Take the oldest outstanding unit's completion report.
@@ -500,21 +497,9 @@ impl Session for NemotronSession {
 /// The stream read output by output, for a caller that sends its audio and
 /// takes its text independently.
 impl NemotronSession {
-    /// Whether a unit was sent whose completion report has not arrived.
-    pub(crate) fn has_outstanding(&self) -> bool {
-        !self.outstanding.is_empty()
-    }
-
-    /// Pack `samples` and send the units they complete, without waiting for
-    /// their reports. A unit the engine's bound on pending inputs holds back
-    /// waits for earlier reports, which go to `reports`. `force_segment`
-    /// also sends the remainder, padded with zeros to one ordinary unit.
-    pub(crate) async fn submit(
-        &mut self,
-        samples: &[f32],
-        force_segment: bool,
-        reports: &mut Vec<SegmentReport>,
-    ) -> Result<(), SessionFailure> {
+    /// Pack `samples` into the units they complete. `force_segment` also
+    /// packs the remainder, padded with zeros to one ordinary unit.
+    pub(crate) fn pack(&mut self, samples: &[f32], force_segment: bool) -> Vec<(Unit, UnitFrames)> {
         let now_ms = now().as_millis() as u64;
         let size = self.packer.unit_samples();
         let mut units: Vec<_> = (self.packer.append(samples, now_ms).into_iter())
@@ -528,17 +513,11 @@ impl NemotronSession {
                 units.push((padded, self.regular_frames(remainder, true)));
             }
         }
-        for (unit, frames) in units {
-            self.send(unit, frames, reports).await?;
-        }
-        Ok(())
+        units
     }
 
-    /// Send the final tail and the close signal. No input may follow.
-    pub(crate) async fn close_input(
-        &mut self,
-        reports: &mut Vec<SegmentReport>,
-    ) -> Result<(), SessionFailure> {
+    /// Pack the final tail, the stream's last input. No audio may follow.
+    pub(crate) fn pack_tail(&mut self) -> (Unit, UnitFrames) {
         let valid = self.packer.buffered();
         let frames = UnitFrames {
             n_u: self.geometry.final_tail(valid as u32),
@@ -550,10 +529,29 @@ impl NemotronSession {
             &mut self.packer,
             Packer::new(0, 0, 0).expect("the narrowest geometry fits the row"),
         );
-        let tail = packer.close(now().as_millis() as u64);
-        // The final tail is the stream's last input; the close follows it at
-        // once.
-        self.send(tail, frames, reports).await?;
+        (packer.close(now().as_millis() as u64), frames)
+    }
+
+    /// Whether the engine's bound on pending inputs admits one more unit.
+    pub(crate) fn admits_input(&self) -> bool {
+        self.outstanding.len() < self.pending_inputs
+    }
+
+    /// Send one unit that [`Self::admits_input`] admits, without waiting
+    /// for a report.
+    pub(crate) async fn send_unit(
+        &mut self,
+        unit: Unit,
+        frames: UnitFrames,
+    ) -> Result<(), SessionFailure> {
+        let request = self.unit_request(unit);
+        self.stream.send(request).await?;
+        self.outstanding.push_back(frames);
+        Ok(())
+    }
+
+    /// Send the close signal, after the final tail. No input may follow.
+    pub(crate) async fn send_close(&mut self) -> Result<(), SessionFailure> {
         let close = EngineCoreRequest {
             prompt_token_ids: Some(vec![0].into()),
             ..self.template.clone()
@@ -561,6 +559,33 @@ impl NemotronSession {
         self.stream.close(close).await?;
         self.closed = true;
         Ok(())
+    }
+
+    /// Pack `samples` and send the units they complete, without waiting for
+    /// their reports. A unit the engine's bound on pending inputs holds back
+    /// waits for earlier reports, which go to `reports`.
+    async fn submit(
+        &mut self,
+        samples: &[f32],
+        force_segment: bool,
+        reports: &mut Vec<SegmentReport>,
+    ) -> Result<(), SessionFailure> {
+        for (unit, frames) in self.pack(samples, force_segment) {
+            self.send(unit, frames, reports).await?;
+        }
+        Ok(())
+    }
+
+    /// Send the final tail and the close signal. No input may follow.
+    async fn close_input(
+        &mut self,
+        reports: &mut Vec<SegmentReport>,
+    ) -> Result<(), SessionFailure> {
+        let (tail, frames) = self.pack_tail();
+        // The final tail is the stream's last input; the close follows it at
+        // once.
+        self.send(tail, frames, reports).await?;
+        self.send_close().await
     }
 
     /// Take the engine's next output. Dropped before it returns, the call
