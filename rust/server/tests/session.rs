@@ -265,6 +265,23 @@ async fn a_stream_sends_each_unit_and_reports_its_segments() {
     .assert_debug_eq(&log(&engine));
 }
 
+// The frontend's own choice, as the Python frontend's: every Riva stream is
+// opened with the cleanup rules, so no segment begins with punctuation.
+#[tokio::test]
+async fn a_stream_applies_the_cleanup_rules() {
+    let engine = scripted([report(&[(6, 0.9), (2, 0.9), (3, 0.8)]), report(&[])]);
+    let mut session = open(&engine, options("en-US")).await;
+    let mut reports = session.feed(&vec![0.25; 1280], false).await.unwrap();
+    reports.extend(session.finish().await.unwrap());
+    expect_test::expect![[r#"
+        [
+            "\"hello\" None at 1280",
+            "\"hello\" Some(Terminal) at 1280",
+        ]
+    "#]]
+    .assert_debug_eq(&texts(&reports));
+}
+
 #[tokio::test]
 async fn a_forced_boundary_pads_the_remainder_and_closes_the_segment() {
     let engine = scripted([report(&[(2, 0.9), (3, 0.8)]), report(&[])]);

@@ -171,6 +171,9 @@ impl SessionFactory for NemotronFactory {
         })?;
         let text = TextOptions {
             words: options.word_time_offsets,
+            // The frontend's own choice, as the Python frontend's: no client
+            // field selects it.
+            cleanup: true,
             strip: options.strip_punctuation,
             ..TextOptions::default()
         };
