@@ -65,5 +65,12 @@ loading against a synthetic checkpoint; `frontend --dry-run` on the binary.
 
 Not yet verified: a run against the Python engine with the model plugin, and
 a stock Riva client against the binary. The Realtime bootstrap and WebSocket
-routes are tested against a scripted session. Not yet built: the file route
-and authentication of the frontend's routes.
+routes and the file route are tested against a scripted session.
+
+The file route decodes RIFF/WAVE uploads on the accept-matrix only; the
+Python frontend decodes every container the host's audio loader reads. A
+field value of the wrong type is refused with the frontend's own
+`invalid_config_field` error, where the Python route answers with the host's
+validation error.
+
+Not yet built: authentication of the frontend's routes.

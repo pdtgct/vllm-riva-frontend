@@ -21,6 +21,8 @@ pub enum Code {
     ConfigurationTimeout,
     RequestTimeout,
     RequestTooLarge,
+    /// An HTTP request is not the multipart form its route takes.
+    MalformedRequest,
     /// A message arrived while the session was finalizing.
     SessionTerminal,
     ProtocolOrder,
@@ -49,6 +51,7 @@ impl Code {
             Self::ConfigurationTimeout => "configuration_timeout",
             Self::RequestTimeout => "request_timeout",
             Self::RequestTooLarge => "request_too_large",
+            Self::MalformedRequest => "malformed_request",
             Self::SessionTerminal => "session_terminal",
             Self::ProtocolOrder => "protocol_order",
             Self::InvalidEvent => "invalid_event",
@@ -76,6 +79,7 @@ impl Code {
             }
             Self::ProtocolOrder | Self::SessionTerminal => tonic::Code::FailedPrecondition,
             Self::InvalidEvent
+            | Self::MalformedRequest
             | Self::ConfigChangeRejected
             | Self::InvalidConfigField
             | Self::UnknownLocale
@@ -96,6 +100,7 @@ impl Code {
             Self::SessionTerminal => 409,
             Self::ProtocolOrder
             | Self::InvalidEvent
+            | Self::MalformedRequest
             | Self::ConfigChangeRejected
             | Self::InvalidConfigField
             | Self::UnknownLocale
@@ -114,6 +119,7 @@ impl Code {
             Self::SessionTerminal
             | Self::ProtocolOrder
             | Self::InvalidEvent
+            | Self::MalformedRequest
             | Self::InvalidConfigField
             | Self::UnsupportedCapability
             | Self::UnknownLocale
@@ -139,6 +145,7 @@ impl Code {
             Self::ConfigurationTimeout => "configuration did not complete within its bound",
             Self::RequestTimeout => "the request exceeded its time bound",
             Self::RequestTooLarge => "the request exceeds a size limit",
+            Self::MalformedRequest => "the request is malformed",
             Self::SessionTerminal => "the session is finalizing and accepts no further message",
             Self::ProtocolOrder => "a message arrived out of protocol order",
             Self::InvalidEvent => "the event is malformed or unknown",

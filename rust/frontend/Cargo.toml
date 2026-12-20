@@ -8,9 +8,11 @@ description = "Riva and Speech NIM speech dialects over a streaming session"
 
 [dependencies]
 async-trait.workspace = true
-axum = { workspace = true, features = ["ws", "tokio", "http1"] }
+axum = { workspace = true, features = ["ws", "multipart", "tokio", "http1"] }
+flate2.workspace = true
 base64.workspace = true
 futures.workspace = true
+http-body-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -27,6 +29,5 @@ vllm-riva-proto.workspace = true
 
 [dev-dependencies]
 expect-test.workspace = true
-http-body-util.workspace = true
 tower.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

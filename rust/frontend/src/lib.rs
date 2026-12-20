@@ -9,6 +9,7 @@
 pub mod audio;
 pub mod config;
 pub mod error;
+mod files;
 pub mod grpc;
 pub mod http;
 pub mod session;

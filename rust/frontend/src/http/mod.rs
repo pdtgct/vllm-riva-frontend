@@ -7,14 +7,19 @@
 //! once the host's engine is connected, so each handler reads the
 //! [`FrontendSlot`] when a request arrives.
 
+mod files;
 mod operational;
 mod realtime;
 
 use std::sync::{Arc, OnceLock};
 
-use axum::Router;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router};
+use serde_json::json;
 
 use crate::Frontend;
+use crate::error::FrontendError;
 
 /// The frontend's namespace; the NIM base URL clients are given.
 pub const PLUGIN_BASE: &str = "/plugins/riva";
@@ -39,12 +44,36 @@ impl FrontendSlot {
 }
 
 /// The frontend's HTTP routes.
-// TODO: the file route.
 pub fn router(frontend: FrontendSlot) -> Router {
     Router::new()
         .nest(
             PLUGIN_PREFIX,
-            operational::routes().merge(realtime::routes()),
+            operational::routes().merge(realtime::routes()).merge(files::routes()),
         )
         .with_state(frontend)
+}
+
+/// An error in the host's HTTP error shape, at the code's status unless
+/// `status` overrides it.
+fn error_response(error: &FrontendError, status: Option<u16>) -> Response {
+    let status = status.unwrap_or_else(|| error.code.http_status());
+    let kind = match status {
+        400 => "BadRequestError",
+        408 => "RequestTimeoutError",
+        409 => "ConflictError",
+        413 => "RequestTooLargeError",
+        501 => "NotImplementedError",
+        503 => "ServiceUnavailableError",
+        504 => "GatewayTimeoutError",
+        _ => "InternalServerError",
+    };
+    let param = (!error.fields.is_empty()).then(|| error.fields.join(","));
+    let body = json!({"error": {
+        "message": error.message(),
+        "type": kind,
+        "param": param,
+        "code": status,
+    }});
+    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (status, Json(body)).into_response()
 }

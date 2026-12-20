@@ -55,6 +55,20 @@ pub struct FrontendConfig {
     pub realtime_precommit_max_samples: usize,
     /// The largest cumulative transcript of one Realtime connection.
     pub realtime_transcript_max_bytes: usize,
+    /// The largest body of a file-route request.
+    pub http_multipart_envelope_max_bytes: usize,
+    /// The largest `Content-Type` header value of a file-route request.
+    pub http_content_type_max_bytes: usize,
+    /// The most parts of a file-route request.
+    pub http_multipart_max_parts: usize,
+    /// The largest value of one text part of a file-route request.
+    pub http_text_field_max_bytes: usize,
+    /// How long a file-route request's body may take to arrive.
+    pub http_body_read_timeout: f64,
+    /// How long one file-route transcription may run once it holds its
+    /// permit; `max(300, 2 * unary_max_decoded_duration_seconds)` when
+    /// unset.
+    pub file_execution_timeout: Option<f64>,
     /// How long one response may wait for the client to take it.
     pub response_send_timeout: f64,
     /// The deployment's image, as the metadata route shows it.
@@ -90,6 +104,12 @@ impl Default for FrontendConfig {
             ws_event_envelope_max_bytes: 8_388_608,
             realtime_precommit_max_samples: 480_000,
             realtime_transcript_max_bytes: 1_048_576,
+            http_multipart_envelope_max_bytes: 33_816_576,
+            http_content_type_max_bytes: 4_096,
+            http_multipart_max_parts: 32,
+            http_text_field_max_bytes: 4_096,
+            http_body_read_timeout: 120.0,
+            file_execution_timeout: None,
             response_send_timeout: 60.0,
             deployment_image: "unspecified".to_owned(),
             pin: "unspecified".to_owned(),
@@ -162,6 +182,28 @@ impl FrontendConfig {
             self.max_session_duration.is_none_or(seconds),
         );
         positive("response_send_timeout", seconds(self.response_send_timeout));
+        for (name, value) in [
+            (
+                "http_multipart_envelope_max_bytes",
+                self.http_multipart_envelope_max_bytes,
+            ),
+            (
+                "http_content_type_max_bytes",
+                self.http_content_type_max_bytes,
+            ),
+            ("http_multipart_max_parts", self.http_multipart_max_parts),
+            ("http_text_field_max_bytes", self.http_text_field_max_bytes),
+        ] {
+            positive(name, value > 0);
+        }
+        positive(
+            "http_body_read_timeout",
+            seconds(self.http_body_read_timeout),
+        );
+        positive(
+            "file_execution_timeout",
+            self.file_execution_timeout.is_none_or(seconds),
+        );
         positive("ws_receive_max_bytes", self.ws_receive_max_bytes > 0);
         positive(
             "ws_event_envelope_max_bytes",
@@ -221,6 +263,14 @@ fn provenance_failure(option: &str, value: &str) -> Option<String> {
         ))
     } else {
         None
+    }
+}
+
+impl FrontendConfig {
+    /// The bound on one file-route transcription.
+    pub(crate) fn file_execution_bound(&self) -> Duration {
+        let derived = (2.0 * self.unary_max_decoded_duration_seconds).max(300.0);
+        seconds(self.file_execution_timeout.unwrap_or(derived))
     }
 }
 
