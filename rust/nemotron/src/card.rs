@@ -190,6 +190,29 @@ impl Card {
 
     /// The locale of a request that names none: `auto` when the table has it,
     /// else its only locale.
+    /// The locale a request's language selects: the locale of that name,
+    /// else the language's locales when they share one row of the prompt
+    /// table.
+    pub fn language_locale(&self, language: &str) -> Result<&str, String> {
+        if let Some((name, _)) = self.locales.get_key_value(language) {
+            return Ok(name);
+        }
+        let mut candidates =
+            self.locales.iter().filter(|(name, _)| locale_language(name) == Some(language));
+        let Some((first, row)) = candidates.next() else {
+            return Err(format!(
+                "language {language:?} has no locale in the served locale table"
+            ));
+        };
+        if candidates.any(|(_, other)| other != row) {
+            return Err(format!(
+                "language {language:?} has locales on several prompt rows and no locale named \
+                 for it"
+            ));
+        }
+        Ok(first)
+    }
+
     pub fn default_locale(&self) -> Option<&str> {
         if self.locales.contains_key("auto") {
             return Some("auto");
@@ -199,6 +222,15 @@ impl Card {
             _ => None,
         }
     }
+}
+
+/// The language of a locale name: the lowercase letters before the first `-`
+/// or uppercase letter, when there are two or three of them. `auto` has none.
+fn locale_language(name: &str) -> Option<&str> {
+    let end = name.find(|c: char| c == '-' || c.is_uppercase()).unwrap_or(name.len());
+    let letters = &name[..end];
+    let lowercase = letters.bytes().all(|byte| byte.is_ascii_lowercase());
+    ((2..=3).contains(&letters.len()) && lowercase).then_some(letters)
 }
 
 /// The server's `stop_history` setting: a positive number of milliseconds

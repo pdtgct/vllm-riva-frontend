@@ -9,4 +9,5 @@
 pub mod checkpoint;
 pub mod engine;
 pub mod extension;
+pub mod realtime;
 pub mod session;

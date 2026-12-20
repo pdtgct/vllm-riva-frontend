@@ -160,9 +160,6 @@ impl SessionFactory for NemotronFactory {
 
     // @spec SESS-OPEN-001, SESS-OPEN-004, SESS-EP-002
     async fn open(&self, options: OpenOptions) -> Result<Box<dyn Session>, SessionError> {
-        let Some(locale_row) = self.card.locales.get(&options.locale).copied() else {
-            return Err(SessionRefusal::Locale.into());
-        };
         let stop_history_ms = options.endpointing.as_ref().and_then(|e| e.stop_history_ms);
         let window = resolve_window(
             stop_history_ms,
@@ -172,16 +169,35 @@ impl SessionFactory for NemotronFactory {
         .map_err(|error| SessionRefusal::Endpointing {
             message: error.to_string(),
         })?;
+        let text = TextOptions {
+            words: options.word_time_offsets,
+            strip: options.strip_punctuation,
+            ..TextOptions::default()
+        };
+        Ok(Box::new(
+            self.open_stream(&options.locale, window, text).await?,
+        ))
+    }
+}
+
+impl NemotronFactory {
+    /// Open a stream in `locale` with the detector window `window`, or with
+    /// endpointing disabled.
+    pub(crate) async fn open_stream(
+        &self,
+        locale: &str,
+        window: Option<u32>,
+        text: TextOptions,
+    ) -> Result<NemotronSession, SessionError> {
+        let Some(locale_row) = self.card.locales.get(locale).copied() else {
+            return Err(SessionRefusal::Locale.into());
+        };
         let segmenter = Segmenter::new(
             Arc::clone(&self.vocabulary),
             self.card.eou_token_id,
             self.frame_ms,
             self.geometry.frame_samples(),
-            TextOptions {
-                words: options.word_time_offsets,
-                strip: options.strip_punctuation,
-                ..TextOptions::default()
-            },
+            text,
         );
         let packer = Packer::new(
             self.card.right_context,
@@ -193,12 +209,12 @@ impl SessionFactory for NemotronFactory {
         let template = EngineCoreRequest {
             request_id: format!("riva-{}", stream_id.simple()),
             external_req_id: Some(stream_id.to_string()),
-            sampling_params: Some(self.sampling_params(window, options.word_time_offsets)),
+            sampling_params: Some(self.sampling_params(window, text.words)),
             arrival_time: now().as_secs_f64(),
             ..Default::default()
         };
         let stream = self.engine.open(template.clone()).await?;
-        Ok(Box::new(NemotronSession {
+        Ok(NemotronSession {
             stream,
             template,
             carrier_token_id: self.card.carrier_token_id,
@@ -208,8 +224,17 @@ impl SessionFactory for NemotronFactory {
             geometry: self.geometry,
             pending_inputs: self.pending_inputs,
             outstanding: VecDeque::new(),
-        }))
+            tokens: 0,
+        })
     }
+
+    /// The locale a language selects, by the served locale table's rule.
+    pub(crate) fn language_locale(&self, language: &str) -> Result<&str, String> {
+        self.card.language_locale(language)
+    }
+
+    /// The tokens of a stream unit's prompt.
+    pub(crate) const UNIT_PROMPT_TOKENS: usize = 1;
 }
 
 fn now() -> std::time::Duration {
@@ -230,7 +255,7 @@ enum Taken {
     Ended(Option<EngineCoreFinishReason>),
 }
 
-struct NemotronSession {
+pub(crate) struct NemotronSession {
     stream: Box<dyn EngineStream>,
     /// The stream's request without content: its ID and parameters.
     template: EngineCoreRequest,
@@ -242,9 +267,17 @@ struct NemotronSession {
     pending_inputs: usize,
     /// The units sent whose completion reports have not arrived, in order.
     outstanding: VecDeque<UnitFrames>,
+    /// The tokens of the completion reports taken since
+    /// [`Self::take_tokens`].
+    tokens: usize,
 }
 
 impl NemotronSession {
+    /// The tokens the engine generated since the last call.
+    pub(crate) fn take_tokens(&mut self) -> usize {
+        std::mem::take(&mut self.tokens)
+    }
+
     /// The engine request of one unit: the carrier token as the prompt, and
     /// the unit's row as the audio item at that token.
     // @spec SESS-PACK-003, SESS-ENG-002
@@ -348,6 +381,7 @@ impl NemotronSession {
         let Some(frames) = self.outstanding.pop_front() else {
             return Err(abnormal("a completion report with no unit outstanding"));
         };
+        self.tokens += output.new_token_ids.len();
         let values = label_values(&output)?;
         match self.segmenter.take(&output.new_token_ids, &values, frames) {
             Ok(report) => Ok(Taken::Report(report)),
@@ -453,8 +487,15 @@ impl Session for NemotronSession {
     }
 
     // @spec SESS-FLUSH-001, SESS-FLUSH-002, SESS-SEG-008
-    async fn finish(self: Box<Self>) -> Result<Vec<SegmentReport>, SessionError> {
-        let mut session = *self;
+    async fn finish(mut self: Box<Self>) -> Result<Vec<SegmentReport>, SessionError> {
+        self.end().await
+    }
+}
+
+impl NemotronSession {
+    /// [`Session::finish`], leaving the session to be dropped.
+    pub(crate) async fn end(&mut self) -> Result<Vec<SegmentReport>, SessionError> {
+        let session = self;
         let valid = session.packer.buffered();
         let frames = UnitFrames {
             n_u: session.geometry.final_tail(valid as u32),

@@ -23,6 +23,7 @@ use vllm_server::{Server, ServerConfig, ServerHandle};
 
 use crate::checkpoint::Checkpoint;
 use crate::engine::{EngineStream, StreamEngine};
+use crate::realtime::{NemotronRealtime, RealtimeSlot};
 use crate::session::NemotronFactory;
 
 /// The environment variable that names a JSON file of [`FrontendConfig`]
@@ -96,7 +97,8 @@ fn frontend_config() -> Result<FrontendConfig> {
     Ok(FrontendConfig::from_json(&json)?)
 }
 
-/// Serve the Riva surface beside the server's own routes.
+/// Serve the Riva surface beside the server's own routes, and the model on
+/// the server's own `/v1/realtime`.
 ///
 /// The frontend's HTTP routes join the server's own; they answer "not ready"
 /// until the Riva surface serves, and so does the server's `/ready`. The Riva
@@ -110,8 +112,11 @@ pub fn riva_extension(server: Server, shutdown: CancellationToken) -> Result<Ser
     let (handle_tx, handle_rx) = oneshot::channel();
     let slot = FrontendSlot::default();
     let routes = slot.clone();
+    let realtime = RealtimeSlot::default();
+    let server = server.realtime_model(Arc::new(realtime.clone()));
     tokio::spawn(async move {
-        if let Err(error) = serve(riva, config, handle_rx, slot, shutdown.clone()).await {
+        let serving = serve(riva, config, handle_rx, slot, realtime, shutdown.clone());
+        if let Err(error) = serving.await {
             error!(error = format!("{error:#}"), "the Riva surface failed");
         }
         shutdown.cancel();
@@ -136,6 +141,7 @@ async fn serve(
     config: ServerConfig,
     handle: oneshot::Receiver<ServerHandle>,
     slot: FrontendSlot,
+    realtime: RealtimeSlot,
     shutdown: CancellationToken,
 ) -> Result<()> {
     let checkpoint = Checkpoint::resolve(&config).await?;
@@ -156,8 +162,17 @@ async fn serve(
         .cloned()
         .context("the server serves no model name")?;
     let engine = Arc::new(ServerEngine::new(handle)?);
-    let factory = NemotronFactory::new(engine, checkpoint.card, checkpoint.vocabulary)?;
-    let frontend = Frontend::new(riva, served_model, Arc::new(factory));
+    let factory = Arc::new(NemotronFactory::new(
+        engine,
+        checkpoint.card,
+        checkpoint.vocabulary,
+    )?);
+    let frontend = Frontend::new(riva, served_model, Arc::clone(&factory) as _);
+    let faulted = Arc::clone(&frontend);
+    realtime.set(NemotronRealtime::new(
+        factory,
+        Arc::new(move || faulted.engine_dead()),
+    ));
     slot.set(Arc::clone(&frontend));
     info!("the Riva surface is ready");
     let grace = config.shutdown_timeout.saturating_sub(DRAIN_MARGIN);

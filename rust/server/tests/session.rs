@@ -19,7 +19,9 @@ use vllm_riva_frontend::session::{
 use vllm_riva_nemotron::card::Card;
 use vllm_riva_nemotron::vocabulary::Vocabulary;
 use vllm_riva_server::engine::{EngineStream, StreamEngine};
+use vllm_riva_server::realtime::NemotronRealtime;
 use vllm_riva_server::session::NemotronFactory;
+use vllm_server::RealtimeModel as _;
 
 const PIECES: [&str; 8] = ["<unk>", "▁", "▁he", "llo", "▁wor", "ld", ".", "▁a"];
 const BLANK: u32 = PIECES.len() as u32;
@@ -376,4 +378,90 @@ async fn an_engine_that_ends_or_breaks_the_stream_fails_the_session() {
     let failure = session.finish().await.unwrap_err();
     expect_test::expect!["the stream ended with 0 of its units unreported: Some(Abort)"]
         .assert_eq(&failure.to_string());
+}
+
+// @spec SESS-RT-001
+#[tokio::test]
+async fn a_realtime_transcription_returns_what_each_call_adds() {
+    let engine = scripted([
+        report(&[(2, 0.9), (3, 0.8)]),
+        report(&[(4, 0.5), (5, 0.7), (6, 0.6)]),
+        report(&[]),
+    ]);
+    let dead = Arc::new(Mutex::new(false));
+    let seen = Arc::clone(&dead);
+    let model = NemotronRealtime::new(
+        Arc::new(factory(&engine)),
+        Arc::new(move || *seen.lock().unwrap() = true),
+    );
+    let languages: Vec<_> = [None, Some("en"), Some("en-US"), Some("de")]
+        .map(|language| model.validate_language(language))
+        .into();
+    let refused = model.open(None, "names").await.err();
+    let mut transcription = model.open(Some("en-US"), "").await.unwrap();
+    let unit = vec![0.25; 1280];
+    let mut added = Vec::new();
+    for _ in 0..2 {
+        added.push(transcription.feed(&unit).await.unwrap());
+    }
+    let end = transcription.finish().await.unwrap();
+    expect_test::expect![[r#"
+        (
+            [
+                Ok(
+                    None,
+                ),
+                Ok(
+                    Some(
+                        "en-US",
+                    ),
+                ),
+                Ok(
+                    Some(
+                        "en-US",
+                    ),
+                ),
+                Err(
+                    RealtimeError {
+                        message: "language \"de\" has no locale in the served locale table",
+                    },
+                ),
+            ],
+            Some(
+                RealtimeError {
+                    message: "prompt is not supported for this model",
+                },
+            ),
+            [
+                RealtimeText {
+                    text: "hello",
+                    tokens: 2,
+                },
+                RealtimeText {
+                    text: " world.",
+                    tokens: 3,
+                },
+            ],
+            RealtimeEnd {
+                last: RealtimeText {
+                    text: "",
+                    tokens: 0,
+                },
+                prompt_tokens: 1,
+            },
+            [
+                "admit: temperature 0 eos Some(9) extra []",
+                "input: prompt [10] row [17927] header [3, 1280, 0, 0, 3, 0] first sample 0.25",
+                "output",
+                "input: prompt [10] row [17927] header [3, 1280, 0, 0, 3, 0] first sample 0.25",
+                "output",
+                "input: prompt [10] row [17927] header [3, 0, 0, 1, 3, 0] first sample 0",
+                "close",
+                "output",
+                "output",
+            ],
+        )
+    "#]]
+    .assert_debug_eq(&(languages, refused, added, end, log(&engine)));
+    assert!(!*dead.lock().unwrap());
 }

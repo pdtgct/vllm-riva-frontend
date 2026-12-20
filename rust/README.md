@@ -18,17 +18,31 @@ unchanged and remains the reference.
 
 ## How the extension works
 
-`vllm-riva-rs` is `vllm-rs` with two additions, both through the extension
-entry point of vllm-project/vllm#74422:
+`vllm-riva-rs` is `vllm-rs` with these additions, through the extension
+entry point of vllm-project/vllm#74422 and the core branch
+`rust-frontend-engine-extension`:
 
-1. It registers the plugin's tokenizer mode, so `frontend --dry-run` accepts
-   the flags the model is served with.
+1. It registers the plugin's tokenizer mode and the checkpoint's model type
+   as a speech model, so `vllm serve` and `frontend --dry-run` accept the
+   model and the flags it is served with. `vllm-rs` without the extension
+   refuses the model at startup.
 2. Its server callback takes a handle to the running server, reaches the
    engine-core client through it, and serves the Riva gRPC surface on its own
    listener. The frontend's HTTP routes (under `/plugins/riva/v1/`) join the
    server's router. A session is one persistent-state stream on the engine: each
    audio unit is one stream input, and each completion report becomes a
    segment report.
+3. It registers the model as the server's realtime model, so the server's
+   own `/v1/realtime` and `/plugins/riva/v1/realtime` are served together
+   from one session factory. The server owns the `/v1/realtime` protocol; a
+   transcription there is one stream with endpointing disabled, as on the
+   Python route.
+4. It adds the Riva surface to the server's `/ready`. `/ready` answers 200
+   once the engine is connected and healthy and the Riva listener serves,
+   and 503 during shutdown.
+
+A session call that finds the engine dead ends the frontend's readiness,
+closes admission, and shuts the server down.
 
 The Riva listener drains on the server's shutdown signal. The server keeps
 its engine client until the extension drops the handle. A Riva surface that
@@ -71,20 +85,26 @@ through the engine-core client's ZMQ transport against a mock engine
 Not yet verified: a run against the Python engine with the model plugin, and
 a stock Riva client against the binary. A first run on a GPU (2026-12-20)
 built the binary on Linux and started it under `vllm serve`, and stopped
-before it served a stream, for three reasons:
+before it served a stream, for three reasons, each since fixed and not yet
+rerun on a GPU:
 
-- `vllm serve` refuses to start a Rust frontend for a model that supports
-  transcription (`frontend_selection.python_only_feature`, reason
-  `transcription-model`) before it asks the binary, so an extension has no
-  way to say that it serves the model. The run lifted the check by hand.
-- The binary refuses the checkpoint as multimodal, because
-  `processor_config.json` names a feature extractor. Until the extension
-  registers the model family as one whose chat routes take no media, start
-  the server with `--limit-mm-per-prompt '{"image":0,"video":0,"audio":0}'`.
+- `vllm serve` refused to start a Rust frontend for a model that supports
+  transcription. The launcher now passes the fact to the binary, which
+  refuses the model unless an extension registered it.
+- The binary refused the checkpoint as multimodal, because
+  `processor_config.json` names a feature extractor. A registered speech
+  model now loads with no multimodal spec.
 - The model plugin's `main` runs on the release core
   (`stage2-d4-token-values-20261214`), and this binary needs the core that
-  `rust-frontend-engine-extension` is built on. On that core the plugin's
-  state layer fails at engine start (`MambaSpec` takes no `state_alignment`).
+  `rust-frontend-engine-extension` is built on. The plugin branch
+  `port/rebased-core-20261220` builds its state spec for either core.
+
+On `/v1/realtime`, three behaviors differ from the Python route. The server
+sends one `transcription.delta` for each audio append that brought tokens,
+where Python sends one for each engine output. A `session.update` whose
+language has no served locale is refused with `invalid_language`, where
+Python fails the next commit. The usage's `prompt_tokens` is 1, which has
+not been compared with the Python route.
 
 The Linux build needs the OpenSSL headers (`libssl-dev` on Debian and
 Ubuntu). The Realtime bootstrap and WebSocket

@@ -92,6 +92,13 @@ impl Frontend {
         !self.draining.is_cancelled() && !self.fault.is_cancelled()
     }
 
+    /// Record that a stream the host opened outside the frontend, on the
+    /// same engine, found the engine dead.
+    // @spec ING-EP-111
+    pub fn engine_dead(&self) {
+        self.fault.cancel();
+    }
+
     /// Completes when a session call finds the engine dead. A host ends the
     /// process then; the frontend only stops admitting.
     // @spec ING-EP-111
