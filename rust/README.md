@@ -111,8 +111,30 @@ The run found three defects, each fixed with a test or a rerun:
   drained, and a second run on an A40 stopped in 9 s with the engine client
   shut down.
 
-Not yet verified on a GPU: the file route, a dead engine, concurrent
-streams, and latency against the Python frontend.
+A review of the core additions and this extension by two models
+(2026-12-20) then found lifecycle defects that the runs above had not
+exercised. Each is fixed with a test that fails without the fix, and a
+third A40 run on the core at `7861675e30` checked the first three:
+
+- An open `/v1/realtime` connection was outside the server's drain and held
+  the server to its shutdown deadline. On `SIGTERM` an idle connection and
+  one with a transcription in progress now close with code 1001, and an idle
+  Riva Realtime connection with 1012, all within 0.4 s; the process stopped
+  in 10 s.
+- The Riva surface followed only the caller's shutdown token, so it kept
+  serving when the server shut itself down. With the engine process killed,
+  the binary now exits with status 1 within a second and both ports close.
+- A Riva surface that could not start ended the process with status 0. With
+  the gRPC port taken, the process now exits with status 1 and names the
+  address.
+- The drain's grace did not bound an HTTP session when no gRPC call was
+  open.
+- A caller that stopped waiting for a stream admission could leave an
+  admitted stream in the engine with no owner, and a client abort ended a
+  stream with a closed-stream error.
+
+Not yet verified on a GPU: the file route, an engine that dies during a
+stream, concurrent streams, and latency against the Python frontend.
 
 On `/v1/realtime`, two behaviors differ from the Python route. The server
 sends one `transcription.delta` for each audio append that brought tokens,
