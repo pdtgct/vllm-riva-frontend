@@ -69,7 +69,25 @@ through the engine-core client's ZMQ transport against a mock engine
 (`server/tests/zmq.rs`).
 
 Not yet verified: a run against the Python engine with the model plugin, and
-a stock Riva client against the binary. The Realtime bootstrap and WebSocket
+a stock Riva client against the binary. A first run on a GPU (2026-12-20)
+built the binary on Linux and started it under `vllm serve`, and stopped
+before it served a stream, for three reasons:
+
+- `vllm serve` refuses to start a Rust frontend for a model that supports
+  transcription (`frontend_selection.python_only_feature`, reason
+  `transcription-model`) before it asks the binary, so an extension has no
+  way to say that it serves the model. The run lifted the check by hand.
+- The binary refuses the checkpoint as multimodal, because
+  `processor_config.json` names a feature extractor. Until the extension
+  registers the model family as one whose chat routes take no media, start
+  the server with `--limit-mm-per-prompt '{"image":0,"video":0,"audio":0}'`.
+- The model plugin's `main` runs on the release core
+  (`stage2-d4-token-values-20261214`), and this binary needs the core that
+  `rust-frontend-engine-extension` is built on. On that core the plugin's
+  state layer fails at engine start (`MambaSpec` takes no `state_alignment`).
+
+The Linux build needs the OpenSSL headers (`libssl-dev` on Debian and
+Ubuntu). The Realtime bootstrap and WebSocket
 routes and the file route are tested against a scripted session.
 
 The file route decodes RIFF/WAVE uploads on the accept-matrix only; the
