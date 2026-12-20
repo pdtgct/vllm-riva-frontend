@@ -334,12 +334,14 @@ owner checks each report it receives and fails the lease as an internal engine f
 is missing or of the wrong type, when `reason` is unknown, or when an open report carries words.
 Each surface projects the reports in the order the session returned them (streaming leaf):
 
-- An open report whose text is not whitespace only is an interim: Riva sends every one, changed or
-  not, when `interim_results` is true; Realtime sends the segment's whole text as a delta when it
+- An open report whose text is not whitespace only is an interim: when `interim_results` is true,
+  Riva carries a request message's last report, when it is such a report, as the one interim of
+  that message's response, changed or not (streaming leaf); Realtime sends the segment's whole text as a delta when it
   changed.
 - A `model` or `forced` report whose text is not whitespace only is one final; one whose text is
   empty or whitespace only sends nothing.
-- A `feed` that returns no report emits nothing.
+- A `feed` that returns no report emits nothing; on Riva, when none of a message's `feed` calls
+  returns a report, its response has no results.
 
 ### Finalization
 

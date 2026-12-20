@@ -253,3 +253,14 @@ async def test_unary_header_is_stripped_and_explicit_length_truncates(served):
         assert handed.getnframes() == 320
         frames = np.frombuffer(handed.readframes(320), dtype="<i2")
     np.testing.assert_array_equal(frames, SAMPLES[:320])
+
+
+# @spec ING-GRPC-002, ING-GRPC-029
+async def test_every_header_and_audio_message_gets_one_response(served):
+    """Messages that call no ``feed`` are answered with no results."""
+    data = wav_pcm16(SAMPLES)
+    call, _ = await _stream_bytes(served, [data[:20], data[20:]])
+    assert call.status == grpc.StatusCode.OK, call.details
+    # Two messages, then the finalization response.
+    assert len(call.responses) == 3
+    assert list(call.responses[0].results) == []

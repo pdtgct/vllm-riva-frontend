@@ -197,6 +197,8 @@ async def test_listener_stop_termination_before_the_status_send_completes(
     drv = stream("grpc", started)
     await drv.configure()
     await drv.send_audio(helpers.speech_bytes())
+    # The audio message's own response (ING-GRPC-002) goes out first.
+    await helpers.until(lambda: drv.responses, what="the audio's response")
     lease = _lease(fake_factory)
     lease.script("flush", Raise(RuntimeError("flush broke")))
     drv.context.block = True  # the client stops taking frames
