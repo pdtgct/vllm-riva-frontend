@@ -226,7 +226,9 @@ impl Stream {
                 closed = true;
             }
             tokio::select! {
-                audio = queued.recv(), if !ended => match audio {
+                // Audio waits in its queue, unpacked, while packed units wait
+                // for the engine's bound: a unit is many times its audio.
+                audio = queued.recv(), if !ended && units.is_empty() => match audio {
                     Some(Some(samples)) => units.extend(self.session.pack(&samples, false)),
                     Some(None) => {
                         units.push_back(self.session.pack_tail());
