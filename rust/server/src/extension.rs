@@ -16,8 +16,9 @@ use vllm_chat::ModelRegistry;
 use vllm_engine_core_client::EngineCoreClient;
 use vllm_engine_core_client::protocol::request::EngineCoreRequest;
 use vllm_llm::EngineCoreLlm;
+use vllm_riva_frontend::http::FrontendSlot;
 use vllm_riva_frontend::session::SessionError;
-use vllm_riva_frontend::{Frontend, FrontendConfig, grpc};
+use vllm_riva_frontend::{Frontend, FrontendConfig, grpc, http};
 use vllm_server::{Server, ServerConfig, ServerHandle};
 
 use crate::checkpoint::Checkpoint;
@@ -92,7 +93,8 @@ fn frontend_config() -> Result<FrontendConfig> {
 
 /// Serve the Riva surface beside the server's own routes.
 ///
-/// The Riva listener starts once the server has connected its engine, and
+/// The frontend's HTTP routes join the server's own; they answer "not ready"
+/// until the Riva surface serves. The Riva listener starts once the server has connected its engine, and
 /// drains when `shutdown` is cancelled. A Riva surface that cannot start, or
 /// that stops serving, cancels `shutdown`: the process serves both surfaces
 /// or neither.
@@ -100,8 +102,10 @@ pub fn riva_extension(server: Server, shutdown: CancellationToken) -> Result<Ser
     let riva = frontend_config()?;
     let config = server.config().clone();
     let (handle_tx, handle_rx) = oneshot::channel();
+    let slot = FrontendSlot::default();
+    let routes = http::router(slot.clone());
     tokio::spawn(async move {
-        if let Err(error) = serve(riva, config, handle_rx, shutdown.clone()).await {
+        if let Err(error) = serve(riva, config, handle_rx, slot, shutdown.clone()).await {
             error!(error = format!("{error:#}"), "the Riva surface failed");
         }
         shutdown.cancel();
@@ -109,7 +113,7 @@ pub fn riva_extension(server: Server, shutdown: CancellationToken) -> Result<Ser
     Ok(server.router_extension_with_server(move |router, handle| {
         // The receiver is gone only if the Riva task has already failed.
         let _ = handle_tx.send(handle);
-        router
+        router.merge(routes)
     }))
 }
 
@@ -117,6 +121,7 @@ async fn serve(
     riva: FrontendConfig,
     config: ServerConfig,
     handle: oneshot::Receiver<ServerHandle>,
+    slot: FrontendSlot,
     shutdown: CancellationToken,
 ) -> Result<()> {
     let checkpoint = Checkpoint::resolve(&config).await?;
@@ -139,6 +144,7 @@ async fn serve(
     let engine = Arc::new(ServerEngine::new(handle)?);
     let factory = NemotronFactory::new(engine, checkpoint.card, checkpoint.vocabulary)?;
     let frontend = Frontend::new(riva, served_model, Arc::new(factory));
+    slot.set(Arc::clone(&frontend));
     info!("the Riva surface is ready");
     let grace = config.shutdown_timeout.saturating_sub(DRAIN_MARGIN);
     grpc::serve(frontend, listener, shutdown, grace).await?;

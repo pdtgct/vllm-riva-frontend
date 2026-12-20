@@ -5195,6 +5195,7 @@ name = "vllm-riva-frontend"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "axum",
  "futures",
  "serde",
  "serde_json",

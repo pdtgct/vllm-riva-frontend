@@ -10,6 +10,7 @@ pub mod audio;
 pub mod config;
 pub mod error;
 pub mod grpc;
+pub mod http;
 pub mod session;
 
 use std::sync::Arc;
@@ -65,6 +66,11 @@ impl Frontend {
 
     pub fn config(&self) -> &FrontendConfig {
         &self.config
+    }
+
+    /// The one model name clients may send.
+    pub fn served_model(&self) -> &str {
+        &self.served_model
     }
 
     /// Whether the frontend admits new work.

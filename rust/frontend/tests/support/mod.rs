@@ -2,6 +2,9 @@
 
 //! A scripted session factory and a served frontend for the surface tests.
 
+// Each test binary uses its own part of this module.
+#![allow(dead_code)]
+
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

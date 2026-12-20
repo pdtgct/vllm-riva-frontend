@@ -7,6 +7,8 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use crate::audio::RESAMPLER_ID;
+
 /// The frontend's options. Every option has a default, so an empty object is
 /// a complete configuration; an unknown key is an error.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -46,6 +48,14 @@ pub struct FrontendConfig {
     pub max_session_duration: Option<f64>,
     /// How long one response may wait for the client to take it.
     pub response_send_timeout: f64,
+    /// The deployment's image, as the metadata route shows it.
+    pub deployment_image: String,
+    /// The deployment's source pin, as the metadata route shows it.
+    pub pin: String,
+    /// The deployment's precision policy, as the metadata route shows it.
+    pub precision_policy: String,
+    /// The resampler, as the metadata route shows it; only the built-in one.
+    pub resampler_identifier: String,
 }
 
 impl Default for FrontendConfig {
@@ -68,6 +78,10 @@ impl Default for FrontendConfig {
             session_finalization_timeout: 30.0,
             max_session_duration: None,
             response_send_timeout: 60.0,
+            deployment_image: "unspecified".to_owned(),
+            pin: "unspecified".to_owned(),
+            precision_policy: "fp32-bringup-v1".to_owned(),
+            resampler_identifier: RESAMPLER_ID.to_owned(),
         }
     }
 }
@@ -140,11 +154,42 @@ impl FrontendConfig {
                 "unary_max_encoded_audio_bytes must not exceed grpc_receive_max_bytes".to_owned(),
             );
         }
+        for (option, value) in [
+            ("deployment_image", &self.deployment_image),
+            ("pin", &self.pin),
+            ("precision_policy", &self.precision_policy),
+            ("resampler_identifier", &self.resampler_identifier),
+        ] {
+            failures.extend(provenance_failure(option, value));
+        }
         if failures.is_empty() {
             Ok(())
         } else {
             Err(ConfigError { failures })
         }
+    }
+}
+
+/// Why a value cannot be published as this deployment's provenance.
+// @spec ING-EP-052
+fn provenance_failure(option: &str, value: &str) -> Option<String> {
+    let bare_hex = (8..=64).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_hexdigit());
+    if value.is_empty() {
+        Some(format!("{option} must be a non-empty string"))
+    } else if value != value.trim() {
+        Some(format!("{option} must not carry surrounding whitespace"))
+    } else if value.contains("://") {
+        Some(format!("{option} must not be a registry reference (://)"))
+    } else if option != "pin" && bare_hex {
+        // A commit SHA is the deployment's own pin; elsewhere a bare hex token
+        // would present a profile hash as the deployment's identity.
+        Some(format!("{option} must not be a bare hexadecimal token"))
+    } else if option == "resampler_identifier" && value != RESAMPLER_ID {
+        Some(format!(
+            "{option} must be the built-in resampler {RESAMPLER_ID:?}, not {value:?}"
+        ))
+    } else {
+        None
     }
 }
 
@@ -181,5 +226,22 @@ mod tests {
             ]
         );
         assert!(FrontendConfig::from_json(r#"{"grpc_port": 1}"#).is_err());
+    }
+
+    #[test]
+    fn provenance_is_the_deployments_own_identifiers() {
+        let error = FrontendConfig::from_json(
+            r#"{"deployment_image": "https://registry/image", "pin": "0123abcd",
+                "precision_policy": "0123abcd", "resampler_identifier": "other"}"#,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.failures,
+            [
+                "deployment_image must not be a registry reference (://)",
+                "precision_policy must not be a bare hexadecimal token",
+                "resampler_identifier must be the built-in resampler \"scipy-poly-v1\", not \"other\"",
+            ]
+        );
     }
 }

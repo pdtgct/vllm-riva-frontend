@@ -25,7 +25,8 @@ entry point of vllm-project/vllm#74422:
    the flags the model is served with.
 2. Its server callback takes a handle to the running server, reaches the
    engine-core client through it, and serves the Riva gRPC surface on its own
-   listener. A session is one persistent-state stream on the engine: each
+   listener. The frontend's HTTP routes (under `/plugins/riva/v1/`) join the
+   server's router. A session is one persistent-state stream on the engine: each
    audio unit is one stream input, and each completion report becomes a
    segment report.
 
@@ -63,5 +64,6 @@ Python session code; the engine session against a scripted engine; checkpoint
 loading against a synthetic checkpoint; `frontend --dry-run` on the binary.
 
 Not yet verified: a run against the Python engine with the model plugin, and
-a stock Riva client against the binary. Not yet built: the realtime
-WebSocket, file and operational routes.
+a stock Riva client against the binary. Not yet built: the Realtime
+bootstrap and WebSocket routes, the file route, and authentication of the
+frontend's routes.
