@@ -165,3 +165,25 @@ validation error.
 
 The frontend's HTTP routes apply the host's API-key check; the gRPC surface
 applies none, as in the Python frontend.
+
+## Measuring the frontend's CPU without a GPU
+
+`server/examples` holds three tools for the frontend's own CPU cost. The measurement runs the release binary as
+`vllm serve` runs it, with an engine that computes nothing:
+
+- `standin_engine.rs` joins the frontend's engine sockets, grants every stream and answers each unit of audio at its
+  next step (20 ms by default) with one label on every second unit. The labels are not a transcript.
+- `grpc_load.rs` sends paced `StreamingRecognize` clips on a number of slots, opening a slot's next clip when the last
+  clip's audio is written, as NVIDIA's public streaming client does.
+- `supervise.py` binds the listeners, starts the three processes and prints each one's CPU time.
+
+```
+cargo build --release --bin vllm-riva-rs --examples
+python3 examples/supervise.py --frontend target/release/vllm-riva-rs \
+    --engine target/release/examples/standin_engine --load target/release/examples/grpc_load \
+    --model <checkpoint directory> --streams 128 --seconds 60
+```
+
+The stand-in speaks the engine protocol of the pinned vLLM revision. Latency and throughput from such a run say
+nothing about a real engine.
+
