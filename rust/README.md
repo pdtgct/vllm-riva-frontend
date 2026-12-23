@@ -172,13 +172,16 @@ applies none, as in the Python frontend.
 `vllm serve` runs it, with an engine that computes nothing:
 
 - `standin_engine.rs` joins the frontend's engine sockets, grants every stream and answers each unit of audio at its
-  next step (20 ms by default) with one label on every second unit. The labels are not a transcript.
+  next step (20 ms by default) with one label on every second unit of a stream. The labels are not a transcript.
 - `grpc_load.rs` sends paced `StreamingRecognize` clips on a number of slots, opening a slot's next clip when the last
-  clip's audio is written, as NVIDIA's public streaming client does.
-- `supervise.py` binds the listeners, starts the three processes and prints each one's CPU time.
+  clip's audio is written.
+- `supervise.py` binds the listeners, starts the three processes and prints the CPU time the frontend used during the
+  load and the stand-in's CPU time.
+
+From `rust/server`:
 
 ```
-cargo build --release --bin vllm-riva-rs --examples
+CARGO_NET_GIT_FETCH_WITH_CLI=true cargo build --release --bin vllm-riva-rs --examples
 python3 examples/supervise.py --frontend target/release/vllm-riva-rs \
     --engine target/release/examples/standin_engine --load target/release/examples/grpc_load \
     --model <checkpoint directory> --streams 128 --seconds 60

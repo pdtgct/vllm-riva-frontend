@@ -5,9 +5,10 @@
 //! Each of `streams` slots sends clips back to back for `seconds`: a
 //! configuration with interim results, then one audio message per chunk at
 //! real time, then a half-close. A slot opens its next clip as soon as the
-//! last clip's audio is written, as NVIDIA's public streaming client
-//! (nvidia-riva/cpp-clients) does, so two clips of one slot overlap briefly.
-//! Response i is paired with audio message i, as that client pairs them.
+//! last clip's audio is written, so two clips of one slot overlap briefly.
+//! Response i is paired with audio message i for the latency figures. A clip
+//! that fails is counted in `failures` and not in `clips`; its slot starts
+//! the next clip one chunk later.
 //!
 //! `grpc_load <address> <streams> <seconds> [chunk ms] [clip seconds]`
 
@@ -62,6 +63,7 @@ async fn clip(
             if requests.send(config).await.is_err() {
                 return;
             }
+            // A writer that falls behind sends its late chunks at once.
             let mut pace = tokio::time::interval(chunk);
             for _ in 0..chunks {
                 pace.tick().await;
@@ -99,7 +101,10 @@ async fn clip(
                     }
                     index += 1;
                 }
-                Ok(None) => break,
+                Ok(None) => {
+                    totals.clips.fetch_add(1, Ordering::Relaxed);
+                    break;
+                }
                 Err(status) => {
                     eprintln!("failed: {status}");
                     totals.failures.fetch_add(1, Ordering::Relaxed);
@@ -107,7 +112,6 @@ async fn clip(
                 }
             }
         }
-        totals.clips.fetch_add(1, Ordering::Relaxed);
     };
     tokio::join!(writer, reader);
 }
@@ -144,7 +148,7 @@ async fn main() {
                 let (client, totals) = (client.clone(), Arc::clone(&totals));
                 clips.spawn(clip(client, chunks, chunk, bytes, totals, written));
                 if done.await.is_err() {
-                    break;
+                    tokio::time::sleep(chunk).await;
                 }
             }
             while clips.join_next().await.is_some() {}

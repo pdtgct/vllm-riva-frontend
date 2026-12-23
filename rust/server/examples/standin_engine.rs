@@ -5,12 +5,13 @@
 //!
 //! It joins a supervised frontend's input and output sockets as the engine
 //! does, grants every stream, and answers each unit of audio at its next
-//! step with a report: one label on every second unit, or none. A step sends
+//! step with a report: one label on every second unit of a stream, or none. A step sends
 //! the reports of all units that arrived since the last one in one batch, as
 //! the engine's step does. The labels are not a transcript.
 //!
 //! `standin_engine <input address> <output address> [step ms] [vocabulary]`
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use rmpv::Value;
@@ -76,6 +77,7 @@ async fn main() {
     let output = args.next().expect("the frontend's output address");
     let step = Duration::from_millis(args.next().map_or(20, |ms| ms.parse().expect("step ms")));
     let labels: u32 = args.next().map_or(8, |n| n.parse().expect("vocabulary size"));
+    assert!(labels >= 4, "the vocabulary holds at least four labels");
 
     let config = MockEngineConfig {
         connect_timeout: Duration::from_secs(60),
@@ -90,7 +92,8 @@ async fn main() {
     let mut ticker = tokio::time::interval(step);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut pending: Vec<EngineCoreOutput> = Vec::new();
-    let mut units: u64 = 0;
+    // The units with audio each stream has sent.
+    let mut heard: HashMap<String, u64> = HashMap::new();
     loop {
         tokio::select! {
             message = dealer.recv() => {
@@ -102,7 +105,12 @@ async fn main() {
                             .expect("an add request decodes");
                         let unit = request.mm_features.is_some();
                         let audio = samples(&request) > 0;
-                        units += u64::from(audio);
+                        let units = heard.entry(request.request_id.clone()).or_insert(0u64);
+                        *units += u64::from(audio);
+                        let units = *units;
+                        if !unit {
+                            heard.remove(&request.request_id);
+                        }
                         // One label on every second unit that carries
                         // audio, never the blank.
                         let new_token_ids = if audio && units.is_multiple_of(2) {
@@ -137,7 +145,7 @@ async fn main() {
                         };
                         send(&mut push, utility(&call)).await;
                     }
-                    // An abort: the stream is already forgotten here.
+                    // An abort: its stream's count stays until the process ends.
                     _ => {}
                 }
             }

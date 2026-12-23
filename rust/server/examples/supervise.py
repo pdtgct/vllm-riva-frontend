@@ -4,7 +4,8 @@
 
 Binds the HTTP listener and the two ZMQ listeners, starts the frontend on
 them, starts `standin_engine`, waits for `/ready`, runs `grpc_load`, stops
-the frontend with SIGTERM and prints each process's CPU time. Standard
+the frontend with SIGTERM and prints the CPU time of the frontend during the
+load and of the stand-in. Standard
 library only. It measures the frontend's own CPU; the stand-in computes
 nothing, so latency and throughput here say nothing about a real engine.
 
@@ -36,6 +37,28 @@ def listener(port: int = 0) -> socket.socket:
 
 def cpu(usage: resource.struct_rusage) -> float:
     return usage.ru_utime + usage.ru_stime
+
+
+def process_cpu(pid: int) -> float:
+    """The CPU seconds a running process has used, user and system."""
+    try:
+        with open(f"/proc/{pid}/stat") as file:
+            # The fields after the command, which may hold spaces.
+            fields = file.read().rsplit(")", 1)[1].split()
+        return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+    except FileNotFoundError:
+        pass
+    # Elsewhere `ps` prints [[dd-]hh:]mm:ss.cc.
+    text = subprocess.run(
+        ["ps", "-o", "cputime=", "-p", str(pid)], capture_output=True, text=True
+    ).stdout.strip()
+    if not text:
+        sys.exit(f"process {pid} is gone")
+    days, _, clock = text.rpartition("-")
+    seconds = 0.0
+    for part in clock.split(":"):
+        seconds = seconds * 60 + float(part)
+    return seconds + 86400 * int(days or 0)
 
 
 def main() -> None:
@@ -109,12 +132,9 @@ def main() -> None:
                 time.sleep(0.2)
         else:
             sys.exit(f"the frontend did not become ready; see {work}/frontend.log")
-        # CPU the frontend used before the load, such as startup.
-        idle = float(
-            subprocess.run(["ps", "-o", "cputime=", "-p", str(frontend.pid)],
-                           capture_output=True, text=True).stdout.strip()
-            .replace(":", " ").split()[-1] or 0
-        )
+        # The frontend's CPU is read at the start and the end of the load,
+        # so startup and shutdown are left out.
+        before = process_cpu(frontend.pid)
         started = time.monotonic()
         load = subprocess.Popen(
             [args.load, f"http://127.0.0.1:{grpc_port}", str(args.streams),
@@ -123,20 +143,20 @@ def main() -> None:
         )
         out, _ = load.communicate()
         wall = time.monotonic() - started
+        seconds = process_cpu(frontend.pid) - before
     finally:
         frontend.send_signal(signal.SIGTERM)
         _, status, frontend_usage = os.wait4(frontend.pid, 0)
         engine.kill()
         _, _, engine_usage = os.wait4(engine.pid, 0)
-    if os.waitstatus_to_exitcode(status) != 0 and not out:
-        sys.exit(f"the frontend failed; see {work}/frontend.log")
+    if not out.strip():
+        sys.exit(f"the load printed no result; see {work}/frontend.log")
     result = json.loads(out)
-    seconds = cpu(frontend_usage)
     result.update(
         frontend_exit=os.waitstatus_to_exitcode(status),
         wall_seconds=round(wall, 1),
         frontend_cpu_seconds=round(seconds, 2),
-        frontend_cpu_before_load_seconds=idle,
+        frontend_cpu_whole_run_seconds=round(cpu(frontend_usage), 2),
         frontend_cores=round(seconds / wall, 3),
         frontend_cpu_us_per_message=round(1e6 * seconds / max(result["messages"], 1), 1),
         engine_cpu_seconds=round(cpu(engine_usage), 2),
