@@ -13,7 +13,8 @@
 //! arrival of its response. A clip counts in `clips` only if it ends cleanly
 //! with one response per audio message and one more for the half-close;
 //! otherwise it counts in `failures`, and its slot starts the next clip one
-//! chunk later. The process exits with status 1 if any clip failed.
+//! chunk later. The process exits with status 1 if any clip failed or none
+//! completed.
 //!
 //! `grpc_load <address> <streams> <seconds> [chunk ms] [clip seconds]`
 
@@ -194,7 +195,9 @@ async fn main() {
         at(0.99).unwrap_or(0),
         latencies.last().copied().unwrap_or(0),
     );
-    if totals.failures.load(Ordering::Relaxed) > 0 {
+    // No clip completed, such as when none could start in time: the run
+    // measured nothing.
+    if totals.failures.load(Ordering::Relaxed) > 0 || totals.clips.load(Ordering::Relaxed) == 0 {
         std::process::exit(1);
     }
 }
