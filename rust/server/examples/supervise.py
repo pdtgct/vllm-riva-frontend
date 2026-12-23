@@ -135,6 +135,7 @@ def main() -> None:
         # The frontend's CPU is read at the start and the end of the load,
         # so startup and shutdown are left out.
         before = process_cpu(frontend.pid)
+        engine_before = process_cpu(engine.pid)
         started = time.monotonic()
         load = subprocess.Popen(
             [args.load, f"http://127.0.0.1:{grpc_port}", str(args.streams),
@@ -144,11 +145,12 @@ def main() -> None:
         out, _ = load.communicate()
         wall = time.monotonic() - started
         seconds = process_cpu(frontend.pid) - before
+        engine_seconds = process_cpu(engine.pid) - engine_before
     finally:
         frontend.send_signal(signal.SIGTERM)
         _, status, frontend_usage = os.wait4(frontend.pid, 0)
         engine.kill()
-        _, _, engine_usage = os.wait4(engine.pid, 0)
+        engine.wait()
     if not out.strip():
         sys.exit(f"the load printed no result; see {work}/frontend.log")
     result = json.loads(out)
@@ -160,11 +162,11 @@ def main() -> None:
         frontend_cpu_whole_run_seconds=round(cpu(frontend_usage), 2),
         frontend_cores=round(seconds / wall, 3),
         frontend_cpu_us_per_message=round(1e6 * seconds / max(result["messages"], 1), 1),
-        engine_cpu_seconds=round(cpu(engine_usage), 2),
+        engine_cpu_seconds=round(engine_seconds, 2),
         logs=work,
     )
     print(json.dumps(result))
-    if load.returncode != 0 or result["frontend_exit"] != 0:
+    if load.returncode != 0 or result["frontend_exit"] != 0 or not result["clips"]:
         sys.exit("the run failed: its figures are not a measurement")
 
 

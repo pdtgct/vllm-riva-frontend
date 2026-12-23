@@ -140,6 +140,12 @@ async fn main() {
     let chunk = Duration::from_millis(chunk_ms);
     let chunks = (clip_seconds * 1000 / chunk_ms) as usize;
     let bytes = (16 * chunk_ms * 2) as usize;
+    if chunks == 0 || chunk * chunks as u32 > Duration::from_secs(seconds) {
+        eprintln!(
+            "a clip of {clip_seconds} s in chunks of {chunk_ms} ms does not fit in {seconds} s"
+        );
+        std::process::exit(2);
+    }
 
     let channel = tonic::transport::Channel::from_shared(address)
         .expect("an address")

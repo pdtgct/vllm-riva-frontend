@@ -145,7 +145,13 @@ async fn main() {
                         };
                         send(&mut push, utility(&call)).await;
                     }
-                    // An abort: its stream's count stays until the process ends.
+                    [0x01] => {
+                        let ids: Vec<String> =
+                            rmp_serde::from_slice(frames[1].as_ref()).expect("an abort's ids");
+                        for id in ids {
+                            heard.remove(&id);
+                        }
+                    }
                     _ => {}
                 }
             }
