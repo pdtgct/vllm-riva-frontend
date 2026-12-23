@@ -153,6 +153,7 @@ def main() -> None:
         sys.exit(f"the load printed no result; see {work}/frontend.log")
     result = json.loads(out)
     result.update(
+        load_exit=load.returncode,
         frontend_exit=os.waitstatus_to_exitcode(status),
         wall_seconds=round(wall, 1),
         frontend_cpu_seconds=round(seconds, 2),
@@ -163,6 +164,8 @@ def main() -> None:
         logs=work,
     )
     print(json.dumps(result))
+    if load.returncode != 0 or result["frontend_exit"] != 0:
+        sys.exit("the run failed: its figures are not a measurement")
 
 
 if __name__ == "__main__":

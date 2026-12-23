@@ -6,9 +6,14 @@
 //! configuration with interim results, then one audio message per chunk at
 //! real time, then a half-close. A slot opens its next clip as soon as the
 //! last clip's audio is written, so two clips of one slot overlap briefly.
-//! Response i is paired with audio message i for the latency figures. A clip
-//! that fails is counted in `failures` and not in `clips`; its slot starts
-//! the next clip one chunk later.
+//! A slot starts a clip only if the clip's audio ends within `seconds`.
+//!
+//! Response i is paired with audio message i for the latency figures, which
+//! run from just before the message is handed to the client library to the
+//! arrival of its response. A clip counts in `clips` only if it ends cleanly
+//! with one response per audio message and one more for the half-close;
+//! otherwise it counts in `failures`, and its slot starts the next clip one
+//! chunk later. The process exits with status 1 if any clip failed.
 //!
 //! `grpc_load <address> <streams> <seconds> [chunk ms] [clip seconds]`
 
@@ -63,7 +68,8 @@ async fn clip(
             if requests.send(config).await.is_err() {
                 return;
             }
-            // A writer that falls behind sends its late chunks at once.
+            // The first tick is immediate. A writer that falls behind sends
+            // its late chunks at once.
             let mut pace = tokio::time::interval(chunk);
             for _ in 0..chunks {
                 pace.tick().await;
@@ -77,6 +83,8 @@ async fn clip(
                 }
                 totals.messages.fetch_add(1, Ordering::Relaxed);
             }
+            // The last chunk's audio takes its time too.
+            pace.tick().await;
             let _ = written.send(());
         }
     };
@@ -101,8 +109,13 @@ async fn clip(
                     }
                     index += 1;
                 }
-                Ok(None) => {
+                Ok(None) if index == chunks + 1 => {
                     totals.clips.fetch_add(1, Ordering::Relaxed);
+                    break;
+                }
+                Ok(None) => {
+                    eprintln!("a clip ended with {index} responses, not {}", chunks + 1);
+                    totals.failures.fetch_add(1, Ordering::Relaxed);
                     break;
                 }
                 Err(status) => {
@@ -143,7 +156,7 @@ async fn main() {
             // Spread the slots over one chunk.
             tokio::time::sleep(chunk * slot as u32 / streams as u32).await;
             let mut clips = tokio::task::JoinSet::new();
-            while Instant::now() < end {
+            while Instant::now() + chunk * chunks as u32 <= end {
                 let (written, done) = tokio::sync::oneshot::channel();
                 let (client, totals) = (client.clone(), Arc::clone(&totals));
                 clips.spawn(clip(client, chunks, chunk, bytes, totals, written));
@@ -151,10 +164,14 @@ async fn main() {
                     tokio::time::sleep(chunk).await;
                 }
             }
-            while clips.join_next().await.is_some() {}
+            while let Some(joined) = clips.join_next().await {
+                joined.expect("a clip's task ran to its end");
+            }
         });
     }
-    while slots.join_next().await.is_some() {}
+    while let Some(joined) = slots.join_next().await {
+        joined.expect("a slot's task ran to its end");
+    }
 
     let mut latencies = totals.latencies_us.lock().await.clone();
     latencies.sort_unstable();
@@ -171,4 +188,7 @@ async fn main() {
         at(0.99).unwrap_or(0),
         latencies.last().copied().unwrap_or(0),
     );
+    if totals.failures.load(Ordering::Relaxed) > 0 {
+        std::process::exit(1);
+    }
 }
