@@ -156,8 +156,8 @@ class StreamingCall:
     are what the handler wrote (the context's ``writes``); ``finals`` and
     ``interims`` are transcripts. ``abandoned`` is set when the handler
     ended cancelled without the test cancelling it: no status at all. A
-    handler cancelled after its context recorded a status ended with that
-    status.
+    handler whose task was cancelled after its context recorded a status
+    ended with that status.
     ``settle`` and ``advance`` need ``clock``, which is also the clock of the
     context's RPC deadline (``time_remaining`` seconds from the call's
     construction).
@@ -199,7 +199,7 @@ class StreamingCall:
         except RpcAbort as exc:
             self.abort = exc
         except asyncio.CancelledError:
-            if self.context.aborts:
+            if _cancel_requested() and self.context.aborts:
                 # At the drain deadline the settlement cancels the handler
                 # in the same loop turn as its one terminal attempt. This
                 # context's ``abort`` completes without suspending, so the
