@@ -123,7 +123,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-__version__ = "0.5.0rc1"
+__version__ = "0.5.0rc2"
 
 __all__ = [
     "Block",
