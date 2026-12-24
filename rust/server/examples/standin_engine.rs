@@ -45,6 +45,9 @@ fn samples(request: &EngineCoreRequest) -> u32 {
         return 0;
     };
     let bytes = row.data.as_raw_view().expect("the row is inline");
+    // The first row's width, for a run that checks the frontend's packing.
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| eprintln!("first row: {:?}", row.shape));
     f32::from_ne_bytes(bytes[4..8].try_into().expect("four bytes")) as u32
 }
 

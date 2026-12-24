@@ -72,6 +72,11 @@ def main() -> None:
     parser.add_argument("--step-ms", type=int, default=20)
     parser.add_argument("--vocabulary", type=int, default=8)
     parser.add_argument("--lookahead", type=int, default=1)
+    parser.add_argument(
+        "--narrow-rows",
+        action="store_true",
+        help="set experimental_narrow_rows; the stand-in logs the row width it reads",
+    )
     args = parser.parse_args()
 
     http, zmq_in, zmq_out, grpc = listener(), listener(), listener(), listener()
@@ -96,7 +101,10 @@ def main() -> None:
         "config_format": "nemotron_asr_streaming",
         "tokenizer_mode": "nemotron_asr_streaming",
         "max_num_seqs": 2 * args.streams,
-        "hf_overrides": {"num_lookahead_tokens": args.lookahead},
+        "hf_overrides": {
+            "num_lookahead_tokens": args.lookahead,
+            "experimental_narrow_rows": args.narrow_rows,
+        },
         "shutdown_timeout": 60,
         "model_capabilities": ["transcription", "persistent_state"],
     }
@@ -163,6 +171,7 @@ def main() -> None:
         frontend_cores=round(seconds / wall, 3),
         frontend_cpu_us_per_message=round(1e6 * seconds / max(result["messages"], 1), 1),
         engine_cpu_seconds=round(engine_seconds, 2),
+        engine_log=open(os.path.join(work, "engine.log")).read().splitlines(),
         logs=work,
     )
     print(json.dumps(result))
