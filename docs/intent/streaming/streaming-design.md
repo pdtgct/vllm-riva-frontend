@@ -96,7 +96,7 @@ then one finalization response. A
 final result also carries `audio_processed`: the report's `processed_samples` (the real 16 kHz
 samples in the units the model has completed, padding excluded) divided by 16000; an interim
 carries it too. The alternative's `confidence` is 1.0 on an interim and on a final with text and
-0.0 on an empty final, as the public Speech NIM sends them. With `enable_word_time_offsets`, a final
+0.0 on an empty final. With `enable_word_time_offsets`, a final
 carries one `WordInfo` per word of the report: `word`, `start_time` and `end_time` in whole
 milliseconds, and `confidence`; an interim carries no words. The frontend sets no other field (no
 stability, channel tag or speaker tag). When cancellation, a deadline or an abort during shutdown wins before the final,
@@ -316,8 +316,7 @@ Client and server events map directly to the lease:
 A delta carries the segment's whole text so far, which may revise the previous delta's in any
 character, and is sent only when that text changed. Each closed segment with text yields one
 `completed` with `is_last_result: false`, and the session ends with the one cumulative `completed`
-that has `is_last_result: true`. The public Speech NIM sends the same shapes (NIM 1.5.1 run of
-2026-12-13); it also repeats unchanged deltas, which the adapter does not.
+that has `is_last_result: true`. The adapter sends no unchanged delta.
 
 Transcription starts at the first `input_audio_buffer.commit` that follows audio. Before it the
 owner decodes each `append` as usual and holds the 16 kHz samples instead of feeding them, at most
@@ -415,7 +414,7 @@ keeps its leading space, and the finals concatenate into the stream's transcript
 | `stop_history` zero or absent | the server's default (`endpointing=None`), whatever the other five fields hold; the session chooses the window |
 | `stop_history` positive | accepted as a whole number of milliseconds within the protocol's `int32` range and passed as `stop_history_ms`; the session rounds it to the nearest whole frame, halves up (80 ms frames: 100 ms is one frame, 4500 ms 56), and refuses a value past its window's capacity (from 5160 ms at 80 ms frames), which the frontend answers as `unsupported_capability` naming the field |
 | `stop_history` otherwise | negative, fractional, non-finite, larger than `int32`, or not a JSON number (a boolean, a string or null): `invalid_config_field`, on the first update and on every later one. Fractional and non-number values can arrive only on the Realtime route; the session takes whole milliseconds |
-| `stop_threshold`, `start_history`, `start_threshold`, `stop_history_eou`, `stop_threshold_eou` | accepted and ignored, whatever their value: no value reaches the session, as the public Speech NIM ignores them; the Realtime echo leaves them out, and a later update that changes them changes nothing |
+| `stop_threshold`, `start_history`, `start_threshold`, `stop_history_eou`, `stop_threshold_eou` | accepted and ignored, whatever their value: no value reaches the session; the Realtime echo leaves them out, and a later update that changes them changes nothing |
 
 A factory that does not declare `supports_endpointing` answers a positive `stop_history` with
 `unsupported_capability` naming the section. The Realtime adapter echoes the accepted `endpointing_config`
@@ -428,8 +427,7 @@ an unknown key.
 Both routes open the session with `punctuation_cleanup=True` when the factory declares it; no
 client field selects it. Both open it with `strip_punctuation=True` when the factory declares
 `supports_strip_punctuation` and the client's `enable_automatic_punctuation` is false, the default
-of both dialects, so a client that omits the field gets text without punctuation, lowercased, as
-from the public Speech NIM. A forced end-of-utterance (`force_eou`, above) closes the open segment
+of both dialects, so a client that omits the field gets text without punctuation, lowercased. A forced end-of-utterance (`force_eou`, above) closes the open segment
 at the end of the audio the message carried; the session pads to the unit boundary and counts only
 real samples in `processed_samples`. A forced report with empty text adds no result on gRPC and
 sends nothing on Realtime; the next final starts a new segment either way. Every stream ends with
@@ -438,8 +436,8 @@ Realtime the cumulative `completed` of a session that reached its first `commit`
 
 The frontend's part is validated by the seam conformance suite, whose adapter scripts the engine's
 end-of-utterance tokens and per-label values, and by dialect tests on scripted segment reports;
-never by golden parity, since the NeMo reference model has no endpointing. The wire shapes follow
-a black-box run against the public Speech NIM 1.5.1 (2026-12-13), not a merge gate.
+never by golden parity, since the NeMo reference model has no endpointing. The dialect
+tests also check the wire shapes.
 
 ## Decisions & Alternatives
 
@@ -449,17 +447,17 @@ a black-box run against the public Speech NIM 1.5.1 (2026-12-13), not a merge ga
 | Stubs | `nvidia-riva-client` generated stubs, pinned | Vendored codegen | The canonical client and the servicer then share one proto artifact; one fewer build step |
 | Streaming cadence | The model plugin's; the frontend passes none | A frontend constant; a `custom_configuration` key | The lookahead is the model's setting; Riva documents no key for it; one cadence for both streaming surfaces |
 | Configuration listing shape | One entry per type and locale, types `online` and `offline`, singular `language_code` | One entry per type listing every locale in `language_codes`; type `streaming` | The stock scripts select `online` or `offline` entries and group them by the singular `language_code`; the online filter excludes `streaming`, and a plural `language_codes` leaves the grouping key empty |
-| `verbatim_transcripts`, punctuation | `verbatim_transcripts` accepted under either value; `enable_automatic_punctuation` honoured on streams where the factory can strip, else accepted under either value | Reject the non-default | The canonical tools send a value by default; rejecting a default breaks the stock client; the public Speech NIM strips punctuation and lowercases when the field is false |
+| `verbatim_transcripts`, punctuation | `verbatim_transcripts` accepted under either value; `enable_automatic_punctuation` honoured on streams where the factory can strip, else accepted under either value | Reject the non-default | The canonical tools send a value by default; rejecting a default breaks the stock client; a false field asks for text without punctuation, so the session strips it and lowercases |
 | Streaming response framing | One response per request message after the first, written after `feed` returns for all of its audio, results possibly empty; one finalization response | One response per report; responses only when a report has text | NVIDIA's public streaming client (`nvidia-riva/cpp-clients`, `riva/clients/asr/streaming_recognize_client.cc`, `PostProcessResults`) pairs response i with request i and prints latency only when the response count equals the audio request count or that count plus one; NVIDIA's public Python client skips responses without results; one response per message keeps both clients and asrbench's `riva-grpc` latency comparable with a NIM row |
 | Empty `speech_contexts`, disabled diarization | On gRPC, accepted when no context lists a phrase, and a `diarization_config` with `enable_speaker_diarization` false; both are unset in meaning. Realtime keeps its section rule | Reject any non-empty list or any set field; relax the Realtime sections too | The public streaming client always sends one `SpeechContext`, with no phrases and `boost` 10 unless boosted words are given, and a `diarization_config` with `max_speaker_count` 4 and diarization off unless asked; neither asks for a capability. The Realtime sections keep their rule, which keeps the change to the dialect whose stock client needs it |
 | Streaming request-level rider | `runtime_config` accepted only as `{"force_eou": "true"}` or `{"force_eou": "false"}` on audio messages; anything else rejected | Ignore unknown keys | The public protocol documents `force_eou` for this map; rejecting every other key keeps the honest subset |
 | Receive cap | The route counts bytes and closes 1009 | Read the ASGI server's limit and fail if smaller; set the server limit | A plugin cannot set the ASGI server's frame limit and the server does not expose it uniformly; counting makes the cap independent of server settings. The server's own limit still bounds what arrives before the count |
 | WebSocket `none` format | Deferred-header mode, outside the honoured enum | Honour as an OpenAI enum value | It is a client-specific declaration; keeping it separate keeps the OpenAI enum exact |
-| Deltas and `completed` | The segment's whole text in each delta, sent when it changed; one `completed` per closed segment with text and one cumulative terminal `completed` with `is_last_result: true` | Suffix deltas; a terminal `completed` with the last segment only | The public Speech NIM sends the whole segment text and a cumulative terminal transcript; a whole-text delta stays true when the session revises an interim; the stock client prints each `completed` and stops at `is_last_result` |
+| Deltas and `completed` | The segment's whole text in each delta, sent when it changed; one `completed` per closed segment with text and one cumulative terminal `completed` with `is_last_result: true` | Suffix deltas; a terminal `completed` with the last segment only | A whole-text delta stays true when the session revises an interim; the stock client prints each `completed` and stops at `is_last_result` |
 | `clear` and resampler state | Discard all audio not yet handed to `feed` and reset the resampler to its initial state | Continuity across `clear` (keep FIR history and delayed samples) | `clear` means discard what is buffered; delayed samples surviving it would reach the engine after the client asked to discard them |
 | Traffic after `done` | A bounded receive observer until the final's send begins; observed traffic fails with `session_terminal` | Stop reading at `done`; let traffic race the close | Reading only between calls makes the outcome depend on timing; an observer gives one testable result |
 | Message limits | Framework cap for both RPCs; size and duration limits for `Recognize` only | Apply the unary limits to streams | A stream's duration is open-ended by design; `max_session_duration` is the option that bounds it |
-| `commit` | Transcription starts at the first `commit` after audio; audio before it is held, up to a bound | Advisory `commit`; force a step | The public Speech NIM transcribes only after `commit`; holding keeps the client's forces in place; the cadence stays the model's |
+| `commit` | Transcription starts at the first `commit` after audio; audio before it is held, up to a bound | Advisory `commit`; force a step | Compatibility with the Riva Realtime protocol; holding keeps the client's forces in place; the cadence stays the model's |
 | Large legal messages | Split into feeds of at most the pre-submit bound, reads paused while feeding | Reject a message above the bound with `buffer_overflow` | A client may legally send a large message; rejecting it would turn framing choices into errors; `buffer_overflow` stays reserved at this layer |
 | RIFF `data` length | 0 and `0xFFFFFFFF` mean to end of stream; an explicit length truncates; later chunks ignored | Trust the declared length; reject unknown length | Writers that stream a WAV cannot know the length; a declared length is a promise about the file |
 | Admission refusal | Accept, `error`, close 1013, no `conversation.created` | Deny the upgrade; send `conversation.created` first | The client must receive the catalog code, and a session that was never admitted should not be announced |
@@ -467,7 +465,7 @@ a black-box run against the public Speech NIM 1.5.1 (2026-12-13), not a merge ga
 | Any query other than exactly `intent=transcription` | Refused before accept: close before `websocket.accept`, which the ASGI server answers with HTTP 403; no owner or lease | Accept, send `error`, close 1008; an HTTP denial response carrying a catalog body; pass to core's route | No session dialect is open, so there is no event to carry a code, and accepting would count a connection that is never served; a denial body needs the ASGI WebSocket denial-response extension, which not every server offers (the authentication refusal uses it only where present; vehicle leaf), and the stock client does not read a refused handshake's body; a different route is not the client's request |
 | Bootstrap default locale | The factory's `default_locale` | Always `auto` | The default is the model's to define |
 | End-of-utterance | The session closes segments; the frontend dispositions fields and projects reports | Frontend-side segmentation | Segmentation needs the decoder's labels and state, which only the model plugin has; the frontend keeps the wire contract |
-| `audio_processed` and `confidence` | `audio_processed` on every result, from the report's `processed_samples`; alternative `confidence` 1.0 on an interim and on a final with text, 0.0 on an empty final; word `confidence` from the report | `audio_processed` on finals only; an alternative confidence derived from the words | The proto defines `audio_processed` as the audio processed so far; the session reports the real samples its completed units hold, so the value excludes padding and audio still pending. The public Speech NIM sends these values (NIM 1.5.1 run of 2026-12-13) |
+| `audio_processed` and `confidence` | `audio_processed` on every result, from the report's `processed_samples`; alternative `confidence` 1.0 on an interim and on a final with text, 0.0 on an empty final; word `confidence` from the report | `audio_processed` on finals only; an alternative confidence derived from the words | The proto defines `audio_processed` as the audio processed so far; the session reports the real samples its completed units hold, so the value excludes padding and audio still pending |
 
 ## Open Questions & Future Decisions
 
