@@ -1410,8 +1410,11 @@ async def test_streaming_call_keeps_a_status_recorded_before_a_cancellation(
 
 
 async def test_streaming_call_ending_itself_after_a_status_is_abandoned(clock):
-    """A handler that raises CancelledError itself, with no cancellation of
-    its task, is abandoned even though its context recorded a status."""
+    """A handler that raises CancelledError itself is abandoned.
+
+    No cancellation of its task is outstanding, so the status that its
+    context recorded does not count.
+    """
 
     class _RecordsThenAbandons:
         async def StreamingRecognize(self, requests, context):  # noqa: N802
