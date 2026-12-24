@@ -1390,6 +1390,25 @@ async def test_fake_servicer_context_write_and_stalled_reader():
     assert context.code is grpc.StatusCode.UNAVAILABLE
 
 
+async def test_streaming_call_keeps_a_status_recorded_before_a_cancellation(
+    clock,
+):
+    """A handler cancelled once its status is out ended with that status."""
+
+    class _CancelledAfterStatus:
+        async def StreamingRecognize(self, requests, context):  # noqa: N802
+            status = grpc.StatusCode.UNAVAILABLE
+            with pytest.raises(RpcAbort):
+                await context.abort(status, "service_unavailable: x")
+            asyncio.current_task().cancel()
+            await asyncio.sleep(0)
+
+    call = riva.StreamingCall(_CancelledAfterStatus(), clock)
+    await call.wait()
+    call.assert_status(grpc.StatusCode.UNAVAILABLE, "service_unavailable")
+    assert not call.abandoned
+
+
 async def test_streaming_call_marks_a_handler_ending_cancelled_abandoned(
     clock,
 ):
