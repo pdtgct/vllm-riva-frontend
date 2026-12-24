@@ -12,6 +12,12 @@ pub const HEADER_WIDTH: usize = 7;
 /// The widest regular unit (right context 13): 1280 * 14 samples.
 pub const MAX_UNIT_SAMPLES: usize = FRAME_SAMPLES * 14;
 pub const ROW_WIDTH: usize = HEADER_WIDTH + MAX_UNIT_SAMPLES;
+/// The model configuration key that selects narrow rows (opt-in,
+/// experimental): each row is [`HEADER_WIDTH`] plus the geometry's unit
+/// samples, not [`ROW_WIDTH`]. The model pads a narrower row itself, so it
+/// reads the same samples. Every unit on a server has one geometry, so every
+/// row has one width.
+pub const NARROW_ROWS_KEY: &str = "experimental_narrow_rows";
 /// The envelope version (SESS-PACK-001): slot 5 is reserved and 0, since the
 /// model counts a stream's applied inputs itself.
 pub const ENVELOPE_VERSION: u32 = 3;
@@ -21,7 +27,8 @@ pub const HEADER_LIMIT: u64 = 1 << 24;
 /// One input unit: the audio row the model reads beside a one-token prompt.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Unit {
-    /// [`ROW_WIDTH`] values: the header, the samples, then zeros.
+    /// The packer's row width in values: the header, the samples, then
+    /// zeros.
     pub row: Vec<f32>,
     pub final_tail: bool,
 }
@@ -38,6 +45,7 @@ pub struct GeometryTooWide {
 #[derive(Debug)]
 pub struct Packer {
     unit_samples: usize,
+    row_width: usize,
     geometry_index: u32,
     locale_row: u32,
     buffer: Vec<f32>,
@@ -48,6 +56,7 @@ impl Packer {
         right_context: u32,
         geometry_index: u32,
         locale_row: u32,
+        narrow_rows: bool,
     ) -> Result<Self, GeometryTooWide> {
         let unit_samples = FRAME_SAMPLES * (right_context as usize + 1);
         if unit_samples > MAX_UNIT_SAMPLES {
@@ -55,6 +64,11 @@ impl Packer {
         }
         Ok(Self {
             unit_samples,
+            row_width: if narrow_rows {
+                HEADER_WIDTH + unit_samples
+            } else {
+                ROW_WIDTH
+            },
             geometry_index,
             locale_row,
             buffer: Vec::new(),
@@ -71,13 +85,18 @@ impl Packer {
         self.unit_samples
     }
 
+    /// Values in every row this packer emits.
+    pub fn row_width(&self) -> usize {
+        self.row_width
+    }
+
     /// Units packed after this call carry `row` as `prompt_index`.
     pub fn set_locale_row(&mut self, row: u32) {
         self.locale_row = row;
     }
 
     fn unit(&self, samples: &[f32], final_tail: bool, now_ms: u64) -> Unit {
-        let mut row = vec![0.0; ROW_WIDTH];
+        let mut row = vec![0.0; self.row_width];
         row[..HEADER_WIDTH].copy_from_slice(&[
             ENVELOPE_VERSION as f32,
             samples.len() as f32,
@@ -132,7 +151,7 @@ mod tests {
 
     #[test]
     fn units_carry_the_header_and_split_at_the_unit_size() {
-        let mut packer = Packer::new(1, 1, 4).unwrap();
+        let mut packer = Packer::new(1, 1, 4, false).unwrap();
         assert_eq!(packer.unit_samples(), 2560);
         let samples: Vec<f32> = (0..6000).map(|i| i as f32).collect();
 
@@ -153,8 +172,33 @@ mod tests {
     }
 
     #[test]
+    fn narrow_rows_hold_the_header_and_one_unit() {
+        let mut packer = Packer::new(1, 1, 4, true).unwrap();
+        assert_eq!(packer.row_width(), HEADER_WIDTH + 2560);
+        let samples: Vec<f32> = (0..3000).map(|i| i as f32).collect();
+        let units = packer.append(&samples, 0);
+        assert_eq!(units[0].row.len(), HEADER_WIDTH + 2560);
+        assert_eq!(header(&units[0]), [3, 2560, 1, 0, 4, 0, 0]);
+        assert_eq!(units[0].row[HEADER_WIDTH + 2559], 2559.0);
+
+        // A padded unit and the final tail have the regular unit's width.
+        let padded = packer.pad(0).unwrap();
+        assert_eq!(header(&padded), [3, 2560, 1, 0, 4, 0, 0]);
+        assert_eq!(padded.row.len(), HEADER_WIDTH + 2560);
+        assert_eq!(padded.row[HEADER_WIDTH + 439], 2999.0);
+        assert_eq!(padded.row[HEADER_WIDTH + 440], 0.0);
+        packer.append(&[1.0; 7], 0);
+        let tail = packer.close(0);
+        assert_eq!(header(&tail), [3, 7, 1, 1, 4, 0, 0]);
+        assert_eq!(tail.row.len(), HEADER_WIDTH + 2560);
+
+        // The widest geometry's narrow row is the fixed row.
+        assert_eq!(Packer::new(13, 4, 0, true).unwrap().row_width(), ROW_WIDTH);
+    }
+
+    #[test]
     fn pad_fills_one_regular_unit_and_empties_the_buffer() {
-        let mut packer = Packer::new(0, 0, 0).unwrap();
+        let mut packer = Packer::new(0, 0, 0, false).unwrap();
         assert_eq!(packer.pad(0), None);
         packer.append(&[1.0; 10], 0);
         let padded = packer.pad(2).unwrap();
@@ -167,9 +211,9 @@ mod tests {
 
     #[test]
     fn a_geometry_wider_than_the_row_is_refused() {
-        assert!(Packer::new(13, 4, 0).is_ok());
+        assert!(Packer::new(13, 4, 0, false).is_ok());
         assert_eq!(
-            Packer::new(14, 5, 0).unwrap_err(),
+            Packer::new(14, 5, 0, false).unwrap_err(),
             GeometryTooWide { right_context: 14 }
         );
     }

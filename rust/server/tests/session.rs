@@ -156,12 +156,17 @@ fn report(labels: &[(u32, f32)]) -> EngineCoreOutput {
 }
 
 fn factory(engine: &ScriptedEngine) -> NemotronFactory {
+    factory_with(engine, false)
+}
+
+fn factory_with(engine: &ScriptedEngine, narrow_rows: bool) -> NemotronFactory {
     let pieces: Vec<String> = PIECES.iter().map(|piece| piece.to_string()).collect();
     let card = Card::read(
         &json!({
             "blank_token_id": BLANK,
             "num_lookahead_tokens": 0,
             "prompt_dictionary": {"auto": 0, "en-US": 3},
+            "experimental_narrow_rows": narrow_rows,
         }),
         None,
     )
@@ -313,6 +318,38 @@ async fn a_forced_boundary_pads_the_remainder_and_closes_the_segment() {
             "input: prompt [10] row [17927] header [3, 1280, 0, 0, 0, 0] first sample 0.5",
             "output",
             "input: prompt [10] row [17927] header [3, 0, 0, 1, 0, 0] first sample 0",
+            "close",
+            "output",
+            "output",
+        ]
+    "#]]
+    .assert_debug_eq(&log(&engine));
+}
+
+/// With narrow rows every row of a stream, the padded unit and the final
+/// tail included, holds the header and one unit of the server's geometry;
+/// the reports are those of the fixed rows.
+#[tokio::test]
+async fn narrow_rows_send_one_unit_per_row() {
+    let engine = scripted([report(&[(2, 0.9), (3, 0.8)]), report(&[])]);
+    let mut session = factory_with(&engine, true).open(options("auto")).await.unwrap();
+    let reports = session.feed(&[0.5; 700], true).await.unwrap();
+    let last = session.finish().await.unwrap();
+
+    expect_test::expect![[r#"
+        [
+            "\"hello\" None at 700",
+            "\"hello\" Some(Forced) at 700",
+            "\"\" Some(Terminal) at 700",
+        ]
+    "#]]
+    .assert_debug_eq(&texts(&[reports, last].concat()));
+    expect_test::expect![[r#"
+        [
+            "admit: temperature 0 eos Some(9) extra [endpoint_policy={\"mode\":\"window\",\"window_frames\":10}]",
+            "input: prompt [10] row [1287] header [3, 1280, 0, 0, 0, 0] first sample 0.5",
+            "output",
+            "input: prompt [10] row [1287] header [3, 0, 0, 1, 0, 0] first sample 0",
             "close",
             "output",
             "output",

@@ -82,6 +82,28 @@ impl EngineStream for Recording {
 #[tokio::test]
 #[ignore = "needs a Python environment with vLLM (VLLM_PYTHON, VLLM_SOURCE)"]
 async fn the_python_engine_decodes_a_streams_requests() {
+    let decoded = decoded(false).await;
+    DECODED.assert_debug_eq(&decoded);
+}
+
+/// With narrow rows the Python engine decodes the same requests, the unit's
+/// row holding the header and one unit of the geometry.
+#[tokio::test]
+#[ignore = "needs a Python environment with vLLM (VLLM_PYTHON, VLLM_SOURCE)"]
+async fn the_python_engine_decodes_narrow_rows() {
+    let wide = decoded(false).await;
+    let narrow = decoded(true).await;
+    assert!(wide[1].contains("\"shape\": [17927]"), "{}", wide[1]);
+    assert_eq!(
+        narrow[1],
+        wide[1].replace("\"shape\": [17927]", "\"shape\": [1287]")
+    );
+    assert_eq!((&narrow[0], &narrow[2]), (&wide[0], &wide[2]));
+}
+
+/// The admission, the first unit and the close of one stream, as the Python
+/// engine decodes them.
+async fn decoded(narrow_rows: bool) -> Vec<String> {
     let python = std::env::var("VLLM_PYTHON").expect("VLLM_PYTHON names a Python interpreter");
     let source = std::env::var("VLLM_SOURCE").expect("VLLM_SOURCE names a vLLM checkout");
 
@@ -92,6 +114,7 @@ async fn the_python_engine_decodes_a_streams_requests() {
             "blank_token_id": pieces.len(),
             "num_lookahead_tokens": 0,
             "prompt_dictionary": {"auto": 0, "en-US": 3},
+            "experimental_narrow_rows": narrow_rows,
         }),
         None,
     )
@@ -135,13 +158,13 @@ async fn the_python_engine_decodes_a_streams_requests() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let decoded: Vec<_> =
-        String::from_utf8(output.stdout).unwrap().lines().map(str::to_owned).collect();
-    expect_test::expect![[r#"
+    String::from_utf8(output.stdout).unwrap().lines().map(str::to_owned).collect()
+}
+
+const DECODED: expect_test::Expect = expect_test::expect![[r#"
         [
             "{\"id\": \"riva\", \"prompt\": null, \"sampling\": {\"eos\": 5, \"extra_args\": {\"endpoint_policy\": {\"mode\": \"window\", \"window_frames\": 3}, \"label_confidence\": true}, \"max_tokens\": 141, \"output_kind\": \"CUMULATIVE\", \"stop_token_ids\": [], \"temperature\": 0.0}}",
             "{\"features\": [{\"dtype\": \"torch.float32\", \"fields\": [\"audio\"], \"hash_is_identifier\": true, \"header\": [3, 1280, 0, 0, 3, 0], \"identifier\": \"unit\", \"modality\": \"audio\", \"position\": [0, 1], \"shape\": [17927]}], \"id\": \"riva\", \"prompt\": [6], \"sampling\": {\"eos\": 5, \"extra_args\": {\"endpoint_policy\": {\"mode\": \"window\", \"window_frames\": 3}, \"label_confidence\": true}, \"max_tokens\": 141, \"output_kind\": \"CUMULATIVE\", \"stop_token_ids\": [], \"temperature\": 0.0}}",
             "{\"id\": \"riva\", \"prompt\": [0], \"sampling\": {\"eos\": 5, \"extra_args\": {\"endpoint_policy\": {\"mode\": \"window\", \"window_frames\": 3}, \"label_confidence\": true}, \"max_tokens\": 141, \"output_kind\": \"CUMULATIVE\", \"stop_token_ids\": [], \"temperature\": 0.0}}",
         ]
-    "#]].assert_debug_eq(&decoded);
-}
+    "#]];

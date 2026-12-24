@@ -206,6 +206,7 @@ impl NemotronFactory {
             self.card.right_context,
             self.card.geometry_index,
             locale_row,
+            self.card.narrow_rows,
         )
         .expect("an implemented right context fits the row");
         let stream_id = Uuid::new_v4();
@@ -527,7 +528,7 @@ impl NemotronSession {
         };
         let packer = std::mem::replace(
             &mut self.packer,
-            Packer::new(0, 0, 0).expect("the narrowest geometry fits the row"),
+            Packer::new(0, 0, 0, false).expect("the narrowest geometry fits the row"),
         );
         (packer.close(now().as_millis() as u64), frames)
     }

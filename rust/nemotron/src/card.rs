@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use crate::options::{DEFAULT_STOP_HISTORY_MS, MAX_WINDOW_FRAMES};
+use crate::packer::NARROW_ROWS_KEY;
 use crate::timebase::FrameGeometry;
 
 /// The right contexts the model implements, in geometry-index order. The
@@ -69,6 +70,10 @@ pub struct Card {
     /// The server's detector window `T` in frames, or `None`: endpointing is
     /// disabled unless a stream sets a window.
     pub default_window_frames: Option<u32>,
+    /// Whether a row holds one unit of the server's geometry, not the widest
+    /// unit (`experimental_narrow_rows`, off unless the configuration sets
+    /// it).
+    pub narrow_rows: bool,
 }
 
 fn as_u32(value: &Value) -> Option<u32> {
@@ -103,6 +108,15 @@ impl Card {
             geometry_index,
             locales: Self::locales(config, processor)?,
             default_window_frames: None,
+            narrow_rows: match config.get(NARROW_ROWS_KEY) {
+                None => false,
+                Some(Value::Bool(narrow)) => *narrow,
+                Some(value) => {
+                    return refused(format!(
+                        "{NARROW_ROWS_KEY} must be true or false, got {value}"
+                    ));
+                }
+            },
         };
         let Some(frame_ms) = card.geometry().frame_ms() else {
             return refused("the encoder frame is not a whole number of milliseconds");
@@ -306,6 +320,7 @@ mod tests {
                 default_window_frames: Some(
                     10,
                 ),
+                narrow_rows: false,
             }
         "#]]
         .assert_debug_eq(&card);
@@ -327,6 +342,24 @@ mod tests {
         assert_eq!(
             Card::read(&config, Some(&processor)).unwrap().default_window_frames,
             Some(56)
+        );
+    }
+
+    #[test]
+    fn narrow_rows_are_off_unless_the_configuration_sets_them() {
+        let read = |value: Option<Value>| {
+            let (mut config, processor) = published();
+            if let Some(value) = value {
+                config["experimental_narrow_rows"] = value;
+            }
+            Card::read(&config, Some(&processor)).map(|card| card.narrow_rows)
+        };
+        assert_eq!(read(None), Ok(false));
+        assert_eq!(read(Some(json!(false))), Ok(false));
+        assert_eq!(read(Some(json!(true))), Ok(true));
+        assert_eq!(
+            read(Some(json!(1))).unwrap_err().message,
+            "experimental_narrow_rows must be true or false, got 1"
         );
     }
 
