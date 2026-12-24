@@ -144,8 +144,33 @@ third A40 run on the core at `7861675e30` checked the first three:
   admitted stream in the engine with no owner, and a client abort ended a
   stream with a closed-stream error.
 
+On an NVIDIA A40 (2026-12-23), four servers on one pod, two with this binary
+at `6ed26335` and two with the Python frontend from the same commit, all on
+the core at `a061a0d88f` and the model plugin at `7c5fc06` with
+`--max-num-seqs 256`, served a public Riva streaming client at 1, 64 and
+128 streams of 160 ms chunks:
+
+- Transcripts were equal: on 384 LibriSpeech test-clean files each Rust
+  server differed from the first Python server on one utterance, as the
+  second Python server did, and word error rate was 0.0276 to 0.0277 on all
+  four. Every server answered 26 audio messages with 27 responses.
+- The client's median response latency was lower with this binary in five
+  of six cells and unchanged beyond the round's bound in one. At 128 streams
+  it fell from 132.0 ms to 122.0 ms at the host's own clock setting and from
+  85.1 ms to 78.3 ms with the CPU clocks held high; at 64 streams from
+  108.4 ms to 99.4 ms and from 54.3 ms to 53.4 ms (no change).
+- At 64 and 128 streams this process used 0.09 to 0.30 of a core, and the
+  Python API server 0.43 to 0.99.
+
+With a stand-in engine and no GPU (see below), the release binary served
+256 and 384 slots of back-to-back clips with no failed stream, on 0.23 and
+0.31 of a laptop core. `load_shed_max_sessions` defaults to 64 and bounds
+the streams the frontend holds, so it is the one setting to raise for more;
+a slot's next clip can open before its last one ends, so allow twice the
+slots. The frontend sets no HTTP/2 stream limit.
+
 Not yet verified on a GPU: the file route, an engine that dies during a
-stream, concurrent streams, and latency against the Python frontend.
+stream, and more than 128 concurrent streams.
 
 On `/v1/realtime`, the server sends one `transcription.delta` for each
 engine output that carries tokens, as the Python route does, while audio
