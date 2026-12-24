@@ -1409,6 +1409,24 @@ async def test_streaming_call_keeps_a_status_recorded_before_a_cancellation(
     assert not call.abandoned
 
 
+async def test_streaming_call_ending_itself_after_a_status_is_abandoned(clock):
+    """A handler that raises CancelledError itself, with no cancellation of
+    its task, is abandoned even though its context recorded a status."""
+
+    class _RecordsThenAbandons:
+        async def StreamingRecognize(self, requests, context):  # noqa: N802
+            with pytest.raises(RpcAbort):
+                await context.abort(
+                    grpc.StatusCode.UNAVAILABLE, "service_unavailable: late"
+                )
+            raise asyncio.CancelledError
+
+    call = riva.StreamingCall(_RecordsThenAbandons(), clock)
+    await call.wait()
+    assert call.context.aborts
+    assert call.abandoned and call.abort is None
+
+
 async def test_streaming_call_marks_a_handler_ending_cancelled_abandoned(
     clock,
 ):
