@@ -1,0 +1,17 @@
+[package]
+name = "vllm-riva-proto"
+version.workspace = true
+edition.workspace = true
+license = "Apache-2.0 AND MIT"
+repository.workspace = true
+description = "Protobuf messages and gRPC bindings for the public NVIDIA Riva ASR API"
+
+[dependencies]
+prost.workspace = true
+tonic.workspace = true
+tonic-prost.workspace = true
+
+[build-dependencies]
+prost.workspace = true
+protox.workspace = true
+tonic-prost-build.workspace = true

@@ -1,0 +1,19 @@
+[package]
+name = "vllm-riva-nemotron"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Session logic for Nemotron ASR streaming: units in, segment reports out"
+
+[dependencies]
+serde_json.workspace = true
+thiserror.workspace = true
+unicode-properties.workspace = true
+vllm-riva-frontend.workspace = true
+
+[dev-dependencies]
+expect-test.workspace = true
+serde.workspace = true
+# The fixture holds float64 word confidences that sit on float32 rounding ties.
+serde_json = { workspace = true, features = ["float_roundtrip"] }

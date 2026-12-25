@@ -15,6 +15,12 @@
 # The wheels job builds both distributions (the frontend and the seam
 # conformance suite's vllm-riva-frontend-dev, ING-CORE-036) and checks their
 # metadata and the suite's collection from a fresh environment.
+#
+# The rust job builds, lints and tests the Rust frontend under `rust/`: the
+# workspace (protocol bindings, the Riva surface, the Nemotron session) and
+# the `server` crate, which links vLLM's Rust frontend at the revision its
+# Cargo.toml pins. The two wire tests run against a checkout of that same
+# revision, so the Python engine decodes what the Rust session sends.
 name: CI
 
 on:
@@ -106,3 +112,88 @@ jobs:
         run: >-
           uv run --python 3.11 --no-project
           python scripts/check_dev_wheels.py dist
+
+  rust:
+    runs-on: ubuntu-latest
+    name: rust
+    env:
+      CARGO_TERM_COLOR: always
+      # The vLLM revision `rust/server/Cargo.toml` pins.
+      VLLM_REV: a061a0d88f158de74ad182a63d4bde48d7d00890
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build prerequisites
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config protobuf-compiler
+
+      # `rust/rust-toolchain.toml` names the toolchain; `server` is a
+      # workspace of its own and is given the same one.
+      - name: Install the Rust toolchain
+        run: |
+          rustup toolchain install 1.95 --profile minimal --component clippy --component rustfmt
+          rustup default 1.95
+
+      - name: Check that the CI pin is the server's pin
+        run: grep -q "rev = \"$VLLM_REV\"" rust/server/Cargo.toml
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+            rust/server/target
+          key: rust-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock', 'rust/server/Cargo.lock') }}
+          restore-keys: rust-${{ runner.os }}-
+
+      - name: Format
+        run: |
+          cargo fmt --manifest-path rust/Cargo.toml --all --check
+          cargo fmt --manifest-path rust/server/Cargo.toml --all --check
+
+      - name: Lint the workspace
+        working-directory: rust
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Test the workspace
+        working-directory: rust
+        run: cargo test --locked
+
+      - name: Lint the server
+        working-directory: rust/server
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Test the server
+        working-directory: rust/server
+        run: cargo test --locked
+
+      - name: Build the release binary and the examples
+        working-directory: rust/server
+        run: cargo build --locked --release --bin vllm-riva-rs --examples
+
+      # The wire tests: the Python engine at the pinned revision decodes a
+      # stream's requests.
+      - name: Check out vLLM core
+        uses: actions/checkout@v4
+        with:
+          repository: pdtgct/vllm
+          ref: ${{ env.VLLM_REV }}
+          path: vllm-core
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install vLLM core's CPU requirements
+        run: |
+          uv venv --python 3.12 wire-venv
+          uv pip install --python wire-venv \
+            -r vllm-core/requirements/cpu.txt \
+            --extra-index-url https://download.pytorch.org/whl/cpu \
+            --index-strategy unsafe-best-match
+
+      - name: Wire tests against the Python engine
+        working-directory: rust/server
+        env:
+          VLLM_PYTHON: ${{ github.workspace }}/wire-venv/bin/python
+          VLLM_SOURCE: ${{ github.workspace }}/vllm-core
+        run: cargo test --locked --test python_wire -- --ignored

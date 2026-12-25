@@ -1,0 +1,60 @@
+[workspace]
+members = ["frontend", "nemotron", "proto"]
+# `server` links vLLM's Rust frontend and is a workspace of its own, so the
+# crates here build without a vLLM checkout.
+exclude = ["server"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/pdtgct/vllm-riva-frontend"
+
+# Versions follow vLLM's `rust/Cargo.toml`, so the composed binary resolves one
+# copy of each crate.
+[workspace.dependencies]
+async-trait = "0.1.89"
+axum = "0.8.8"
+base64 = "0.22.1"
+flate2 = "1.1.5"
+bytes = "1.12.0"
+expect-test = "1.5.1"
+futures = "0.3.31"
+http-body-util = "0.1.3"
+prost = "0.14.3"
+prost-types = "0.14.3"
+protox = "0.9.1"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.145"
+thiserror = "2.0.16"
+tokio = { version = "1.47.1", features = [
+    "macros",
+    "net",
+    "rt-multi-thread",
+    "sync",
+    "time",
+] }
+# The version axum's WebSocket support uses, for its error type.
+tokio-tungstenite = "0.29.0"
+tokio-stream = { version = "0.1", features = ["net"] }
+tokio-util = { version = "0.7.18", features = ["rt"] }
+tonic = "0.14.6"
+tonic-health = "0.14.6"
+tonic-prost = "0.14.6"
+tonic-prost-build = "0.14.6"
+tonic-reflection = "0.14.6"
+tower = { version = "0.5.3", features = ["util"] }
+tracing = "0.1.44"
+unicode-properties = "0.1.4"
+uuid = { version = "1.22.0", features = ["v4"] }
+vllm-riva-frontend = { path = "frontend" }
+vllm-riva-nemotron = { path = "nemotron" }
+vllm-riva-proto = { path = "proto" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+lto = "thin"
+panic = "abort"
