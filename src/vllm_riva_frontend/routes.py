@@ -30,6 +30,8 @@ REALTIME_PATH = f"{PLUGIN_PREFIX}/realtime"
 FILE_ROUTE_PATH = f"{PLUGIN_PREFIX}/audio/transcriptions"
 #: Core's complete-file route, beside which the file route is added.
 CORE_FILE_ROUTE_PATH = "/v1/audio/transcriptions"
+#: Core's live route, registered only for a model with the ``realtime`` task.
+CORE_REALTIME_PATH = "/v1/realtime"
 
 HTTP = "http"
 WEBSOCKET = "websocket"
@@ -91,6 +93,14 @@ def serves(app: Any, method: str, path: str) -> bool:
 def core_serves_files(app: Any) -> bool:
     """Whether core's ``POST /v1/audio/transcriptions`` is registered."""
     return serves(app, "POST", CORE_FILE_ROUTE_PATH)
+
+
+def core_serves_streams(app: Any) -> bool:
+    """Whether core's WebSocket route ``/v1/realtime`` is registered."""
+    return any(
+        isinstance(route, WebSocketRoute) and route.path == CORE_REALTIME_PATH
+        for route in app.routes
+    )
 
 
 # @spec ING-EP-091

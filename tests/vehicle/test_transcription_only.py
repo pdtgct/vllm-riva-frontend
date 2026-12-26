@@ -17,6 +17,7 @@ import pytest
 from support.app import (
     PLUGIN_BASE,
     PLUGIN_PREFIX,
+    RouteAddingPlugin,
     all_routes,
     build_app,
     core_app,
@@ -91,6 +92,47 @@ async def test_an_inactive_frontend_drains_and_stops_at_once(
     await served.plugin.drain(served.state, 60.0)
     await served.stop()
     assert served.plugin.draining is False
+    assert served.plugin.torn_down is False  # ``stop`` had nothing to end
+
+
+# @spec ING-EP-118, ING-EP-091
+@pytest.mark.parametrize("path", ["", PLUGIN_BASE])
+async def test_a_mount_over_our_routes_does_not_stop_such_a_server(
+    clock, helpers, caplog, path
+) -> None:
+    """The collision is the frontend's concern only where it serves."""
+    earlier = RouteAddingPlugin("earlier", mounts=[path])
+    plugin = helpers.make_frontend(clock, factories={"nemotron": _declines})
+    engine = helpers.engine_with(tasks=FILES_ONLY)
+    app = build_app([earlier, plugin], supported_tasks=FILES_ONLY)
+    before = all_routes(app)
+    state = helpers.prepare_state(app, engine)
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        await helpers.run_init(app, engine, state)
+    assert plugin.active is False
+    assert len(_warnings(caplog)) == 1
+    assert all_routes(app) == before
+    assert ("mount", path) in [row[:2] for row in before]
+
+
+# @spec ING-EP-091, ING-EP-069
+async def test_a_collision_fails_a_server_whose_files_we_serve(
+    clock, helpers, fake_factory
+) -> None:
+    from vllm_riva_frontend.lifecycle import StartupError
+
+    earlier = RouteAddingPlugin("earlier", mounts=[PLUGIN_BASE])
+    plugin = helpers.make_frontend(
+        clock, factories={"nemotron": fake_factory.constructor}
+    )
+    engine = helpers.engine_with(tasks=FILES_ONLY)
+    app = build_app([earlier, plugin], supported_tasks=FILES_ONLY)
+    state = helpers.prepare_state(app, engine)
+    with pytest.raises(StartupError) as info:
+        await helpers.run_init(app, engine, state)
+    assert helpers.mentions(info.value.failures, PLUGIN_PREFIX, "collides")
+    assert fake_factory.names("factory").count("teardown_all") == 1
+    assert plugin.factory is None
 
 
 # @spec ING-EP-118
@@ -188,6 +230,6 @@ async def test_a_later_check_that_fails_settles_the_factory(
             start=False,
         )
     assert helpers.mentions(info.value.failures, "api_server_count")
-    assert "teardown_all" in fake_factory.names("factory")
+    assert fake_factory.names("factory").count("teardown_all") == 1
     assert plugin.factory is None
     assert plugin.servicer is None

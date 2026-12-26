@@ -706,6 +706,8 @@ class RivaFrontendPlugin:
         )
         self._app: Any = None
         self._routes: tuple[routes.FrontendRoute, ...] = ()
+        #: Route collisions that ``init_state`` reports (ING-EP-091).
+        self._collisions: list[str] = []
         self.auth = AuthState()
         self.state: Any = None
         self.engine_client: Any = None
@@ -816,8 +818,11 @@ class RivaFrontendPlugin:
         operational routes, the Realtime bootstrap and WebSocket routes and,
         only beside core's ``POST /v1/audio/transcriptions``, the file
         route. Each is checked against core's table first; a collision
-        fails startup. The middleware is added with ``app.add_middleware``,
-        so core's middleware, added after the plugin hooks, wraps it.
+        fails startup. On a server without core's ``/v1/realtime`` the
+        frontend may yet turn itself off, so there a collision adds no route
+        and ``init_state`` raises it once a factory serves the model. The
+        middleware is added with ``app.add_middleware``, so core's
+        middleware, added after the plugin hooks, wraps it.
         """
         from vllm_riva_frontend.files import file_route
         from vllm_riva_frontend.nim_ws import RealtimeRoute, bootstrap_endpoint
@@ -841,8 +846,10 @@ class RivaFrontendPlugin:
                 )
             )
         failures = routes.collisions(app, frontend)
-        if failures:
+        if failures and routes.core_serves_streams(app):
             raise StartupError(failures)
+        if failures:
+            self._collisions, frontend = failures, []
         routes.add_routes(app, frontend)
         app.add_middleware(PathScopedAuthMiddleware, auth=self.auth)
         self._routes = tuple(frontend)
@@ -870,7 +877,8 @@ class RivaFrontendPlugin:
         the session factory comes second, right after the configuration: when
         no factory serves the model, the frontend turns itself off, so a check
         that only the frontend needs cannot fail a server that has no use for
-        it. A factory it found is settled when a later step fails.
+        it. The route collisions that ``attach_router`` found come next. A
+        factory it found is settled when a later step fails.
         """
         import vllm.envs as envs
         from vllm.entrypoints.serve.middleware.authenticate import (
@@ -891,6 +899,8 @@ class RivaFrontendPlugin:
         self.streams_enabled = "realtime" in tasks
         inputs = (config, state, args, envs, AuthenticationMiddleware)
         if self.streams_enabled:
+            if self._collisions:
+                raise StartupError(self._collisions)
             await self._initialize(*inputs)
             return
         try:
@@ -899,6 +909,8 @@ class RivaFrontendPlugin:
             self._turn_off(error)
             return
         try:
+            if self._collisions:
+                raise StartupError(self._collisions)
             await self._initialize(*inputs)
         except BaseException as error:
             factory, self.factory, self.servicer = self.factory, None, None

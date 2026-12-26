@@ -211,8 +211,16 @@ A model with the `transcription` task and without the `realtime` task serves com
 `Recognize`, the frontend's file route and core's `POST /v1/audio/transcriptions`.
 `StreamingRecognize` answers `UNIMPLEMENTED`, and the Realtime WebSocket sends one `error` with
 `unsupported_capability` and closes with 1008. `GetRivaSpeechRecognitionConfig` lists `offline` entries
-only. Set `max_concurrent_files` to the number of files the engine can run at once; the default leaves
-room for streams that such a server does not have.
+only.
+
+The default `max_concurrent_files` leaves most of the engine to streams, which such a server does not
+have, so raise it. Three options go together: `max_concurrent_files` must be below `--max-num-seqs`,
+`max_file_owners` at least `max_concurrent_files`, and `load_shed_max_sessions`, 64 by default, above
+`max_file_owners`. With `--max-num-seqs 66`, for example:
+
+```json
+{"riva_frontend": {"max_concurrent_files": 64, "max_file_owners": 66, "load_shed_max_sessions": 67}}
+```
 
 If no installed model plugin serves the model (a Whisper server that names `riva_frontend` in
 `VLLM_PLUGINS`, for example), the frontend logs a warning and turns itself off, and the server starts

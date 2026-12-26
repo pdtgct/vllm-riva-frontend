@@ -7,8 +7,6 @@ Realtime WebSocket refuse at once, creating no owner and opening no session.
 
 from __future__ import annotations
 
-import contextlib
-
 import grpc
 import pytest
 from support.app import FILE_ROUTE, http_client
@@ -154,12 +152,14 @@ async def test_health_and_readiness_are_those_of_a_serving_plugin(
 
 
 # @spec ING-EP-117
-async def test_a_factory_that_serves_no_stream_is_never_opened(clock) -> None:
-    """The refusal is the frontend's: the factory's ``open`` is not asked."""
+async def test_a_refused_stream_asks_for_nothing(clock, monkeypatch) -> None:
+    """The frontend refuses by itself: no admission, no ``open``."""
+    asked: list[str] = []
 
     class FilesOnlyFactory(FakeSessionFactory):
         def open(self, *args, **kwargs):  # noqa: ANN002, ANN003, ANN202
-            raise AssertionError("open was called")
+            asked.append("open")
+            return super().open(*args, **kwargs)
 
     async with serving(
         clock=clock,
@@ -167,9 +167,20 @@ async def test_a_factory_that_serves_no_stream_is_never_opened(clock) -> None:
         tasks=FILES_ONLY,
         options=riva_options(),
     ) as served:
+        admit = served.plugin.ingress.try_admit
+
+        def try_admit(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+            asked.append("try_admit")
+            return admit(*args, **kwargs)
+
+        monkeypatch.setattr(served.plugin.ingress, "try_admit", try_admit)
         call = StreamingCall(
             served.servicer, served.clock, messages=[config_request()]
         )
-        with contextlib.suppress(AssertionError):
-            await call.wait()
+        await call.wait()
         assert call.status is grpc.StatusCode.UNIMPLEMENTED
+        client = RealtimeClient(served.app, served.clock)
+        assert await client.connect()
+        await client.outcome()
+        assert client.ws.close_code == 1008
+    assert asked == []
