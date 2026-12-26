@@ -458,5 +458,6 @@ module. Every spec ID cited in this repository resolves here or in the model plu
   `pdtgct/vllm-nemotron-asr-streaming-plugin` (`docs/high-level-design.md`, `docs/intent/session/`,
   `docs/intent/transcription/`).
 - Second model plugin: `pdtgct/vllm-parakeet-unified-plugin` (`docs/high-level-design.md`). Its session
-  factory subclasses the reference plugin's and declares no endpointing.
+  factory subclasses the reference plugin's and declares no endpointing. Its mode for complete files only
+  has a second factory, which refuses live streams.
 - Riva protocol and clients: `nvidia-riva/common`, `nvidia-riva/python-clients`.

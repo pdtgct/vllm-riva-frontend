@@ -189,10 +189,10 @@ The frontend's flags, shutdown settings and routes are the same. Three things ch
   v0.1.0rc3 ([below](#models-that-serve-complete-files-only)). With its default compiled
   encoder, the plugin refuses `--max-num-seqs` above 388 at the default geometry. One A40 kept up with 40 real-time
   streams over core's `/v1/realtime`
-  ([evidence](https://github.com/pdtgct/vllm-parakeet-unified-plugin/blob/v0.1.0rc3/docs/evidence.md#latency-and-capacity-on-an-a40));
-  capacity through this frontend has not been measured.
+  ([evidence](https://github.com/pdtgct/vllm-parakeet-unified-plugin/blob/v0.1.0rc2/docs/evidence.md#latency-and-capacity-on-an-a40));
+  the number of real-time streams through this frontend has not been measured.
 
-The model's behaviour also differs:
+The model's behaviour also differs. This list is for the live mode, which serves streams:
 
 - The server runs every stream at one geometry (left context, chunk and right context), which
   `default_geometry` in `--hf-overrides` sets. `num_lookahead_tokens` does not apply. The default
@@ -225,9 +225,11 @@ have, so raise it. Three options go together: `max_concurrent_files` must be bel
 {"riva_frontend": {"max_concurrent_files": 64, "max_file_owners": 66, "load_shed_max_sessions": 67}}
 ```
 
-The Parakeet Unified plugin has a mode that is such a model. Its
-[quick start, step 7](https://github.com/pdtgct/vllm-parakeet-unified-plugin/blob/v0.1.0rc3/docs/quickstart.md) starts
-it for complete files only, with these three options, and sends a file through each of the three routes.
+The Parakeet Unified plugin has a second mode that is such a model. Its
+[quick start, step 7](https://github.com/pdtgct/vllm-parakeet-unified-plugin/blob/main/docs/quickstart.md#7-transcribe-whole-files)
+starts that mode with these three options and sends a file through each of the three routes. The plugin's
+[evidence](https://github.com/pdtgct/vllm-parakeet-unified-plugin/blob/main/docs/evidence.md#the-whole-file-mode-on-an-a40)
+gives its speed, accuracy and memory on one A40.
 
 If no installed model plugin serves the model (a Whisper server that names `riva_frontend` in
 `VLLM_PLUGINS`, for example), the frontend logs a warning and turns itself off, and the server starts
@@ -269,8 +271,8 @@ unauthenticated.
   neither `--api-key` nor `VLLM_API_KEY` set.
 - Core's `POST /v1/audio/transcriptions` is outside the frontend's ingress cap, file gate and
   guard, so it is not to be exposed to untrusted clients; they reach complete files through the
-  frontend's file route or `Recognize`. The models of both model plugins refuse every file request
-  on core's route.
+  frontend's file route or `Recognize`. Nemotron streaming and Parakeet Unified's live mode refuse
+  every file request on core's route. Parakeet Unified's mode for complete files accepts them there.
 - The gRPC listener is outside `--api-key` and `VLLM_API_KEY`. It is not to be exposed to
   untrusted clients without an authenticating intermediary in front of it, or secured at the
   network layer.
