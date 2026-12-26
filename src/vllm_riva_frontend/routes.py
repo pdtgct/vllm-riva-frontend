@@ -149,6 +149,22 @@ def add_routes(app: Any, frontend: Iterable[FrontendRoute]) -> None:
             )
 
 
+# @spec ING-EP-118
+def remove_routes(app: Any, frontend: Iterable[FrontendRoute]) -> None:
+    """Take the frontend's own routes out of ``app``'s table again.
+
+    Every other route keeps its place; the paths then answer as paths that
+    no route serves (404).
+    """
+    ours = {id(route.endpoint) for route in frontend}
+    app.router.routes[:] = [
+        route
+        for route in app.router.routes
+        if id(getattr(route, "endpoint", None)) not in ours
+    ]
+    app.openapi_schema = None
+
+
 def _scope(route: FrontendRoute) -> dict[str, Any]:
     scope: dict[str, Any] = {
         "type": route.kind,

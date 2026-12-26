@@ -37,6 +37,15 @@ class StartupError(Exception):
         super().__init__("; ".join(self.failures))
 
 
+class NoSessionFactoryError(StartupError):
+    """No installed session factory serves the engine's model.
+
+    Raised only when every constructor declined and no option names one. A
+    server that serves live streams fails on it; on a server without the
+    ``realtime`` task the frontend turns itself off (ING-EP-118).
+    """
+
+
 class ConfigError(StartupError):
     """The configuration is invalid; ``failures`` names every option."""
 

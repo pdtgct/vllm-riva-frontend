@@ -11,7 +11,8 @@ it onto vLLM core as an endpoint plugin, so that one `vllm serve` process with t
 ## Approach
 
 1. **An RFC 2 endpoint plugin.** The frontend is one `EndpointPlugin` (`RivaFrontendPlugin`, name
-   `riva_frontend`) in the `vllm.endpoint_plugins` group, declaring `required_tasks = ("realtime",)`.
+   `riva_frontend`) in the `vllm.endpoint_plugins` group, declaring
+   `required_tasks = ("realtime", "transcription")`, so core loads it for a model that has either task.
    It serves its HTTP and WebSocket surfaces under its own prefix, `/plugins/riva/v1/`, and
    replaces, shadows or wraps none of core's routes. Core calls its lifecycle methods:
    `attach_router` (the namespaced routes and a path-scoped authentication middleware),
@@ -21,7 +22,8 @@ it onto vLLM core as an endpoint plugin, so that one `vllm serve` process with t
 2. **Streams through the model's session factory.** Live streams (Riva `StreamingRecognize`, the
    Riva Realtime WebSocket) run on a session factory that the model plugin publishes. The factory
    is discovered by entry point and used through a structural protocol: neither package imports
-   the other.
+   the other. A model without the `realtime` task serves no live stream; both surfaces then refuse
+   with `unsupported_capability`, and complete files are served.
 3. **Complete files through the session factory or core.** Riva `Recognize` and the frontend's
    `POST /plugins/riva/v1/audio/transcriptions` both run behind one frontend-owned in-flight file
    gate and request guard, on one complete-file path chosen at startup: the session factory's
@@ -51,7 +53,9 @@ it onto vLLM core as an endpoint plugin, so that one `vllm serve` process with t
 
 - A Speech NIM HTTP response shape for complete files: clients get core's OpenAI transcription
   response.
-- Serving models other than those whose plugin publishes a session factory.
+- Serving models other than those whose plugin publishes a session factory. On a server with the
+  `transcription` task alone, where no installed factory serves the model, the frontend turns itself
+  off with a warning and the server starts without it.
 - Changing vLLM core beyond RFC 1 and RFC 2.
 - Replacing, shadowing or guarding core's routes. Core's `/v1/realtime` and
   `POST /v1/audio/transcriptions` keep core's behaviour, outside the frontend's ingress cap, file
@@ -327,7 +331,7 @@ owners from the moment core sets it, before or without a `drain` call.
   frontend's file route only when core's `POST /v1/audio/transcriptions` is present (the frontend
   serves no translation route); without the task, `Recognize` answers `UNIMPLEMENTED`. Every model entry and response names the model vLLM serves
   (`--served-model-name`). `GetRivaSpeechRecognitionConfig` lists the model once per served locale with
-  `type=online` and, when complete files are served, again per locale with `type=offline`; each
+  `type=online` when live streams are served and, when complete files are served, again per locale with `type=offline`; each
   entry names its `language_code` and the encodings and rates it accepts. Unsupported request
   features are refused explicitly, never ignored.
 

@@ -205,6 +205,21 @@ The model's behaviour also differs:
   this model; gRPC `StreamingRecognize` has been checked on one A40
   ([evidence](https://github.com/pdtgct/vllm-parakeet-unified-plugin/blob/main/docs/evidence.md#the-installed-package-on-an-a40)).
 
+## Models that serve complete files only
+
+A model with the `transcription` task and without the `realtime` task serves complete files through
+`Recognize`, the frontend's file route and core's `POST /v1/audio/transcriptions`.
+`StreamingRecognize` answers `UNIMPLEMENTED`, and the Realtime WebSocket sends one `error` with
+`unsupported_capability` and closes with 1008. `GetRivaSpeechRecognitionConfig` lists `offline` entries
+only. Set `max_concurrent_files` to the number of files the engine can run at once; the default leaves
+room for streams that such a server does not have.
+
+If no installed model plugin serves the model (a Whisper server that names `riva_frontend` in
+`VLLM_PLUGINS`, for example), the frontend logs a warning and turns itself off, and the server starts
+without the Riva surfaces.
+
+Core skips frontend releases up to v0.5.0rc2 for such a model.
+
 ## Complete files
 
 Complete files need the model's `transcription` task; without it, `Recognize` answers

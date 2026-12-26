@@ -762,6 +762,7 @@ class RealtimeAdapter:
     # ------------------------------------------------------------- entry
 
     # @spec ING-NIMWS-028, ING-NIMWS-029, ING-ERR-015, ING-ERR-051
+    # @spec ING-NIMWS-033
     async def run(self) -> None:
         """Admit or refuse the connection, then serve it to its one end."""
         plugin = self._plugin
@@ -769,6 +770,11 @@ class RealtimeAdapter:
         if connect.get("type") != "websocket.connect":
             return
         ingress = getattr(plugin, "ingress", None)
+        if ingress is not None and not plugin.streams_enabled:
+            unserved = surfaces.no_streams()
+            _, close = _ending(plugin.catalog, unserved, None)
+            await self._refuse(unserved, close=close)
+            return
         admitted = (
             None
             if ingress is None
@@ -805,8 +811,13 @@ class RealtimeAdapter:
             surfaces.release_owner(registry, record, admitted)
 
     # @spec ING-NIMWS-028, ING-EP-095, ING-EP-110, ING-LIFE-061
-    async def _refuse(self, error: errors.FrontendError) -> None:
-        """Accept, send the one ``error``, close 1013: no owner, no read.
+    async def _refuse(
+        self, error: errors.FrontendError, *, close: int = 1013
+    ) -> None:
+        """Accept, send the one ``error``, close: no owner, no read.
+
+        The close code is 1013 (try again later) unless the refusal is one
+        that no later attempt changes.
 
         The three messages are one refusal send that creates no owner: one
         bound (``response_send_timeout``, clipped to ``D``), and once that
@@ -819,7 +830,7 @@ class RealtimeAdapter:
         messages: tuple[Message, ...] = (
             {"type": "websocket.accept"},
             {"type": "websocket.send", "text": event},
-            {"type": "websocket.close", "code": 1013},
+            {"type": "websocket.close", "code": close},
         )
 
         async def sequence() -> None:

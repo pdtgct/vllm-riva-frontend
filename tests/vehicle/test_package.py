@@ -169,9 +169,39 @@ def test_plugin_declares_name_and_required_tasks_only() -> None:
     from vllm_riva_frontend.lifecycle import RivaFrontendPlugin
 
     assert RivaFrontendPlugin.name == "riva_frontend"
-    assert RivaFrontendPlugin.required_tasks == ("realtime",)
+    assert RivaFrontendPlugin.required_tasks == ("realtime", "transcription")
     assert not hasattr(RivaFrontendPlugin, "owns_non_http_listener")
     assert not hasattr(RivaFrontendPlugin(), "owns_non_http_listener")
+
+
+# @spec ING-EP-062
+@pytest.mark.parametrize(
+    "tasks, loaded",
+    [
+        (("transcription", "realtime"), True),
+        (("realtime",), True),
+        (("transcription",), True),
+        (("generate",), False),
+        (("render",), False),
+    ],
+    ids=["both", "streams", "files", "text", "render"],
+)
+def test_core_loads_the_plugin_for_either_speech_task(
+    monkeypatch, tasks, loaded
+) -> None:
+    """Core's own gate (``load_endpoint_plugins``) decides, by the tasks."""
+    import vllm.plugins as core
+
+    from vllm_riva_frontend.lifecycle import RivaFrontendPlugin
+
+    monkeypatch.setenv("VLLM_PLUGINS", "riva_frontend")
+    monkeypatch.setattr(
+        core,
+        "load_plugins_by_group",
+        lambda group: {"riva_frontend": RivaFrontendPlugin},
+    )
+    names = [plugin.name for plugin in core.load_endpoint_plugins(tasks)]
+    assert names == (["riva_frontend"] if loaded else [])
 
 
 # @spec ING-EP-062

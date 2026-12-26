@@ -47,7 +47,7 @@ further send, including the close frame. The close codes are:
 | Close | Used for |
 | --- | --- |
 | 1000 | normal completion after the one `completed` event |
-| 1008 | protocol or format violation (`protocol_order`, `invalid_event`, `unsupported_format` after configuration, `invalid_audio`, `session_terminal`) |
+| 1008 | protocol or format violation (`protocol_order`, `invalid_event`, `unsupported_format` after configuration, `invalid_audio`, `session_terminal`); a live stream on a server that serves none (`unsupported_capability`) |
 | 1009 | oversized message or event (`request_too_large`) |
 | 1011 | internal or finalization failure, and timeouts (the phase table below says which event precedes it) |
 | 1001 | the server is draining and its shutdown finalization finalized the stream: sent after the final |
@@ -66,7 +66,9 @@ connection, so the client can retry with a corrected `transcription_session.upda
 Three refusals of a Realtime connection are distinct. An **admission refusal** (ingress cap,
 draining) happens before frontend admission, on a connection whose query the route serves: the
 adapter accepts it, sends `error` with `busy` or `service_unavailable`, and closes 1013, so a
-stock client can read the code and retry; it creates no owner. An **engine-capacity refusal** is
+stock client can read the code and retry; it creates no owner. On a server that serves no live stream
+(no `realtime` task) the same exchange carries `unsupported_capability` and closes 1008, since a
+retry cannot succeed. An **engine-capacity refusal** is
 discovered by `open`, after the owner has registered, accepted the WebSocket, sent
 `conversation.created` and received its configuration (session leaf): that existing owner ends
 without receiving a lease, with `busy`, `authority: provider`, and close 1013. A **query refusal**
@@ -148,6 +150,7 @@ selected cause and does not block a later deadline.
 | Phase and cause | Code | gRPC | Realtime event, close |
 | --- | --- | --- | --- |
 | refused before admission: ingress cap, draining | `busy`, `service_unavailable` | `RESOURCE_EXHAUSTED`, `UNAVAILABLE` | `error`, 1013 |
+| refused before admission: the server has no `realtime` task | `unsupported_capability` | `UNIMPLEMENTED` | `error`, 1008 |
 | refused by `open`: engine capacity (the owner ends without a lease) | `busy`, `authority: provider` | `RESOURCE_EXHAUSTED` | `error`, 1013 |
 | refused by `open`: reason `locale` | `unknown_locale` | `INVALID_ARGUMENT` | `error`, no close: the session stays unconfigured and the client may retry with a corrected update within the original `preconfiguration_timeout` |
 | refused by `open`: reason `engine_paused` or `retirement_failed` (the owner ends without a lease) | `service_unavailable` | `UNAVAILABLE` | `error`, 1013 |

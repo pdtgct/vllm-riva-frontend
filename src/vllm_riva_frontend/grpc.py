@@ -292,12 +292,13 @@ def _encoding_label(value: int) -> str:
 def config_response(plugin: Any) -> rasr.RivaSpeechRecognitionConfigResponse:
     """The static ``GetRivaSpeechRecognitionConfig`` description.
 
-    One entry per type and locale: ``online`` for every locale, then
-    ``offline`` for every locale while complete files are enabled. Each entry
+    One entry per type and locale: ``online`` for every locale while live
+    streams are served, then ``offline`` for every locale while complete
+    files are enabled. Each entry
     carries one ``language_code``, the shape the stock ``--list-models``
     scripts group by.
     """
-    types = ["online"]
+    types = ["online"] if plugin.streams_enabled else []
     if plugin.files_enabled:
         types.append("offline")
     locales = sorted(plugin.factory.locales)
@@ -955,7 +956,7 @@ class RivaServicer(rasr_grpc.RivaSpeechRecognitionServicer):  # type: ignore[mis
         except _Abandoned:
             raise asyncio.CancelledError from None
 
-    # @spec ING-EP-095, ING-ADM-018, ING-LIFE-063
+    # @spec ING-EP-095, ING-ADM-018, ING-LIFE-063, ING-GRPC-035
     async def _streaming(
         self,
         request_iterator: AsyncIterator[rasr.StreamingRecognizeRequest],
@@ -966,6 +967,13 @@ class RivaServicer(rasr_grpc.RivaSpeechRecognitionServicer):  # type: ignore[mis
         rpc_deadline = _rpc_deadline(clock, context)
         if context.cancelled():
             return
+        if not plugin.streams_enabled:
+            await _abort(
+                plugin,
+                context,
+                surfaces.no_streams(),
+                rpc_deadline=rpc_deadline,
+            )
         admitted = plugin.ingress.try_admit(admission.OwnerKind.stream)
         if admitted is None:
             # A refusal that creates no owner: its handler awaits the status

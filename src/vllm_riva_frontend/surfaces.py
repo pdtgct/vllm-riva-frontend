@@ -50,6 +50,15 @@ def locale_error(
     return None
 
 
+# @spec ING-EP-117
+def no_streams() -> errors.FrontendError:
+    """The refusal of a live stream where only complete files are served."""
+    return errors.FrontendError(
+        "unsupported_capability",
+        "live streams are not served by this deployment",
+    )
+
+
 def owner_error(owner: Any) -> errors.FrontendError:
     """The owner's selected cause as the error a surface projects."""
     cause = owner.cause
