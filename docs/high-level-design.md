@@ -357,7 +357,8 @@ owners from the moment core sets it, before or without a `drain` call.
   before ING-FILE-056 is accepted. A model plugin that requires `num_lookahead_tokens` fails
   startup under the reference command; a factory whose `open` requires another argument raises on
   every `open`, so the server starts and each stream ends with `internal`.
-- **Plugins.** `VLLM_PLUGINS=riva_frontend,nemotron_asr_streaming` (core loads no endpoint plugin
+- **Plugins.** `VLLM_PLUGINS=riva_frontend,nemotron_asr_streaming` for the reference model plugin,
+  and `riva_frontend,parakeet_unified` for the Parakeet Unified plugin (core loads no endpoint plugin
   when the variable is unset), one API server process (the frontend's `init_state` refuses to
   start when the server runs more than one API server process, since every process would bind the
   gRPC port; a count core leaves unset in single-process mode is one), with the model plugin's
@@ -449,6 +450,9 @@ module. Every spec ID cited in this repository resolves here or in the model plu
   `StreamAdmissionError` (`vllm/v1/engine/exceptions.py`) for a refused admission. A core with
   stream deadlines (the stream admission of vllm-project/vllm#67375) is outside the support
   boundary.
-- Model plugin: `pdtgct/vllm-nemotron-asr-streaming-plugin` (`docs/high-level-design.md`,
-  `docs/intent/session/`, `docs/intent/transcription/`).
+- Reference model plugin, which "the model plugin" names in this document:
+  `pdtgct/vllm-nemotron-asr-streaming-plugin` (`docs/high-level-design.md`, `docs/intent/session/`,
+  `docs/intent/transcription/`).
+- Second model plugin: `pdtgct/vllm-parakeet-unified-plugin` (`docs/high-level-design.md`). Its session
+  factory subclasses the reference plugin's and declares no endpointing.
 - Riva protocol and clients: `nvidia-riva/common`, `nvidia-riva/python-clients`.

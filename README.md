@@ -33,12 +33,12 @@ network layer.
   `#67294`, when present) and the core the model plugin needs: RFC 1's persistent state, D4
   input-driven streams and `token_values` (`vllm-project/vllm#74077`), as on `pdtgct/vllm`
   `stage2-d4-token-values-20261214` at `fab1cba836` (`vllm/v1/engine/async_llm.py`,
-  `StreamAdmissionError` in `vllm/v1/engine/exceptions.py`), the release core of model plugin
-  v0.2.0rc2. A core with stream deadlines (the stream admission of `#67375`) is outside the
+  `StreamAdmissionError` in `vllm/v1/engine/exceptions.py`), the release core of both model
+  plugins below. A core with stream deadlines (the stream admission of `#67375`) is outside the
   support boundary. The package declares no dependency on vLLM: the host environment supplies it,
   and startup checks the capabilities it needs.
 - A model plugin that publishes a session factory in the `vllm_riva_frontend.session_factories`
-  entry-point group, such as `pdtgct/vllm-nemotron-asr-streaming-plugin`.
+  entry-point group. Two exist ([Model plugins](#model-plugins)).
 - A Python version vLLM supports (below).
 
 The seam conformance suite checks the session-factory obligations of the session design: a
@@ -71,6 +71,16 @@ dependencies.
 The GitHub release notes for the tag give the full pinned recipe: the vLLM build and the model
 plugin version it was tested with.
 
+## Model plugins
+
+| Model plugin | Model | Entry point for `VLLM_PLUGINS` | How it streams |
+| --- | --- | --- | --- |
+| [`vllm-nemotron-asr-streaming-plugin`](https://github.com/pdtgct/vllm-nemotron-asr-streaming-plugin) ([quick start](https://github.com/pdtgct/vllm-nemotron-asr-streaming-plugin/blob/main/docs/quickstart.md)) | [`nvidia/nemotron-3.5-asr-streaming-0.6b`](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b) | `nemotron_asr_streaming` | Cache-aware: it keeps encoder caches and decoder state between chunks. It serves endpointing. |
+| [`vllm-parakeet-unified-plugin`](https://github.com/pdtgct/vllm-parakeet-unified-plugin) ([quick start](https://github.com/pdtgct/vllm-parakeet-unified-plugin/blob/main/docs/quickstart.md)) | [`nvidia/parakeet-unified-en-0.6b`](https://huggingface.co/nvidia/parakeet-unified-en-0.6b), English | `parakeet_unified` | Buffered: it keeps a window of recent audio and decoder state, and runs the encoder over the window for each chunk. It serves no endpointing, so a stream has one final, when it ends. |
+
+One server process serves one model. The Parakeet Unified plugin installs the Nemotron plugin as a
+dependency and does not need `nemotron_asr_streaming` in `VLLM_PLUGINS`.
+
 ## Supported Python versions
 
 The plugin is imported into vLLM's interpreter, so it declares vLLM's range. A version is
@@ -90,8 +100,8 @@ verified.
 
 Install the frontend and the model plugin into the vLLM environment, allowlist both and pass the
 frontend's options through `--additional-config` under the key `riva_frontend`. The deployment
-guide, [`docs/deployment.md`](docs/deployment.md), has the full command, the settings it depends
-on and their reasons.
+guide, [`docs/deployment.md`](docs/deployment.md), has the full command for the Nemotron plugin, the
+changes for the Parakeet Unified plugin, the settings the command depends on and their reasons.
 
 Clients select the served model by its primary identity: the first name `--served-model-name`
 gives (or the model path when it is unset). Riva gRPC and the Realtime WebSocket accept only that
@@ -114,13 +124,13 @@ finals. A stream of N audio messages therefore carries N + 1 responses, which NV
 streaming client needs to report latency.
 
 Streams carry one final per utterance when the model plugin's session factory serves endpointing:
-`endpointing_config.stop_history` sets the end-of-utterance window, rounded half-up to 80 ms
-frames and refused from 5160 ms (0 means the server default); the other endpointing fields are
-accepted and ignored. `runtime_config` `{"force_eou": "true"}` on an audio message or Realtime
-`append` closes the utterance at once, `{"force_eou": "false"}` forces nothing, and
+`endpointing_config.stop_history` sets the end-of-utterance window, rounded half-up to 80 ms frames
+and refused from 5160 ms (0 means the server default); the other endpointing fields are accepted
+and ignored. `runtime_config` `{"force_eou": "true"}` on an audio message or Realtime `append`
+closes the utterance at once, `{"force_eou": "false"}` forces nothing, and
 `enable_word_time_offsets` adds word times and confidences to each final. A factory that does not
-serve an option refuses it, naming the field. Every stream ends with one terminal final, empty when
-no text remains.
+serve an option refuses it, naming the field, except `force_eou`, which is then ignored. Every
+stream ends with one terminal final, empty when no text remains.
 
 On the Realtime WebSocket, transcription starts at the first `input_audio_buffer.commit`: audio
 appended before it is held, at most `realtime_precommit_max_samples`, and a session that ends

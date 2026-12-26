@@ -13,6 +13,9 @@ unchanged and remains the reference.
 | `nemotron` (`vllm-riva-nemotron`) | Nemotron ASR streaming session logic with no I/O: the audio packer, frame arithmetic, endpointing options, label vocabulary, segmenter, and the checkpoint card. `tests/parity.rs` holds it to the Python session code on 200 recorded streams. |
 | `server` (`vllm-riva-server`, binary `vllm-riva-rs`) | The composition: `vllm-rs` with one frontend extension that serves the Riva surface from Nemotron sessions on the server's engine. |
 
+The Rust server serves the Nemotron model only. The Parakeet Unified plugin
+works with the Python frontend and has no adapter here.
+
 `proto`, `frontend` and `nemotron` form one workspace and build on their own.
 `server` links vLLM's Rust frontend and is a workspace of its own.
 
