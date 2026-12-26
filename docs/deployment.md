@@ -184,8 +184,12 @@ The frontend's flags, shutdown settings and routes are the same. Three things ch
 - The model plugin's flags are those of the plugin's
   [quick start](https://github.com/pdtgct/vllm-parakeet-unified-plugin/blob/main/docs/quickstart.md), which gives
   the conversion and the full command with this frontend. Use its `--max-num-seqs` and
-  `--max-model-len`, not the values above. With its default compiled encoder,
-  plugin release v0.1.0rc1 does not start with `--max-num-seqs` 64 or 128, so keep it at 4 or below.
+  `--max-model-len`, not the values above. Use plugin release v0.1.0rc2 or later: v0.1.0rc1 does not
+  start after a server with a lower `--max-num-seqs` on the same machine. With its default compiled
+  encoder, the plugin refuses `--max-num-seqs` above 388 at the default geometry. One A40 kept up with
+  40 real-time streams over core's `/v1/realtime`
+  ([evidence](https://github.com/pdtgct/vllm-parakeet-unified-plugin/blob/main/docs/evidence.md#latency-and-capacity-on-an-a40));
+  capacity through this frontend has not been measured.
 
 The model's behaviour also differs:
 
