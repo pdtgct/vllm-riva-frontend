@@ -1,9 +1,11 @@
 # Deployment
 
-This guide serves the Riva frontend and the streaming model plugin from one `vllm serve` process.
-The frontend is a vLLM endpoint plugin (`riva_frontend`); the model plugin
-(`pdtgct/vllm-nemotron-asr-streaming-plugin`, entry point `nemotron_asr_streaming`) publishes the
-session factory the frontend's streams run on. Both are installed into the environment of a vLLM
+This guide serves the Riva frontend and a streaming model plugin from one `vllm serve` process.
+The frontend is a vLLM endpoint plugin (`riva_frontend`); the model plugin publishes the session
+factory the frontend's streams run on. The commands and values below are for the Nemotron plugin
+(`pdtgct/vllm-nemotron-asr-streaming-plugin`, entry point `nemotron_asr_streaming`);
+[Parakeet Unified](#parakeet-unified) gives what differs for the Parakeet Unified plugin
+(`pdtgct/vllm-parakeet-unified-plugin`, entry point `parakeet_unified`). Both are installed into the environment of a vLLM
 build that carries RFC 2 (endpoint plugins); the frontend needs nothing else of core. The model
 plugin's own requirements of vLLM are in its documentation.
 
@@ -127,7 +129,10 @@ parallel sizes of 1, and slot count and active limit are read per engine.
 
 ## Model plugin settings
 
-The model plugin's flags in the command above are the serve command of its README at v0.2.0rc2:
+This section describes the Nemotron plugin, except for its last part,
+[Parakeet Unified](#parakeet-unified).
+
+The model plugin's flags in the command above are the serve command of its README at v0.2.0rc4:
 `--dtype float32`, its config format and tokenizer mode, `--max-num-seqs 64` and
 `--max-model-len 77000`. That release runs on the model plugin's release core (README,
 Requirements).
@@ -168,6 +173,32 @@ Requirements).
   76,114 at `r = 6`, 75,578 at `r = 13`, 78,773 at `r = 1` and 82,513 at `r = 0`, so a deployment
   that set the override for `r = 1` or `r = 0` needed `--max-model-len` at least that count.
 
+### Parakeet Unified
+
+The frontend's flags, shutdown settings and routes are the same. Three things change in the command:
+
+- `VLLM_PLUGINS=riva_frontend,parakeet_unified`. The list does not need `nemotron_asr_streaming`.
+- The model argument is a local directory, which the plugin's converter writes from NVIDIA's `.nemo`
+  archive.
+- The model plugin's flags are those of the plugin's
+  [quick start](https://github.com/pdtgct/vllm-parakeet-unified-plugin/blob/main/docs/quickstart.md), which gives
+  the conversion and the full command with this frontend. Use its `--max-num-seqs` and
+  `--max-model-len`, not the values above: plugin release v0.1.0rc1 starts only with
+  `--max-num-seqs` 4 or below.
+
+The model's behaviour also differs:
+
+- The server runs every stream at one geometry (left context, chunk and right context), which
+  `default_geometry` in `--hf-overrides` sets. `num_lookahead_tokens` does not apply. The default
+  decodes 560 ms of audio at a time and looks 560 ms ahead.
+- The factory serves no endpointing. The frontend refuses an `endpointing_config.stop_history` above
+  zero and a forced end of utterance, and each stream has one final, when it ends.
+- The only locale is `en-US`.
+- The factory declares `supports_transcribe_file`, so complete files run on it, and the model refuses
+  core's transcription route. No GPU test has covered complete files or the Realtime WebSocket with
+  this model; gRPC `StreamingRecognize` has been checked on one A40
+  ([evidence](https://github.com/pdtgct/vllm-parakeet-unified-plugin/blob/main/docs/evidence.md#the-installed-package-on-an-a40)).
+
 ## Complete files
 
 Complete files need the model's `transcription` task; without it, `Recognize` answers
@@ -202,8 +233,8 @@ unauthenticated.
   neither `--api-key` nor `VLLM_API_KEY` set.
 - Core's `POST /v1/audio/transcriptions` is outside the frontend's ingress cap, file gate and
   guard, so it is not to be exposed to untrusted clients; they reach complete files through the
-  frontend's file route or `Recognize`. This model plugin's model refuses every file request on
-  core's route, on every core.
+  frontend's file route or `Recognize`. The models of both model plugins refuse every file request
+  on core's route.
 - The gRPC listener is outside `--api-key` and `VLLM_API_KEY`. It is not to be exposed to
   untrusted clients without an authenticating intermediary in front of it, or secured at the
   network layer.
