@@ -217,7 +217,8 @@ served-model identity once for each pair of type and locale, because the stock R
 single `parameters["language_code"]` each entry carries:
 
 - for each locale in the factory's `locales`, in code-point order, an entry with
-  `parameters["type"] = "online"`, always;
+  `parameters["type"] = "online"`, when the streams-enabled flag is true (the server has the
+  `realtime` task);
 - then, for each locale in the same order, an entry with `parameters["type"] = "offline"`, when the
   shared files-enabled flag is true (the transcription task is present and the tiny-deployment
   exception has not disabled files);
@@ -293,6 +294,12 @@ the adapter accepts the WebSocket, sends one `error` carrying the catalog code (
 `conversation.created`, creates no owner or lease, and reads no client event. This refusal is
 distinct from the query refusal above: the connection is accepted so that the client receives the
 catalog code, while a refused query never opens a session dialect (errors leaf).
+
+On a server without the `realtime` task the adapter refuses every such connection in the same way,
+before the ingress cap, with `unsupported_capability` and close 1008: the code is final, while 1013
+tells a client to try again. `StreamingRecognize` answers the same code as `UNIMPLEMENTED`, as
+`Recognize` does where complete files are not served. The bootstrap `POST` keeps returning the
+session defaults; it opens no stream.
 
 ### Events
 

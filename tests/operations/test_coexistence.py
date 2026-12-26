@@ -31,6 +31,7 @@ from support.app import (
 TASK_SETS = [
     ("transcription", "realtime"),
     ("realtime",),
+    ("transcription",),
     ("generate", "transcription", "realtime"),
 ]
 #: Core's routes the plugin must leave authoritative (ING-SHIM-020).

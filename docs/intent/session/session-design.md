@@ -51,7 +51,8 @@ the group with `(engine_client, engine_client.model_config)`, unchanged.
 - Exactly one constructor must return a factory, unless `additional_config.riva_frontend.session_factory`
   names an entry point, in which case only that constructor's result is used and an absent or
   declining named factory fails startup. Zero or several accepting factories without a selection
-  fail startup, listing the entry-point names.
+  fail startup, listing the entry-point names, with one exception: on a server without the
+  `realtime` task, where no factory accepts, the frontend turns itself off (vehicle leaf).
 - Constructors start no task or session; a factory is inert until its first `open`. Every factory
   a constructor returned belongs to the vehicle, which settles a discarded one when it discards it
   and every constructed one when startup fails (vehicle leaf, startup checks).

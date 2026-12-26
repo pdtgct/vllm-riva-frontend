@@ -48,6 +48,7 @@ SERVED = "nvidia/nemotron-asr-streaming-test"
 TASK_SETS = [
     ("transcription", "realtime"),
     ("realtime",),
+    ("transcription",),
     ("generate", "transcription", "realtime"),
 ]
 

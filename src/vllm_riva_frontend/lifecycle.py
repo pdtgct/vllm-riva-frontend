@@ -44,6 +44,7 @@ from vllm_riva_frontend.config import (
     ConfigError,
     DeploymentProvenance,
     FrontendConfig,
+    NoSessionFactoryError,
     StartupError,
     build_deployment_provenance,
     derive_file_caps,
@@ -675,10 +676,10 @@ class RivaFrontendPlugin:
     """The Riva frontend as one vLLM endpoint plugin.
 
     Public attributes after ``init_state``: ``config``, ``served_model``,
-    ``capacity``, ``files_enabled``, ``factory``,
-    ``registry``, ``ingress``, ``file_gate``, ``catalog``, ``servicer``,
-    ``provenance`` (settable: every surface reads this one object),
-    ``transcription`` (core's service or ``None``), ``state`` and
+    ``capacity``, ``active``, ``streams_enabled``, ``files_enabled``,
+    ``factory``, ``registry``, ``ingress``, ``file_gate``, ``catalog``,
+    ``servicer``, ``provenance`` (settable: every surface reads this one
+    object), ``transcription`` (core's service or ``None``), ``state`` and
     ``engine_client``. After ``start``: ``server``, ``health``,
     ``fault_collector`` and ``listener_monitor``. Throughout: ``clock``,
     ``auth``, ``draining``, ``drain_deadline`` (``D``, only while a ``drain``
@@ -687,7 +688,7 @@ class RivaFrontendPlugin:
     """
 
     name = "riva_frontend"
-    required_tasks: tuple[str, ...] = ("realtime",)
+    required_tasks: tuple[str, ...] = ("realtime", "transcription")
 
     # @spec ING-EP-062
     def __init__(
@@ -705,12 +706,19 @@ class RivaFrontendPlugin:
         )
         self._app: Any = None
         self._routes: tuple[routes.FrontendRoute, ...] = ()
+        #: Route collisions that ``init_state`` reports (ING-EP-091).
+        self._collisions: list[str] = []
         self.auth = AuthState()
         self.state: Any = None
         self.engine_client: Any = None
         self.config: FrontendConfig | None = None
         self.served_model: str | None = None
         self.capacity: Capacity | None = None
+        # False once ``init_state`` found no work for the frontend on this
+        # server (ING-EP-118): it then has no route, listener or task.
+        self.active = True
+        # Whether the server's tasks include ``realtime`` (ING-EP-117).
+        self.streams_enabled = False
         self.files_enabled = False
         self.file_path: str | None = None
         self.transcription: Any = None
@@ -810,8 +818,11 @@ class RivaFrontendPlugin:
         operational routes, the Realtime bootstrap and WebSocket routes and,
         only beside core's ``POST /v1/audio/transcriptions``, the file
         route. Each is checked against core's table first; a collision
-        fails startup. The middleware is added with ``app.add_middleware``,
-        so core's middleware, added after the plugin hooks, wraps it.
+        fails startup. On a server without core's ``/v1/realtime`` the
+        frontend may yet turn itself off, so there a collision adds no route
+        and ``init_state`` raises it once a factory serves the model. The
+        middleware is added with ``app.add_middleware``, so core's
+        middleware, added after the plugin hooks, wraps it.
         """
         from vllm_riva_frontend.files import file_route
         from vllm_riva_frontend.nim_ws import RealtimeRoute, bootstrap_endpoint
@@ -835,8 +846,10 @@ class RivaFrontendPlugin:
                 )
             )
         failures = routes.collisions(app, frontend)
-        if failures:
+        if failures and routes.core_serves_streams(app):
             raise StartupError(failures)
+        if failures:
+            self._collisions, frontend = failures, []
         routes.add_routes(app, frontend)
         app.add_middleware(PathScopedAuthMiddleware, auth=self.auth)
         self._routes = tuple(frontend)
@@ -846,6 +859,7 @@ class RivaFrontendPlugin:
 
     # @spec ING-EP-068, ING-EP-107, ING-EP-069, ING-EP-025, ING-EP-021
     # @spec ING-EP-027, ING-ADM-014, ING-VEH-026, ING-EP-097, ING-EP-116
+    # @spec ING-EP-117, ING-EP-118
     async def init_state(
         self, engine_client: Any, state: Any, args: Any
     ) -> None:
@@ -858,6 +872,13 @@ class RivaFrontendPlugin:
         that failed within it. Every factory a constructor returns is settled
         when discovery discards it or when ``init_state`` fails. No listener is
         bound and no task outlives this call.
+
+        A server without the ``realtime`` task serves no live stream. There
+        the session factory comes second, right after the configuration: when
+        no factory serves the model, the frontend turns itself off, so a check
+        that only the frontend needs cannot fail a server that has no use for
+        it. The route collisions that ``attach_router`` found come next. A
+        factory it found is settled when a later step fails.
         """
         import vllm.envs as envs
         from vllm.entrypoints.serve.middleware.authenticate import (
@@ -874,6 +895,62 @@ class RivaFrontendPlugin:
             additional = {}
 
         config = parse_config(additional)
+        tasks = await engine_client.get_supported_tasks()
+        self.streams_enabled = "realtime" in tasks
+        inputs = (config, state, args, envs, AuthenticationMiddleware)
+        if self.streams_enabled:
+            if self._collisions:
+                raise StartupError(self._collisions)
+            await self._initialize(*inputs)
+            return
+        try:
+            await self._discover_factory(engine_client, config)
+        except NoSessionFactoryError as error:
+            self._turn_off(error)
+            return
+        try:
+            if self._collisions:
+                raise StartupError(self._collisions)
+            await self._initialize(*inputs)
+        except BaseException as error:
+            factory, self.factory, self.servicer = self.factory, None, None
+            await self._settle_failed([factory], error)
+            raise
+
+    # @spec ING-EP-118
+    def _turn_off(self, reason: NoSessionFactoryError) -> None:
+        """Leave the server as it is without the frontend, and say why.
+
+        The routes go, core's readiness is not held down and the other
+        lifecycle methods do nothing. No request can arrive before this:
+        core starts to accept only after every plugin's ``start``.
+        """
+        self.active = False
+        if self._app is not None:
+            routes.remove_routes(self._app, self._routes)
+        self._routes = ()
+        self.auth.resolve(None)
+        logger.warning(
+            "%s is off on this server, which serves complete files only: %s",
+            PLUGIN_KEY,
+            reason,
+        )
+
+    async def _initialize(
+        self,
+        config: FrontendConfig,
+        state: Any,
+        args: Any,
+        envs: Any,
+        middleware: type,
+    ) -> None:
+        """Run the steps of ``init_state`` that follow the configuration.
+
+        ``envs`` is core's environment module and ``middleware`` core's
+        ``AuthenticationMiddleware``, which ``init_state`` imports.
+        """
+        engine_client = self.engine_client
+        vllm_config = engine_client.vllm_config
         self.served_model = _served_identity(state)
 
         self.capacity = _engine_capacity(vllm_config)
@@ -896,20 +973,21 @@ class RivaFrontendPlugin:
             raise StartupError(servers)
 
         tokens = self._decide_authentication(
-            args, envs.VLLM_API_KEY, AuthenticationMiddleware
+            args, envs.VLLM_API_KEY, middleware
         )
 
         self._build(config)
         self.auth.resolve(
             None
             if tokens is None
-            else AuthenticationMiddleware(_unreachable_app, tokens=tokens)
+            else middleware(_unreachable_app, tokens=tokens)
         )
         shadowed = routes.shadowed(self._app, self._routes)
         if shadowed:
             raise StartupError(shadowed)
 
-        await self._discover_factory(engine_client, config)
+        if self.factory is None:
+            await self._discover_factory(engine_client, config)
         self._select_file_path(service)
 
         # Core's launcher reads --shutdown-timeout from vllm_config and
@@ -1182,6 +1260,8 @@ class RivaFrontendPlugin:
         when core's ``state.draining`` is already set then. A failure or a
         cancellation rolls back what exists and re-raises.
         """
+        if not self.active:
+            return
         if self.servicer is None or self.config is None:
             raise StartupError([f"{PLUGIN_KEY}: start before init_state"])
         from vllm_riva_frontend.grpc import build_server
@@ -1282,8 +1362,12 @@ class RivaFrontendPlugin:
     def ready(self, state: Any) -> bool:
         """Whether the listener serves, nothing drains and no fault is recorded.
 
-        Reads attributes only, core's ``state.draining`` among them.
+        Reads attributes only, core's ``state.draining`` among them. A
+        frontend that turned itself off has nothing to get ready, and core's
+        ``/ready`` must not wait for it (ING-EP-118).
         """
+        if not self.active:
+            return True
         return (
             self._serving
             and not self.draining
@@ -1355,6 +1439,8 @@ class RivaFrontendPlugin:
         is not the one raised is logged.
         """
         del state
+        if not self.active:
+            return
         clock = self.clock
         now = clock.monotonic()
         graceful = timeout > engine_reserve(timeout)
@@ -1754,6 +1840,8 @@ class RivaFrontendPlugin:
         afterwards.
         """
         del state
+        if not self.active:
+            return
         self.torn_down = True
         self._serving = False
         registry = self.registry

@@ -52,7 +52,7 @@ The class declares:
 | Attribute | Value | Reason |
 | --- | --- | --- |
 | `name` | `riva_frontend` | log name; `VLLM_PLUGINS` allowlists the entry-point name |
-| `required_tasks` | `("realtime",)` | the streaming surfaces need the model's `realtime` task; the CPU-only render server has no engine and does not load the plugin |
+| `required_tasks` | `("realtime", "transcription")` | core loads the plugin when the model has either task: the streaming surfaces need `realtime`, complete files need `transcription`; the CPU-only render server has no engine and does not load the plugin |
 
 The gRPC listener needs exactly one API server process, since every process would bind its port;
 `init_state` enforces that (startup checks below).
@@ -263,6 +263,23 @@ middleware's registration, and the 401 body).
    constructed so far (Factory settlement) before the error propagates, so a failed `init_state`
    leaves no engine-facing task.
 
+**A server without the `realtime` task.** `init_state` reads the server's tasks from
+`engine_client.get_supported_tasks()` after the configuration step. Without `realtime`, one
+streams-enabled flag is false: `StreamingRecognize` and the Realtime WebSocket refuse with
+`unsupported_capability` as their first step (streaming leaf), no `online` entry is listed, and the
+rest of the plugin, its health and its readiness are as on any server. On such a server the session
+factory is discovered second, right after the configuration, and settled if a later step fails.
+
+If every constructor declines the model there, and `session_factory` names none, the frontend turns
+itself off. It logs one warning with the entry-point names, removes its routes from the app, starts
+no listener, and its other lifecycle methods do nothing; `ready` is true, so core's `/ready` does not
+wait for it. The server then starts as it does when the frontend is not loaded, which is what
+happened to such a model (Whisper, for example) before the plugin declared the `transcription` task.
+Discovery comes before the other checks so that a setting that only the frontend refuses, such as
+several API server processes, cannot stop a server the frontend has no part in. An invalid `riva_frontend`
+configuration, a constructor that raises and a named factory that declines still fail startup: each
+is a statement about this frontend, not about the model.
+
 `init_state` binds no listener and starts no task that outlives it (a lifecycle helper task it
 starts to settle factories after a failure is awaited, through cancellation, before it raises),
 and the factory constructor starts no task or
@@ -453,7 +470,8 @@ core's `stop` call on this plugin, so `stop` is correct for a plugin that starte
 `ready(state)` reads attributes only and is true while the listener is serving, the plugin is not
 draining (neither `state.draining` nor the plugin's own drain flag is set) or torn down, and no
 cleanup fault is recorded. Core's `/ready` aggregates it with engine health and `state.draining`
-and is the process's readiness for orchestrators; core's `/health` reports engine health only and
+and is the process's readiness for orchestrators (a frontend that turned itself off answers true, so
+that it holds nothing down); core's `/health` reports engine health only and
 does not read it. The operational readiness route reports it alone (operations leaf).
 
 ## Shutdown
@@ -912,8 +930,9 @@ The guide also sets:
 | Decision | Chosen | Alternatives Considered | Rationale |
 | --- | --- | --- | --- |
 | Vehicle | RFC 2 endpoint plugin, one class | A fork-only application plugin; patches to core | The lifecycle (`start`, `drain`, `stop`, `request_shutdown`) is what a long-lived listener needs and has an upstream path; patching core would merge Riva-shaped code into vLLM |
-| vLLM version gate in packaging | None; `init_state` checks capabilities (session factory constructor raising on a missing engine call, the `realtime` task) | A lower bound on `vllm`; a version check at startup | No release carries RFC 1 and RFC 2 yet, so a bound would name a version that does not exist; a capability failure names the missing call, which is what the operator needs. A version gate is deferred until releases carry both |
+| vLLM version gate in packaging | None; `init_state` checks capabilities (session factory constructor raising on a missing engine call, and the `realtime` and `transcription` tasks, which decide the surfaces it serves) | A lower bound on `vllm`; a version check at startup | No release carries RFC 1 and RFC 2 yet, so a bound would name a version that does not exist; a capability failure names the missing call, which is what the operator needs. A version gate is deferred until releases carry both |
 | Stream time bounds against core | Compare none of the four stream time bounds with an engine stream deadline; read no engine stream setting; keep every other startup check against core settings | Read `scheduler_config.stream_admission_timeouts` with fixed defaults when absent; read it only when present | The target core has no stream deadlines and no such field. With fixed defaults, deadlines that no engine enforces would cap the frontend's bounds. Reading the field only when present adds a startup check whose only use is a core outside the support boundary (HLD Constraints). Deferred 6 states the trigger for a comparison |
+| Transcription-only model with no factory | The frontend turns itself off with one warning; the server starts | Fail startup naming the entry points; serve complete files on core's service without a factory | The operator's server worked before the plugin declared the `transcription` task, and the frontend adds nothing it needs. Failing would turn an upgrade of the frontend into an outage of a server it does not serve. The surfaces need a factory's locales and defaults, so serving without one is a separate design |
 | `stream_admission` in `--additional-config` | Ignore it, like any other key outside `riva_frontend` | Fail startup naming `--stream-admission-timeouts` | The key changes nothing in core or in the frontend; a refusal would name a flag the target core does not have |
 | CPU test build | Every CPU test on RFC 2 without RFC 1 | Every CPU test on the RFC 1 + RFC 2 build | The frontend needs nothing from RFC 1 beyond what the factory provides, so an RFC 2-only build tests the plugin against the lifecycle it targets |
 | Stream deadlines | The frontend's bounds are the only deadlines on a stream; `expired` is an engine end that has no deadline | Bounds checked below engine deadlines; engine deadlines as the only idle mechanism | Core ends no idle stream by time, so a stream with no frontend bound would hold a state slot until its owner ends it; a frontend timeout names its cause and releases its own resources |
@@ -929,7 +948,7 @@ The guide also sets:
 | WebSocket authentication refusal | Refused before accept; core's 401 where the ASGI denial-response extension exists, otherwise a close before accept (HTTP 403) | 401 unconditionally; accept, then close with a code | A denial body needs the extension, which not every ASGI server offers; a close before accept fails closed on every server; accepting would expose the WebSocket to an unauthenticated client |
 | One API server process | `init_state` refuses a count above 1, `None` counting as one | A declaration on the plugin class that core enforces; per-process gRPC ports | Core's endpoint-plugin protocol has no such declaration; every process would bind the same gRPC port; per-process ports would need a client-visible port scheme |
 | Route table after attach | `init_state` verifies core's final table still routes the frontend's paths to its handlers | Rely on plugin order | Core attaches in entry-point discovery order and `VLLM_PLUGINS` only filters membership, so a later plugin can override the frontend and no list order prevents it |
-| Route collisions | Raise in `attach_router` for any route of the frontend (all are new) that an existing HTTP route, WebSocket route or mount would serve | Last registration wins (core's behaviour); check HTTP routes only | Core overrides silently; two plugins serving one path is a deployment error that should stop the server; a WebSocket route or mount earlier in the table wins over a later route, so checking HTTP routes alone misses it |
+| Route collisions | Raise in `attach_router` for any route of the frontend (all are new) that an existing HTTP route, WebSocket route or mount would serve (in `init_state` on a server without `/v1/realtime`, once a factory serves the model: ING-EP-118) | Last registration wins (core's behaviour); check HTTP routes only | Core overrides silently; two plugins serving one path is a deployment error that should stop the server; a WebSocket route or mount earlier in the table wins over a later route, so checking HTTP routes alone misses it |
 | Core's route table | CPU tests verify that core's table with the plugin is core's table without it plus exactly the frontend's namespaced routes | Check only that the frontend's routes are present | The namespace exists so that core's surfaces do not depend on which plugins load; only a comparison against core's own table shows that no core route changed |
 | Configuration channel | `--additional-config` key `riva_frontend`, strict validator, errors listed together | A separate flag; a file path option | One flag surface already exists and core's own settings use it; strictness names the failing option. Core hashes `additional_config` into the compile cache key, which costs nothing under eager execution |
 | Plugin shutdown budget | No separate plugin shutdown budget; `drain` uses the time core passes it | A `plugin_shutdown_grace` option as the drain budget | Core passes `drain` the time left to its drain deadline, which `--shutdown-timeout` and `--endpoint-plugin-drain-timeout` set; two budgets would disagree |

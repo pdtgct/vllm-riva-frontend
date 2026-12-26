@@ -30,6 +30,8 @@ REALTIME_PATH = f"{PLUGIN_PREFIX}/realtime"
 FILE_ROUTE_PATH = f"{PLUGIN_PREFIX}/audio/transcriptions"
 #: Core's complete-file route, beside which the file route is added.
 CORE_FILE_ROUTE_PATH = "/v1/audio/transcriptions"
+#: Core's live route, registered only for a model with the ``realtime`` task.
+CORE_REALTIME_PATH = "/v1/realtime"
 
 HTTP = "http"
 WEBSOCKET = "websocket"
@@ -93,6 +95,14 @@ def core_serves_files(app: Any) -> bool:
     return serves(app, "POST", CORE_FILE_ROUTE_PATH)
 
 
+def core_serves_streams(app: Any) -> bool:
+    """Whether core's WebSocket route ``/v1/realtime`` is registered."""
+    return any(
+        isinstance(route, WebSocketRoute) and route.path == CORE_REALTIME_PATH
+        for route in app.routes
+    )
+
+
 # @spec ING-EP-091
 def collisions(app: Any, frontend: Iterable[FrontendRoute]) -> list[str]:
     """Every frontend route an existing route of ``app`` collides with.
@@ -147,6 +157,22 @@ def add_routes(app: Any, frontend: Iterable[FrontendRoute]) -> None:
                 methods=[route.method],
                 response_model=None,
             )
+
+
+# @spec ING-EP-118
+def remove_routes(app: Any, frontend: Iterable[FrontendRoute]) -> None:
+    """Take the frontend's own routes out of ``app``'s table again.
+
+    Every other route keeps its place; the paths then answer as paths that
+    no route serves (404).
+    """
+    ours = {id(route.endpoint) for route in frontend}
+    app.router.routes[:] = [
+        route
+        for route in app.router.routes
+        if id(getattr(route, "endpoint", None)) not in ours
+    ]
+    app.openapi_schema = None
 
 
 def _scope(route: FrontendRoute) -> dict[str, Any]:

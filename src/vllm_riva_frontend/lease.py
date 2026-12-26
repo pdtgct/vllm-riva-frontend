@@ -263,6 +263,12 @@ def _startup_error(failures: list[str]) -> Exception:
     return StartupError(failures)
 
 
+def _no_factory_error(failure: str) -> Exception:
+    from .config import NoSessionFactoryError
+
+    return NoSessionFactoryError([failure])
+
+
 # @spec ING-CORE-012, ING-CORE-017, ING-CORE-014
 def discover_session_factory(
     engine_client: Any,
@@ -279,9 +285,10 @@ def discover_session_factory(
     raise fails startup with its message. ``None`` means it does not serve
     the model. Exactly one must accept, unless ``selected`` names an entry
     point, whose result alone is then used. Every failure is a
-    ``StartupError`` naming the entry points; a factory built and then not
-    used is handed to ``discard``, which the plugin uses to settle it
-    (ING-EP-069).
+    ``StartupError`` naming the entry points (``NoSessionFactoryError`` when
+    every constructor declined and ``selected`` is unset); a factory built
+    and then not used is handed to ``discard``, which the plugin uses to
+    settle it (ING-EP-069).
     """
     points = list(entry_points(group=SESSION_FACTORIES_GROUP))
     names = ", ".join(point.name for point in points) or "none"
@@ -328,7 +335,7 @@ def discover_session_factory(
                 f"(entry points: {names})"
             )
         elif not accepted:
-            problem = (
+            raise _no_factory_error(
                 f"no session factory in {SESSION_FACTORIES_GROUP} serves "
                 f"this model (entry points: {names})"
             )
