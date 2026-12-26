@@ -1,13 +1,14 @@
 # Deployment
 
-This guide serves the Riva frontend and a streaming model plugin from one `vllm serve` process.
-The frontend is a vLLM endpoint plugin (`riva_frontend`); the model plugin publishes the session
+This guide serves the Riva frontend and a streaming model plugin from one `vllm serve` process. The
+frontend is a vLLM endpoint plugin (`riva_frontend`); the model plugin publishes the session
 factory the frontend's streams run on. The commands and values below are for the Nemotron plugin
-(`pdtgct/vllm-nemotron-asr-streaming-plugin`, entry point `nemotron_asr_streaming`);
-[Parakeet Unified](#parakeet-unified) gives what differs for the Parakeet Unified plugin
-(`pdtgct/vllm-parakeet-unified-plugin`, entry point `parakeet_unified`). Both are installed into the environment of a vLLM
-build that carries RFC 2 (endpoint plugins); the frontend needs nothing else of core. The model
-plugin's own requirements of vLLM are in its documentation.
+(`pdtgct/vllm-nemotron-asr-streaming-plugin`, entry point `nemotron_asr_streaming`); [Parakeet
+Unified](#parakeet-unified) gives what differs for the Parakeet Unified plugin
+(`pdtgct/vllm-parakeet-unified-plugin`, entry point `parakeet_unified`). The frontend and the model
+plugin are installed into the environment of a vLLM build that carries RFC 2 (endpoint plugins);
+the frontend needs nothing else of core. The model plugin's own requirements of vLLM are in its
+documentation.
 
 ## Serve
 
@@ -183,8 +184,8 @@ The frontend's flags, shutdown settings and routes are the same. Three things ch
 - The model plugin's flags are those of the plugin's
   [quick start](https://github.com/pdtgct/vllm-parakeet-unified-plugin/blob/main/docs/quickstart.md), which gives
   the conversion and the full command with this frontend. Use its `--max-num-seqs` and
-  `--max-model-len`, not the values above: plugin release v0.1.0rc1 starts only with
-  `--max-num-seqs` 4 or below.
+  `--max-model-len`, not the values above. With its default compiled encoder,
+  plugin release v0.1.0rc1 does not start with `--max-num-seqs` 64 or 128, so keep it at 4 or below.
 
 The model's behaviour also differs:
 
@@ -192,7 +193,8 @@ The model's behaviour also differs:
   `default_geometry` in `--hf-overrides` sets. `num_lookahead_tokens` does not apply. The default
   decodes 560 ms of audio at a time and looks 560 ms ahead.
 - The factory serves no endpointing. The frontend refuses an `endpointing_config.stop_history` above
-  zero and a forced end of utterance, and each stream has one final, when it ends.
+  zero, and accepts `runtime_config` `force_eou` but ignores it. Each stream has one final, when it
+  ends.
 - The only locale is `en-US`.
 - The factory declares `supports_transcribe_file`, so complete files run on it, and the model refuses
   core's transcription route. No GPU test has covered complete files or the Realtime WebSocket with
