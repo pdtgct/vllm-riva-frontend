@@ -1,22 +1,22 @@
-"""The child process that reads an untrusted upload with FFmpeg.
+"""The reader of untrusted uploads: a file's duration, and its decode.
 
-``long_files`` runs this file as a script, never as a module of the package:
-it imports only the standard library, numpy and PyAV, so the child loads
-neither vLLM nor torch. The one argument is a JSON object:
+``exceeds`` tells from the packets whether an upload is above a duration. The
+server calls it on a thread, as core opens the same bytes in the same process
+whenever libsndfile cannot read them.
+
+``long_files`` runs this file as a script to decode a file to disk. The script
+imports only the standard library, numpy and PyAV, so that the child process
+loads neither vLLM nor torch. The one argument is a JSON object:
 
 * ``path``: the server's ``sys.path``, since the interpreter starts isolated;
 * ``parent``: the server's process ID;
-* ``source``: a descriptor of the encoded file, or ``null`` when the upload
-  arrives on standard input, ``size`` bytes of it;
-* ``pcm``: a descriptor to write 16 kHz mono float32 samples to, or ``null``
-  to add up the packets' durations without decoding.
+* ``source``: a descriptor of the encoded file;
+* ``pcm``: a descriptor to write 16 kHz mono float32 samples to.
 
 It answers on standard output, one line a message:
 
 * ``n <bytes>``: it wants to write that many bytes, and waits for one byte
-  on standard input before it does;
-* ``p <seconds>``: the audio's duration, or ``p`` alone when the packets
-  cannot tell;
+  on standard input before it does; what it asked for before is written;
 * ``d <samples>``: the decoded file is complete;
 * ``e <kind>``: it failed: ``invalid`` (the audio cannot be read) or
   ``full`` (the disk took no more).
@@ -28,12 +28,13 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import io
 import json
 import os
 import signal
 import sys
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Any
 
 RATE = 16_000
@@ -41,6 +42,13 @@ RATE = 16_000
 BLOCK = 262_144
 #: How far the packets' sum and the last packet's end may differ, in seconds.
 PACKET_TOLERANCE = 1.0
+#: The shortest packet of a codec in use, in seconds: Opus's.
+SHORTEST_PACKET = 0.0025
+#: The address space the decode may add to what the imports hold. A file of
+#: ten hours needs some tens of MiB: its container's index, one frame and one
+#: block. The rest is for an unusual file; a hostile one ends the decode here
+#: before it takes the server's memory.
+MEMORY = 1 << 30
 #: Containers of recorded audio. Formats that name other files or addresses
 #: (playlists, ``concat``) are not among them, and no protocol is, so an
 #: upload opens nothing but itself.
@@ -80,6 +88,24 @@ def close_all_but(keep: set[int | None]) -> None:
                 os.close(int(name))
 
 
+def limit_memory() -> None:
+    """Bound this process's address space; only Linux enforces it.
+
+    What the imports hold comes first, whatever their thread pools reserve
+    on a machine with many cores, so that ``MEMORY`` is the decode's own.
+    """
+    if sys.platform == "linux":
+        import resource
+
+        with open("/proc/self/statm", "rb") as file:
+            held = int(file.read().split()[0]) * resource.getpagesize()
+        _, hard = resource.getrlimit(resource.RLIMIT_AS)
+        limit = held + MEMORY
+        if hard != resource.RLIM_INFINITY:
+            limit = min(limit, hard)
+        resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
+
+
 def say(message: str) -> None:
     """Send the server one line."""
     os.write(1, f"{message}\n".encode())
@@ -107,33 +133,56 @@ class Grants:
         self._granted.acquire()
 
 
-def read_input(size: int) -> bytes:
-    """``size`` bytes of standard input; its early end ends the process."""
-    parts: list[bytes] = []
-    while size:
-        part = os.read(0, min(size, 1 << 20))
-        if not part:
-            os._exit(1)
-        parts.append(part)
-        size -= len(part)
-    return b"".join(parts)
+def open_audio(file: Any) -> Any:
+    """Open ``file`` with FFmpeg, which opens nothing else.
+
+    Raises:
+        InvalidAudio: It has no audio stream.
+        av.error.FFmpegError: FFmpeg cannot read it.
+    """
+    import av
+
+    container = av.open(file, mode="r", options=OPTIONS)
+    if not container.streams.audio:
+        container.close()
+        raise InvalidAudio("no audio stream")
+    return container
 
 
-def packet_seconds(container: Any) -> float | None:
-    """The sum of the packets' durations, or ``None`` when it cannot be told."""
-    stream = container.streams.audio[0]
-    total = end = 0
-    for packet in container.demux(stream):
-        if packet.size == 0:  # the flush packet after the last one
-            continue
-        if not packet.duration or packet.duration < 0:
-            return None
-        total += packet.duration
-        if packet.pts is not None:
-            end = max(end, packet.pts + packet.duration)
-    seconds = float(total * stream.time_base)
-    apart = abs(seconds - float(end * stream.time_base))
-    return seconds if apart <= PACKET_TOLERANCE else None
+def exceeds(
+    audio: bytes, limit: float, stopped: Callable[[], bool]
+) -> bool | None:
+    """Whether the packets of ``audio`` last longer than ``limit`` seconds.
+
+    ``None`` when they cannot tell: a packet has no duration, the packets lie
+    apart, or there are more than a file within the limit can have. It stops
+    at the first packet above the limit, and when ``stopped`` says so.
+    """
+    with open_audio(io.BytesIO(audio)) as container:
+        stream = container.streams.audio[0]
+        base = stream.time_base
+        total = 0
+        first = end = None
+        for count, packet in enumerate(container.demux(stream)):
+            if packet.size == 0:  # the flush packet after the last one
+                continue
+            if (
+                not packet.duration
+                or packet.duration < 0
+                or count > limit / SHORTEST_PACKET
+                or stopped()
+            ):
+                return None
+            total += packet.duration
+            if total * base > limit:
+                return True
+            if packet.pts is not None:
+                first = packet.pts if first is None else first
+                end = max(end or first, packet.pts + packet.duration)
+        # Some containers do not start at zero.
+        lasts = 0 if first is None or end is None else end - first
+        apart = abs(total - lasts) * base
+        return False if apart <= PACKET_TOLERANCE else None
 
 
 def samples_of(container: Any) -> Iterator[Any]:
@@ -160,11 +209,16 @@ def samples_of(container: Any) -> Iterator[Any]:
             if rate == RATE:
                 yield mono
                 continue
-            native = av.AudioFrame.from_ndarray(mono[None], "fltp", "mono")
-            native.sample_rate = rate
-            for piece in to_rate.resample(native):
-                given += piece.samples
-                yield piece.to_ndarray()[0]
+            # One frame at 1 Hz would become gigabytes: about a block a time.
+            step = max(1, BLOCK * rate // RATE)
+            for start in range(0, len(mono), step):
+                native = av.AudioFrame.from_ndarray(
+                    mono[None, start : start + step], "fltp", "mono"
+                )
+                native.sample_rate = rate
+                for piece in to_rate.resample(native):
+                    given += piece.samples
+                    yield piece.to_ndarray()[0]
     if container.format.name == "flac" and taken < (stream.duration or 0):
         # FFmpeg may skip damaged FLAC frames, which core's decoder refuses.
         raise InvalidAudio("frames are missing")
@@ -188,7 +242,7 @@ def write_samples(container: Any, pcm: int, grants: Grants) -> int:
         if not np.isfinite(block).all():
             raise InvalidAudio("a sample is not finite")
         grants.ask(block.nbytes)
-        view = memoryview(block).cast("B")
+        view = memoryview(block.tobytes())
         while view:
             view = view[os.write(pcm, view) :]
         pieces.clear()
@@ -206,32 +260,22 @@ def write_samples(container: Any, pcm: int, grants: Grants) -> int:
 
 
 def main(arguments: dict[str, Any]) -> None:
-    """Read the upload and answer; see the module's description."""
+    """Decode the upload and answer; see the module's description."""
     die_with(arguments["parent"])
     source, pcm = arguments["source"], arguments["pcm"]
     close_all_but({source, pcm})
     sys.path[:] = arguments["path"]
-    import io
-
     import av
+    import numpy  # noqa: F401  (loaded before the memory is bounded)
 
-    file: Any
-    if source is None:
-        file = io.BytesIO(read_input(arguments["size"]))
-    else:
-        file = os.fdopen(source, "rb")
-        file.seek(0)
     grants = Grants()
+    limit_memory()
     try:
-        with av.open(file, mode="r", options=OPTIONS) as container:
-            if not container.streams.audio:
-                raise InvalidAudio("no audio stream")
-            if pcm is None:
-                seconds = packet_seconds(container)
-                say("p" if seconds is None else f"p {seconds}")
-            else:
+        with os.fdopen(source, "rb") as file:
+            file.seek(0)
+            with open_audio(file) as container:
                 say(f"d {write_samples(container, pcm, grants)}")
-    except (av.error.FFmpegError, InvalidAudio, ValueError):
+    except (av.error.FFmpegError, InvalidAudio, ValueError, MemoryError):
         say("e invalid")
     except OSError as error:
         full = error.errno in (errno.ENOSPC, errno.EDQUOT, errno.EFBIG)

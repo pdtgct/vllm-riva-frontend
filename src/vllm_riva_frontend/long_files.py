@@ -7,8 +7,8 @@ process decodes it once into 16 kHz mono float32, and the factory gets a
 read-only memory map of the result. This module holds what that needs:
 
 * ``open_long_files``: the startup checks of the directory;
-* ``LongFiles``: the server's places and disk budget, and the test of a
-  file's duration from its packets;
+* ``LongFiles``: the server's places and disk budget, the test of a file's
+  duration from its packets, and the decoder's process;
 * ``LongFile``: what one request holds of them, each freed exactly once.
 
 Both files of a request are unlinked as soon as they are open, so their space
@@ -21,7 +21,6 @@ import asyncio
 import ctypes
 import errno
 import importlib.util
-import io
 import json
 import logging
 import os
@@ -29,7 +28,6 @@ import sys
 import tempfile
 import threading
 import traceback
-import wave
 import weakref
 from collections.abc import Awaitable, Callable, Coroutine, Iterator
 from contextlib import contextmanager, suppress
@@ -49,13 +47,9 @@ RATE = long_file_decoder.RATE
 _SAMPLE_BYTES = 4
 #: ``f_type`` of the file systems that keep files in memory: tmpfs, ramfs.
 _IN_MEMORY = frozenset({0x01021994, 0x858458F6})
-#: An upload with fewer bytes for each second of the duration limit is an
-#: ordinary file: 4 kb/s, below what speech is encoded at in practice. A long
-#: file below it goes to core, which refuses it as before.
-_LEAST_BYTES_A_SECOND = 500
 #: Seconds the packet pass may take in all. It reads at most core's upload
-#: limit from memory, a fraction of a second of work, and every ordinary
-#: compressed file waits for it.
+#: limit from memory, some tens of milliseconds of work, and every ordinary
+#: file waits for it.
 _PACKET_PASS_SECONDS = 10.0
 _NO_SPACE = frozenset({errno.ENOSPC, errno.EDQUOT, errno.EFBIG})
 
@@ -77,8 +71,14 @@ class _NoSpace(Exception):
 
 
 def _busy(detail: str) -> FrontendError:
-    _LOG.warning("%s: a long file was refused: %s", PLUGIN_KEY, detail)
+    _LOG.warning("%s: no room for a long file: %s", PLUGIN_KEY, detail)
     return FrontendError("busy", detail, authority="load_shed")
+
+
+def _retrieve(work: asyncio.Future[Any]) -> None:
+    """Take the outcome of work nobody waits for, so no log line reports it."""
+    if not work.cancelled():
+        work.exception()
 
 
 async def _to_end(work: Awaitable[T]) -> T:
@@ -224,74 +224,72 @@ class LongFiles:
             config.long_file_min_free_bytes
             or disk.f_blocks * disk.f_frsize // 10
         )
-        #: Long files that hold a place, and the bytes they have reserved.
+        #: Long files that hold a place, the bytes they have reserved, and
+        #: those of them that no write has yet taken from the free space.
         self.active = 0
         self.used_bytes = 0
+        self.unwritten_bytes = 0
         self._lock = threading.Lock()
 
-    def charge(self, count: int) -> None:
-        """Add ``count`` bytes, or less than none, to what is reserved."""
+    def charge(self, *, used: int = 0, unwritten: int = 0) -> None:
+        """Change what is reserved, and what of it is not yet written."""
         with self._lock:
-            self.used_bytes += count
+            self.used_bytes += used
+            self.unwritten_bytes += unwritten
 
     # @spec ING-FILE-100
     async def exceeds_duration(self, audio: bytes) -> bool | None:
         """Whether an upload held in memory lasts longer than core allows.
 
         ``None`` when only a decode can tell. The packets are read, not
-        decoded, in the decoder's child process. Two kinds of file need no
-        process: one too small to be long at any realistic bit rate, and a
-        PCM WAV, whose size bounds its duration whatever its header claims.
-
-        A pass that fails leaves the file to core, which decides on it as
-        before: long files must not cost an ordinary file its transcript.
+        decoded, on a thread of this process, as core's own decoder opens
+        the same bytes. A pass that fails leaves the file to core, which
+        decides on it as before: long files must not cost an ordinary file
+        its transcript.
         """
-        limit = self.duration_limit
-        if len(audio) < limit * _LEAST_BYTES_A_SECOND:
-            return False
-        with suppress(wave.Error, EOFError):
-            with wave.open(io.BytesIO(audio[:4096])) as header:
-                rate = header.getframerate()
-                frame = header.getnchannels() * header.getsampwidth()
-            if len(audio) <= limit * rate * frame:
-                return False
-        work = asyncio.ensure_future(self.run_decoder(data=audio))
+        stopped = threading.Event()
+        work = asyncio.get_running_loop().run_in_executor(
+            None,
+            long_file_decoder.exceeds,
+            audio,
+            self.duration_limit,
+            stopped.is_set,
+        )
         timer = self.clock.timer(self.clock.monotonic() + _PACKET_PASS_SECONDS)
         try:
             await asyncio.wait(
                 {work, timer}, return_when=asyncio.FIRST_COMPLETED
             )
             if not work.done():
-                raise DecoderStalled
-            answer = work.result()
-            return float(answer) > limit if answer else None
+                raise TimeoutError
+            return work.result()
         except Exception as error:
-            if getattr(error, "code", None) != "invalid_audio":
-                _LOG.warning(
-                    "%s: a file's duration was not read (%s); the file goes "
-                    "to the ordinary path",
-                    PLUGIN_KEY,
-                    type(error).__name__,
-                )
+            _LOG.warning(
+                "%s: a file's duration was not read (%s); core decides on it",
+                PLUGIN_KEY,
+                type(error).__name__,
+            )
             return False
         finally:
             timer.cancel()
+            # The thread ends at its next packet; nobody waits for it.
+            stopped.set()
+            work.add_done_callback(_retrieve)
             work.cancel()
-            await _to_end(asyncio.wait({work}))  # the child has ended too
 
     # @spec ING-FILE-102
     async def run_decoder(
         self,
         *,
-        data: bytes = b"",
-        source: int | None = None,
-        pcm: int | None = None,
-        grant: Callable[[int], Awaitable[None]] | None = None,
-    ) -> str:
-        """Run ``long_file_decoder`` in a child process; return its answer.
+        source: int,
+        pcm: int,
+        grant: Callable[[int], Awaitable[None]],
+    ) -> int:
+        """Decode ``source`` to ``pcm`` in a child process; return the samples.
 
         The child gets the two descriptors and no other of the server's.
-        However this call ends, the child has ended too.
+        ``grant`` allows each write or raises. However this call ends, the
+        child has ended too.
 
         Raises:
             FrontendError: ``invalid_audio``; ``busy`` when the disk is full;
@@ -302,7 +300,6 @@ class LongFiles:
             "path": sys.path,
             "parent": os.getpid(),
             "source": source,
-            "size": len(data),
             "pcm": pcm,
         }
         starting = asyncio.ensure_future(
@@ -317,40 +314,30 @@ class LongFiles:
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
-                pass_fds=[fd for fd in (source, pcm) if fd is not None],
+                pass_fds=(source, pcm),
             )
         )
         try:
             process = await asyncio.shield(starting)
-            return await self._converse(process, data, grant)
+            return await self._converse(process, grant)
         finally:
             await _to_end(_end_process(starting))
 
     async def _converse(
         self,
         process: asyncio.subprocess.Process,
-        data: bytes,
-        grant: Callable[[int], Awaitable[None]] | None,
-    ) -> str:
+        grant: Callable[[int], Awaitable[None]],
+    ) -> int:
         assert process.stdin is not None and process.stdout is not None
-
-        async def feed() -> None:
-            assert process.stdin is not None
-            # A child that ended says so on its output.
-            with suppress(ConnectionError):
-                for start in range(0, len(data), 1 << 20):
-                    process.stdin.write(data[start : start + (1 << 20)])
-                    await process.stdin.drain()
-
-        await self._within(feed())
         while True:
             line = await self._within(process.stdout.readline())
             kind, _, value = line.decode("ascii", "replace").partition(" ")
-            if kind == "n" and grant is not None and value.strip().isdigit():
-                await grant(int(value))
+            count = int(value) if value.strip().isdigit() else None
+            if kind == "n" and count is not None:
+                await grant(count)
                 process.stdin.write(b".")
-            elif kind.strip() in ("p", "d"):
-                return value.strip()
+            elif kind == "d" and count is not None:
+                return count
             elif line == b"e invalid\n":
                 raise FrontendError(
                     "invalid_audio",
@@ -410,6 +397,7 @@ class _DiskFile:
         self._files = files
         self.descriptor: int | None = None
         self.size = 0
+        self._unwritten = 0
 
     def open(self) -> None:
         """Create the file, readable by its owner only, and unlink it."""
@@ -420,17 +408,27 @@ class _DiskFile:
 
     async def reserve(self, count: int) -> None:
         """Take ``count`` bytes of the budget, then look at the free space."""
-        self._files.charge(count)
+        self.written()
+        self._files.charge(used=count, unwritten=count)
         self.size += count
-        await self._try(self._check_free, count)
+        self._unwritten = count
+        await self._try(self._check_free)
 
     async def append(self, data: bytes) -> None:
         """Write ``data``, already reserved, at the end of the file."""
         await self._try(self._write, data)
+        self.written()
 
-    async def _try(self, function: Callable[[Any], None], argument: Any) -> Any:
+    def written(self) -> None:
+        """The free space now shows every byte reserved here."""
+        self._files.charge(unwritten=-self._unwritten)
+        self._unwritten = 0
+
+    async def _try(
+        self, function: Callable[..., None], *arguments: Any
+    ) -> None:
         try:
-            await _in_thread(function, argument)
+            await _in_thread(function, *arguments)
         except _NoSpace:
             raise _busy(
                 "the disk has less free space than long_file_min_free_bytes"
@@ -440,10 +438,12 @@ class _DiskFile:
                 raise
             raise _busy("the disk of the long files is full") from None
 
-    def _check_free(self, count: int) -> None:
+    def _check_free(self) -> None:
         assert self.descriptor is not None
         disk = os.fstatvfs(self.descriptor)
-        if disk.f_bavail * disk.f_frsize - count < self._files.min_free:
+        # What other files may still write is as good as gone.
+        free = disk.f_bavail * disk.f_frsize - self._files.unwritten_bytes
+        if free < self._files.min_free:
             raise _NoSpace
 
     def _write(self, data: bytes) -> None:
@@ -458,13 +458,14 @@ class _DiskFile:
         The last close of an unlinked file frees its blocks, which takes a
         while for a large one, so a thread does it.
         """
+        self.written()
         descriptor, self.descriptor = self.descriptor, None
         if descriptor is not None:
             threading.Thread(target=self._free, args=(descriptor,)).start()
 
     def _free(self, descriptor: int) -> None:
         os.close(descriptor)
-        self._files.charge(-self.size)
+        self._files.charge(used=-self.size)
         self.size = 0
 
 
@@ -568,12 +569,12 @@ class LongFile:
 
         with self._work():
             await _in_thread(self._pcm.open)
-            pcm = self._pcm.descriptor
-            assert pcm is not None
-            answer = await self._files.run_decoder(
-                source=self._encoded.descriptor, pcm=pcm, grant=grant
+            source, pcm = self._encoded.descriptor, self._pcm.descriptor
+            assert source is not None and pcm is not None
+            self.length = await self._files.run_decoder(
+                source=source, pcm=pcm, grant=grant
             )
-            self.length = int(answer)
+            self._pcm.written()
             size = self.length * _SAMPLE_BYTES
             # A map past the end of its file would end the server.
             if not size == self._pcm.size == os.fstat(pcm).st_size:
@@ -589,7 +590,10 @@ class LongFile:
         with os.fdopen(self._pcm.descriptor, "rb", closefd=False) as file:
             samples = np.memmap(file, np.float32, "r", shape=(self.length,))
         self._mapped = True
-        weakref.finalize(samples.base, self._pcm.close).atexit = False
+        gone = weakref.finalize(samples.base, self._pcm.close)
+        # At the interpreter's exit the kernel closes the file. (``setattr``:
+        # the type stubs do not let ``atexit`` be assigned.)
+        setattr(gone, "atexit", False)  # noqa: B010
         return samples
 
     def call_ended(self, call: asyncio.Future[Any]) -> None:

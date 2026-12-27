@@ -37,6 +37,7 @@ from .helpers import start_drain, start_stop
 from .test_session_path import FileFactory, _call, transcript
 
 av = pytest.importorskip("av")
+soundfile = pytest.importorskip("soundfile")
 
 UPLOAD_LIMIT = 1 * MiB
 SECONDS = 4
@@ -57,8 +58,12 @@ def encoded(
     *,
     rate: int = 48_000,
     gap: float = 0.0,
+    start: float = 0.0,
 ) -> bytes:
-    """A tone in ``container``; ``gap`` seconds are missing in its middle."""
+    """A tone in ``container``; ``gap`` seconds are missing in its middle.
+
+    Its first packet is at ``start`` seconds.
+    """
     out = io.BytesIO()
     with av.open(out, "w", format=container) as sink:
         stream = sink.add_stream(codec, rate=rate, layout="mono")
@@ -68,10 +73,9 @@ def encoded(
         frame.pts, frame.time_base = 0, Fraction(1, rate)
         packets = [p for p in stream.encode(frame) + stream.encode(None) if p]
         for index, packet in enumerate(packets):
-            if gap and index >= len(packets) // 2:
-                late = int(gap / packet.time_base)
-                packet.pts += late
-                packet.dts += late
+            late = start + (gap if index >= len(packets) // 2 else 0.0)
+            packet.pts += int(late / packet.time_base)
+            packet.dts += int(late / packet.time_base)
             sink.mux(packet)
     return out.getvalue()
 
@@ -171,8 +175,10 @@ async def released(env: Any) -> None:
     files = env.plugin.long_files
     if files is not None:
         await eventually(
-            lambda: (files.active, files.used_bytes) == (0, 0),
-            f"places and budget ({files.active}, {files.used_bytes})",
+            lambda: (
+                files.active == files.used_bytes == files.unwritten_bytes == 0
+            ),
+            "places and budget",
         )
     await eventually(
         lambda: (
@@ -200,6 +206,22 @@ def child_script(monkeypatch, tmp_path: Path, body: str) -> None:
 HANG = "time.sleep(600)\n"
 
 
+def slow_packets(monkeypatch) -> list[bool]:
+    """Make the packet pass last until it is stopped; it says so at the end."""
+    from vllm_riva_frontend import long_file_decoder
+
+    said: list[bool] = []
+
+    def exceeds(audio: bytes, limit: float, stopped: Any) -> None:
+        said.append(False)
+        while not stopped():
+            time.sleep(0.005)
+        said.append(True)
+
+    monkeypatch.setattr(long_file_decoder, "exceeds", exceeds)
+    return said
+
+
 # ------------------------------------------------------------ both triggers
 
 
@@ -223,7 +245,7 @@ async def test_a_file_above_either_limit_goes_to_the_factory(
     np.testing.assert_array_equal(samples, expected)
     assert env.service.calls == []
     # A long file holds no permit of the ordinary file service.
-    assert len(children) == (1 if why == "bytes" else 2)
+    assert len(children) == 1  # one decode, and no process for the packets
 
 
 # @spec ING-FILE-100
@@ -242,11 +264,10 @@ async def test_compressed_uploads_are_judged_by_their_packets(
         ((samples, _),) = env.file_factory.file_calls
         assert abs(len(samples) / RATE - seconds) < 0.1
         assert env.service.calls == []
-        assert len(children) == 2
     else:
         assert env.file_factory.file_calls == []
         assert len(env.service.calls) == 1
-        assert len(children) == 1
+    assert len(children) == (1 if seconds > SECONDS else 0)
 
 
 # @spec ING-FILE-100
@@ -262,7 +283,7 @@ async def test_a_short_file_whose_packets_cannot_tell_goes_to_core(
     (call,) = env.service.calls
     assert call.audio_data == file
     assert env.file_factory.file_calls == []
-    assert len(children) == 2
+    assert len(children) == 1
 
 
 # @spec ING-FILE-100
@@ -278,65 +299,84 @@ async def test_a_long_file_whose_packets_cannot_tell_is_a_long_file(long_env):
 
 
 # @spec ING-FILE-100
-async def test_a_wav_within_the_limit_starts_no_process(long_env, children):
+async def test_a_small_file_of_silence_is_long(long_env):
+    """No bit rate is too low: 5 s of silence are a few hundred bytes."""
     env = await long_env()
-    file = wav(SECONDS - 0.1)
-    assert (await post(env, file)).status == 200
-    assert (await post(env, file + b"\0" * 4096)).status == 200
-    assert env.service.calls[0].audio_data == file
-    assert len(children) == 1  # for the second one, whose size is above
+    silence = io.BytesIO()
+    soundfile.write(silence, np.zeros(5 * RATE), RATE, format="FLAC")
+    assert len(silence.getvalue()) < SECONDS * 500
+    assert (await post(env, silence.getvalue())).status == 200
+    assert len(env.file_factory.file_calls) == 1
 
 
 # @spec ING-FILE-100
-async def test_an_upload_too_small_to_be_long_starts_no_process(
-    long_env, children
-):
-    """Fewer than 500 bytes for each second of the limit: 2000 here."""
-    env = await long_env()
-    small = b"x" * (SECONDS * 500 - 1)
-    assert (await post(env, small)).status == 200
-    assert children == []
-    assert (await post(env, small + b"x")).status == 200
-    assert len(children) == 1
-    assert [len(call.audio_data) for call in env.service.calls] == [1999, 2000]
-
-
-# @spec ING-FILE-100
-@pytest.mark.parametrize("fault", ["crash", "nonsense", "start", "stall"])
+@pytest.mark.parametrize("fault", ["fails", "stalls"])
 async def test_a_failed_packet_pass_leaves_the_file_to_core(
-    long_env, monkeypatch, tmp_path, children, caplog, fault
+    long_env, monkeypatch, children, caplog, fault
 ):
+    from vllm_riva_frontend import long_file_decoder
+
     caplog.set_level(logging.WARNING)
     env = await long_env()
     env.service.script(Return(transcription_response("from core")))
-    file = encoded(3.0, "mp3", "libmp3lame")
-    if fault == "start":
+    file = encoded(6.0, "mp3", "libmp3lame")
+    said: list[bool] = []
+    if fault == "fails":
 
-        async def fail(*args: Any, **kwargs: Any) -> Any:
-            raise OSError(errno.EAGAIN, "no more processes")
+        def fail(*args: Any) -> None:
+            raise RuntimeError("a fault of the library")
 
-        monkeypatch.setattr(asyncio, "create_subprocess_exec", fail)
+        monkeypatch.setattr(long_file_decoder, "exceeds", fail)
     else:
-        script = {
-            "crash": "os._exit(3)",
-            "nonsense": "print('p soon', flush=True)",
-            "stall": HANG,
-        }[fault]
-        child_script(monkeypatch, tmp_path, script)
+        said = slow_packets(monkeypatch)
     exchange = env.request([], file=file).start()
-    if fault == "stall":
-        await eventually(lambda: children, "the child")
+    if fault == "stalls":
+        await eventually(lambda: said, "the packet pass")
         # Its own bound, not ``long_file_decode_timeout`` (120 s).
         await env.clock.advance(9.9)
         assert not exchange.done
         await env.clock.advance(0.2)
+        await eventually(lambda: said[-1], "the thread's end")
     await exchange.finish(timeout=30)
     assert exchange.status == 200, exchange.body
     assert exchange.json()["text"] == "from core"
     assert env.service.calls[0].audio_data == file
-    assert len(children) == (0 if fault == "start" else 1)
-    assert all(child.returncode is not None for child in children)
+    assert children == []
     assert any("was not read" in r.getMessage() for r in caplog.records)
+
+
+# @spec ING-FILE-100
+@pytest.mark.parametrize("why", ["place", "budget", "space", "decoder"])
+async def test_an_unknown_length_that_is_not_decoded_goes_to_core(
+    long_env, monkeypatch, tmp_path, caplog, why
+):
+    caplog.set_level(logging.WARNING)
+    options: dict[str, Any] = {
+        "place": {"long_file_max_concurrent": 1},
+        "budget": {"long_file_disk_bytes": 100_000},
+        "space": {"long_file_min_free_bytes": 2**60},
+        "decoder": {},
+    }[why]
+    env = await long_env(**options)
+    env.service.script(Return(transcription_response("from core")))
+    first = None
+    if why == "place":
+        block = Block()
+        env.file_factory.file_script.append(block)
+        first = env.request([], file=wav(5.0)).start()
+        await eventually(block.entered.is_set, "the first file")
+    if why == "decoder":
+        child_script(monkeypatch, tmp_path, "os._exit(3)")
+    file = encoded(3.0, "matroska", "libopus", gap=5.0)
+    exchange = await post(env, file)
+    assert exchange.status == 200, exchange.body
+    assert exchange.json()["text"] == "from core"
+    assert env.service.calls[0].audio_data == file
+    assert any("unknown length" in r.getMessage() for r in caplog.records)
+    if first is not None:
+        block.release()
+        await first.finish()
+        assert first.status == 200
 
 
 # @spec ING-FILE-100
@@ -370,8 +410,7 @@ async def test_a_long_file_is_refused_before_its_decode(
     exchange = await post(env, wav(seconds), [("prompt", "a hint")])
     assert exchange.status == 400, exchange.body
     assert "prompt" in json.dumps(exchange.json())
-    # The packets may have been read; nothing was decoded.
-    assert len(children) == (0 if seconds == 40.0 else 1)
+    assert children == []
 
 
 # @spec ING-FILE-104
@@ -658,7 +697,7 @@ async def test_too_little_free_space_is_refused_mid_upload(long_env, caplog):
     assert_core_error(exchange, 503, "busy")
     assert "long_file_min_free_bytes" in json.dumps(exchange.json())
     assert exchange.chunks_delivered < len(exchange.chunks)
-    assert any("was refused" in r.getMessage() for r in caplog.records)
+    assert any("no room" in r.getMessage() for r in caplog.records)
 
 
 # @spec ING-FILE-101
@@ -704,30 +743,114 @@ async def test_the_longest_duration_is_refused_while_decoding(long_env):
     assert (await post(env, wav(20.0))).status == 200
 
 
-# @spec ING-FILE-101
-async def test_a_stalled_upload_fails_and_a_slow_one_does_not(long_env):
-    env = await long_env(long_file_upload_timeout=50)
-    exchange = env.request([], file=wav(80.0), stall_before=30).start()
-    await eventually(lambda: exchange.chunks_delivered == 30, "the stall")
+async def _first_block(env: Any) -> None:
+    files = env.plugin.long_files
     await eventually(
-        lambda: env.plugin.long_files.used_bytes > 0, "the spilled upload"
+        lambda: files.used_bytes > 0 and files.unwritten_bytes == 0,
+        "the first block",
     )
+    await asyncio.sleep(0.05)  # the reader learns of it
+
+
+async def _next_chunk(exchange: Any) -> None:
+    arrived = exchange.chunks_delivered
+    exchange.stall_before = arrived + 1
+    exchange.resume()
+    exchange._resume.clear()
+    await eventually(lambda: exchange.chunks_delivered > arrived, "a chunk")
+
+
+# @spec ING-FILE-101
+async def test_an_upload_that_advances_may_be_slow(long_env):
+    env = await long_env(long_file_upload_timeout=50)
+    exchange = env.request(
+        [], file=wav(280.0), stall_before=3, chunk_size=MiB
+    ).start()
+    await _first_block(env)
     # ``http_body_read_timeout`` (120 s) no longer bounds the whole body.
     for _ in range(4):
         await env.clock.advance(40)
         assert not exchange.done
-        exchange.stall_before = exchange.chunks_delivered + 1
-        exchange.resume()
-        exchange._resume.clear()
-        arrived = exchange.chunks_delivered
-        await eventually(
-            lambda arrived=arrived: exchange.chunks_delivered > arrived,
-            "the next chunk",
-        )
+        await _next_chunk(exchange)
+        await env.clock.settle()
+        await asyncio.sleep(0.05)  # the block's write is on a thread
     await env.clock.advance(51)
     await exchange.finish()
     assert_core_error(exchange, 408, "request_timeout")
     assert "long_file_upload_timeout" in json.dumps(exchange.json())
+
+
+# @spec ING-FILE-101
+async def test_a_trickle_is_no_progress(long_env):
+    """Chunks of 1 KiB arrive in time, but no block is written."""
+    env = await long_env(long_file_upload_timeout=50)
+    exchange = env.request(
+        [], file=wav(80.0), stall_before=1030, chunk_size=1024
+    ).start()
+    await _first_block(env)
+    for _ in range(2):
+        await env.clock.advance(59)
+        await _next_chunk(exchange)
+        assert not exchange.done
+    await env.clock.advance(3)  # ``http_body_read_timeout`` has passed
+    await exchange.finish()
+    assert_core_error(exchange, 408, "request_timeout")
+
+
+# @spec ING-FILE-101
+async def test_a_large_declared_length_alone_gives_no_time(long_env):
+    env = await long_env(long_file_upload_timeout=500)
+    length = env.plugin.config.http_multipart_envelope_max_bytes + 1
+    exchange = env.request(
+        [],
+        file=wav(80.0),
+        stall_before=1,
+        with_length=False,
+        extra_headers=[("content-length", str(length))],
+    ).start()
+    await eventually(lambda: exchange.chunks_delivered == 1, "the stall")
+    await env.clock.advance(119)
+    assert not exchange.done
+    await env.clock.advance(2)
+    await exchange.finish()
+    assert_core_error(exchange, 408, "request_timeout")
+    assert "http_body_read_timeout" in json.dumps(exchange.json())
+
+
+# @spec ING-FILE-101
+async def test_free_space_counts_what_others_may_still_write(
+    monkeypatch, directory
+):
+    from vllm_riva_frontend import long_files
+    from vllm_riva_frontend.config import FrontendConfig
+    from vllm_riva_frontend.errors import FrontendError
+
+    files = long_files.LongFiles(
+        FrontendConfig(long_file_min_free_bytes=1000),
+        clock=None,
+        directory=str(directory),
+        upload_limit=1,
+        duration_limit=1.0,
+    )
+    free = [1150]
+    monkeypatch.setattr(
+        long_files.os,
+        "fstatvfs",
+        lambda descriptor: SimpleNamespace(f_bavail=free[0], f_frsize=1),
+    )
+    one, other = long_files._DiskFile(files), long_files._DiskFile(files)
+    one.open()
+    other.open()
+    await one.reserve(100)
+    with pytest.raises(FrontendError, match="long_file_min_free_bytes"):
+        await other.reserve(100)  # each alone would fit
+    other.close()
+    free[0] = 1100
+    with pytest.raises(FrontendError):
+        await one.reserve(101)
+    one.close()
+    await eventually(lambda: files.used_bytes == 0, "the budget")
+    assert files.unwritten_bytes == 0
 
 
 # ------------------------------------------------------------ the decoder
@@ -887,6 +1010,8 @@ async def test_an_end_in_each_phase_releases_everything(
         options["stall_before"] = 30
     elif phase == "call":
         file_factory.file_script.append(block)
+    elif phase == "packets":
+        stopped = slow_packets(monkeypatch)
     else:
         child_script(monkeypatch, tmp_path, HANG)
     exchange = env.request(
@@ -898,6 +1023,8 @@ async def test_an_end_in_each_phase_releases_everything(
         )
     elif phase == "call":
         await eventually(block.entered.is_set, "transcribe_file")
+    elif phase == "packets":
+        await eventually(lambda: stopped, "the packet pass")
     else:
         await eventually(lambda: len(children) == 1, "the child")
     assert env.state.server_load_metrics == 1
@@ -914,6 +1041,8 @@ async def test_an_end_in_each_phase_releases_everything(
     assert exchange.status is None
     assert env.state.server_load_metrics == 0
     assert file_factory.file_cancelled == (1 if phase == "call" else 0)
+    if phase == "packets":
+        await eventually(lambda: stopped[-1], "the end of the packet pass")
     await eventually(lambda: _descriptors() <= before, "descriptors")
     monkeypatch.undo()
     assert (await post(env, wav(5.0))).status == 200
@@ -990,30 +1119,145 @@ def in_process(monkeypatch):
     monkeypatch.setattr(decoder, "close_all_but", lambda keep: None)
     monkeypatch.setattr(decoder, "Grants", Allow)
 
-    def run(file: bytes, pcm: int | None = None) -> list[str]:
-        monkeypatch.setattr(decoder, "read_input", lambda size: file)
+    monkeypatch.setattr(decoder, "limit_memory", lambda: None)
+
+    def run(file: bytes, pcm: int) -> list[str]:
         said.clear()
-        decoder.main(
-            {
-                "path": list(sys.path),
-                "parent": os.getppid(),
-                "source": None,
-                "size": len(file),
-                "pcm": pcm,
-            }
-        )
+        with tempfile.TemporaryFile() as source:
+            source.write(file)
+            source.flush()
+            decoder.main(
+                {
+                    "path": list(sys.path),
+                    "parent": os.getppid(),
+                    "source": os.dup(source.fileno()),
+                    "pcm": pcm,
+                }
+            )
         return list(said)
 
     return run
 
 
+def _exceeds(file: bytes, limit: float) -> bool | None:
+    from vllm_riva_frontend.long_file_decoder import exceeds
+
+    return exceeds(file, limit, lambda: False)
+
+
 # @spec ING-FILE-100
-def test_the_packets_answer(in_process):
-    assert in_process(wav(3.0)) == ["p 3.0"]
-    assert in_process(encoded(3.0, "matroska", "libopus", gap=5.0)) == ["p"]
-    assert in_process(b"not audio" * 100) == ["e invalid"]
-    (answer,) = in_process(encoded(3.0, "mp3", "libmp3lame"))
-    assert abs(float(answer[2:]) - 3.0) < 0.1
+def test_the_packets_answer():
+    assert _exceeds(wav(3.0), 3.0) is False
+    assert _exceeds(wav(3.0), 2.99) is True
+    mp3 = encoded(3.0, "mp3", "libmp3lame")
+    assert (_exceeds(mp3, 3.1), _exceeds(mp3, 2.9)) == (False, True)
+    gap = encoded(3.0, "matroska", "libopus", gap=5.0)
+    assert _exceeds(gap, 4.0) is None
+    assert _exceeds(gap, 2.0) is True  # the gap does not matter any more
+    with pytest.raises(av.error.FFmpegError):
+        _exceeds(b"not audio" * 100, 4.0)
+
+
+# @spec ING-FILE-100
+def test_a_container_that_does_not_start_at_zero_can_tell():
+    file = encoded(3.0, "mpegts", "aac", start=5.0)
+    with av.open(io.BytesIO(file)) as container:
+        stream = container.streams.audio[0]
+        first = next(container.demux(stream))
+        assert float(first.pts * stream.time_base) > 1
+    assert _exceeds(file, 4.0) is False
+
+
+# @spec ING-FILE-100
+def test_the_packet_pass_ends_early(monkeypatch):
+    from vllm_riva_frontend import long_file_decoder as decoder
+
+    asked: list[None] = []
+
+    def stopped() -> bool:
+        asked.append(None)
+        return False
+
+    file = encoded(60.0, "ogg", "libopus")  # packets of 20 ms
+    assert decoder.exceeds(file, 1.0, stopped) is True
+    assert len(asked) < 60
+    assert decoder.exceeds(file, 100.0, lambda: True) is None
+    # More packets than a file within the limit has: no answer.
+    monkeypatch.setattr(decoder, "SHORTEST_PACKET", 0.1)
+    asked.clear()
+    assert decoder.exceeds(file, 61.0, stopped) is None
+    assert len(asked) < 620
+
+
+# @spec ING-FILE-102
+@pytest.mark.parametrize("rate", [1, 7, 100])
+def test_a_tiny_file_of_a_low_rate_grows_in_steps(rate):
+    from vllm_riva_frontend import long_file_decoder as decoder
+
+    out = io.BytesIO()
+    tone = np.random.default_rng(3).normal(0, 0.1, 4000)
+    soundfile.write(out, tone, rate, format="FLAC")
+    longest = total = 0
+    with decoder.open_audio(io.BytesIO(out.getvalue())) as container:
+        for piece in decoder.samples_of(container):
+            longest = max(longest, len(piece))
+            total += len(piece)
+            if total > 20 * decoder.BLOCK:
+                break
+    assert total > decoder.BLOCK and longest <= 2 * decoder.BLOCK
+
+
+# @spec ING-FILE-102
+def test_the_memory_bound_on_linux(monkeypatch):
+    """The platform, ``resource`` and ``/proc`` are substitutes."""
+    from vllm_riva_frontend import long_file_decoder as decoder
+
+    bound: list[Any] = []
+    limits = [(1, -1)]
+    monkeypatch.setitem(
+        sys.modules,
+        "resource",
+        SimpleNamespace(
+            RLIMIT_AS=9,
+            RLIM_INFINITY=-1,
+            getpagesize=lambda: 4096,
+            getrlimit=lambda which: limits[0],
+            setrlimit=lambda which, pair: bound.append((which, pair)),
+        ),
+    )
+    monkeypatch.setattr(decoder, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(
+        "builtins.open", lambda *args, **kwargs: io.BytesIO(b"1000 5 5 1 0 9 0")
+    )
+    decoder.limit_memory()
+    limits[0] = (1, 5_000_000)
+    decoder.limit_memory()
+    monkeypatch.undo()
+    assert bound == [
+        (9, (4_096_000 + decoder.MEMORY, -1)),
+        (9, (5_000_000, 5_000_000)),
+    ]
+
+
+# @spec ING-FILE-102
+@pytest.mark.skipif(sys.platform != "linux", reason="asks the Linux kernel")
+def test_the_kernel_enforces_the_memory_bound():
+    code = (
+        "import av, numpy\n"
+        "from vllm_riva_frontend import long_file_decoder as decoder\n"
+        "decoder.limit_memory()\n"
+        "bytearray(decoder.MEMORY // 4)\n"
+        "try: bytearray(2 * decoder.MEMORY)\n"
+        "except MemoryError: print('bounded')\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", code],
+        env=os.environ | {"PYTHONPATH": os.pathsep.join(sys.path)},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert done.stdout == "bounded\n", done.stderr
 
 
 # @spec ING-FILE-102
@@ -1023,8 +1267,6 @@ def test_the_packets_answer(in_process):
 def test_the_samples_are_those_of_core_s_decoder(
     in_process, tmp_path, channels, rate, container
 ):
-    import soundfile
-
     from vllm_riva_frontend import file_session
 
     rng = np.random.default_rng(7)

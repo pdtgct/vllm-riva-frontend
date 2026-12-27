@@ -2030,7 +2030,7 @@ async def _ingest(
             envelope_max_bytes=limits.envelope_max_bytes
             + config.long_file_disk_bytes,
         )
-    declared = parse_content_length(raw_request.headers, bounds)
+    parse_content_length(raw_request.headers, bounds)
     form = await parse_multipart(
         receive,
         boundary,
@@ -2039,7 +2039,6 @@ async def _ingest(
         clock=plugin.clock,
         spawn=functools.partial(surfaces.child, record),
         spool=long_file,
-        declared=declared,
     )
     data = _form_data(form.fields)
     data["file"] = make_upload(form)
@@ -2126,35 +2125,39 @@ async def _long_session(
     """The file as a long one, decoded, or ``None`` for an ordinary one.
 
     ``audio`` is an upload that stayed in memory. Its packets tell whether it
-    lasts longer than core allows. When they cannot, a decode to disk does,
-    and a file within core's limit then goes the ordinary way, so a request
-    that only a long file is refused for is refused after that decode.
+    lasts longer than core allows. When they cannot, a decode to disk does.
+    A file that ends within core's limit then goes the ordinary way, and so
+    does one of unknown length that cannot be decoded here, for whatever
+    reason, because it may be an ordinary one.
 
     Raises:
         FrontendError: A refusal of the request, or a failed decode.
     """
-    spooled = long_file.spooled
-    long: bool | None = True
-    if not spooled:
-        long = await plugin.long_files.exceeds_duration(audio)
-        if long is False:
+    known: bool | None = True
+    if not long_file.spooled:
+        known = await plugin.long_files.exceeds_duration(audio)
+        if known is False:
             return None
-    options, refusal = None, None
+    options = _route_options(plugin, request) if known else None
     try:
-        options = _route_options(plugin, request)
-    except FrontendError as error:
-        if long:
+        if not long_file.spooled:
+            await long_file.write(audio)
+        seconds = await long_file.decode()
+    except Exception as error:
+        if known:
             raise
-        refusal = error
-    if not spooled:
-        await long_file.write(audio)
-    seconds = await long_file.decode()
-    if not spooled and seconds <= plugin.long_files.duration_limit:
+        _LOG.warning(
+            "a file of unknown length was not decoded (%s); it is served as "
+            "an ordinary one",
+            type(error).__name__,
+        )
         long_file.close()
         return None
-    if refusal is not None:
-        raise refusal
-    assert options is not None
+    if audio and seconds <= plugin.long_files.duration_limit:
+        long_file.close()
+        return None
+    if options is None:
+        options = _route_options(plugin, request)
     return _session_file(plugin, options, b"", long_file)
 
 

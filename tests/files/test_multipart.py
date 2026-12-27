@@ -621,3 +621,23 @@ async def test_the_rest_of_the_body_stays_bounded_with_a_spool(clock):
     with pytest.raises(FrontendError) as raised:
         await _spooled(clock, body)
     assert _code(raised) == "request_too_large"
+
+
+# @spec ING-FILE-101
+@pytest.mark.parametrize("junk", [90_000, 110_000])
+async def test_the_bound_does_not_depend_on_the_chunks(clock, junk):
+    """A file above the envelope, and other bytes about as large as it."""
+    from vllm_riva_frontend.errors import FrontendError
+
+    body = multipart_body(file=b"z" * (2 * MiB)) + b"-" * junk
+    for size in (500, 65536, len(body)):
+        if junk > 100_000:
+            with pytest.raises(FrontendError) as raised:
+                await _spooled(clock, body, size=size, envelope_max_bytes=10**5)
+            assert _code(raised) == "request_too_large"
+        else:
+            _, spool = await _spooled(
+                clock, body, size=size, envelope_max_bytes=10**5
+            )
+            assert spool.data == b"z" * (2 * MiB)
+            assert max(spool.writes) < MiB + 65536

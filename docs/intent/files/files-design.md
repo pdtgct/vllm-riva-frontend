@@ -556,43 +556,48 @@ duration, or packets whose sum and last end are more than 1 s apart, cannot tell
 does, and a file that ends within core's limit goes the ordinary way. A container's own statement of
 its duration is not used, because a client writes it.
 
-The packets are read in a child process (The decoder, below), whose start costs about a tenth of a
-second of CPU, so two kinds of upload skip the test: a PCM WAV whose size allows no more than the
-limit, and an upload of fewer than 500 bytes for each second of the limit (300 kB at 600 s). The
-second would be longer than the limit only below 4 kb/s, a rate at which speech is not encoded in
-practice; if it is, core refuses the file as before. Ordinary files must not get worse because long
-files are on. So a pass that fails (FFmpeg cannot open the upload, or the child crashes, cannot
-start or takes more than 10 s) leaves the file an ordinary one, which core accepts or refuses as
-before; every failure but the first is logged as a warning.
+Ordinary files must not get worse because long files are on, so this test runs in the server, on a
+thread. Core opens the same bytes in the same process, with the same library, whenever libsndfile
+cannot read them, so an attacker gains nothing by it. The end is measured from the first packet, as
+some containers do not start at zero. The pass stops at the first packet above the limit. It gives up,
+as if the packets could not tell, after more packets than a file within the limit can have (one each
+2.5 ms, the shortest of a codec in use). A pass that fails or takes more than 10 s leaves the file an
+ordinary one, with a warning. So does a file of unknown length for which there is no place, budget or
+space, or which the decoder refuses: core accepts or refuses it as before.
 
 **The upload.** Body bytes go to disk in blocks of 1 MiB, each after its budget and the disk's free
-space allow it. An upload of hours may take longer than `http_body_read_timeout`, so once the file
-part goes to disk, or from the start when the declared length is above
-`http_multipart_envelope_max_bytes`, the read fails only after `long_file_upload_timeout` without
-progress. The rest of the body stays within `http_multipart_envelope_max_bytes`.
+space allow it. An upload of hours may take longer than `http_body_read_timeout`, so each block written
+lets the read last `long_file_upload_timeout` from then on, if that is later. Bytes that fill no block
+do not count: a client that sends one byte a minute would otherwise hold its owner for ever. A declared
+length gives no time either, because it proves nothing. The rest of the body stays within
+`http_multipart_envelope_max_bytes`, however the server cuts the body into chunks.
 
 **The decoder.** A thread that decodes cannot be stopped, and a decoder of untrusted input should
-not be able to end the server. So one child process a file reads the packets or decodes. It
+not be able to end the server. So one child process a file decodes. It
 imports PyAV and numpy, and neither vLLM nor torch; it closes every descriptor but its own; it
 gives FFmpeg a list of allowed containers and no protocol, so that a playlist cannot name another
 file. It asks before it writes each block, and the server answers once the budget allows it. It
 averages the channels and resamples to 16 kHz as core's decoder does, and refuses a sample that is
-not finite. The server kills it at a refusal, at a disconnect and when a decode gives no message for
+not finite. A small file can state a sample rate of 1 Hz and become gigabytes, so it resamples in slices
+of about one block, and on Linux it bounds its own memory to 1 GiB above what its imports hold. The
+server kills it at a refusal, at a disconnect and when it gives no message for
 `long_file_decode_timeout`. It ends when the server does: on Linux by the parent-death signal, elsewhere when
 its standard input closes.
 
 **The disk.** Both files, the upload and the samples, are created with `mkstemp` (mode 0600) and
 unlinked as soon as they are open. Their space therefore returns when the last descriptor and map
 close, also after a crash. The upload is closed after the decode. The budget
-(`long_file_disk_bytes`) is reserved before each write, for all requests together; what other
-programs write is seen as the disk's free space (`long_file_min_free_bytes`).
+(`long_file_disk_bytes`) is reserved before each write, for all requests together. What other
+programs write is seen as the disk's free space (`long_file_min_free_bytes`), from which the bytes
+already granted to other long files and not yet written are taken off. The decoder has written a
+grant when it asks for the next one.
 
 **What a request holds.**
 
 | Held | Taken | Freed |
 | --- | --- | --- |
 | Ingress admission and file-owner slot | at the request's start, as for every file | when the request and its children have ended |
-| A place (`long_file_max_concurrent`) | when the file goes to disk; with none free the request is refused at once | when the decoder and the call have ended |
+| A place (`long_file_max_concurrent`) | when the file goes to disk; with none free the request is refused at once, or goes to core if its length is unknown | when the decoder and the call have ended |
 | Disk budget | with each block | when the file is closed, for the samples when their map is gone too |
 | File-gate permit | never: the factory bounds its own windows | |
 

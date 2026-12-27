@@ -259,13 +259,15 @@ core's response shapes itself. In `verbose_json`, `avg_logprob`, `temperature` (
 
 vLLM refuses an upload above 25 MB and audio above 600 s (`VLLM_MAX_AUDIO_CLIP_FILESIZE_MB`,
 `VLLM_MAX_AUDIO_DECODE_DURATION_S`). The frontend's file route takes longer files when the model
-plugin's session factory declares `supports_long_files`. `Recognize` and core's
-`POST /v1/audio/transcriptions` keep vLLM's limits.
+plugin's session factory declares `supports_long_files`. Core's `POST /v1/audio/transcriptions` keeps
+vLLM's limits, and `Recognize` its own (`unary_max_encoded_audio_bytes`,
+`unary_max_decoded_duration_seconds`).
 
 **Such a file is written to disk while it is transcribed.** The upload and its decoded samples (230 MB
-an hour) go to files that have no name, that only the server's user can read, and that disappear when
-the request ends or the server stops. Audio within vLLM's limits stays in memory. The one exception is
-a file whose length only a decode can tell.
+an hour) go to files that have no name and that only the server's user can read. Their space is freed
+when the last use of them ends. That is normally the end of the request, later if the model plugin
+keeps the samples, and at the latest the end of the server. Audio within vLLM's limits stays in memory,
+with one exception: a file whose packets do not tell its length is decoded on the disk to find out.
 
 This is on by default. To turn it off, so that no audio reaches a disk, use either form:
 
@@ -287,7 +289,7 @@ The startup log says whether long files are on, with the directory and the budge
 | `long_file_min_free_bytes` | `RIVA_FRONTEND_LONG_FILE_MIN_FREE_BYTES` | a tenth of the disk | free space that must stay on the disk |
 | `long_file_max_concurrent` | `RIVA_FRONTEND_LONG_FILE_MAX_CONCURRENT` | 8 | long files at once |
 | `long_file_max_duration_seconds` | `RIVA_FRONTEND_LONG_FILE_MAX_DURATION_SECONDS` | none | longest file |
-| `long_file_upload_timeout` | `RIVA_FRONTEND_LONG_FILE_UPLOAD_TIMEOUT` | 120 | seconds without upload progress before the request fails |
+| `long_file_upload_timeout` | `RIVA_FRONTEND_LONG_FILE_UPLOAD_TIMEOUT` | 120 | seconds in which an upload above vLLM's limit must deliver its next 1 MiB, once `http_body_read_timeout` has passed |
 | `long_file_decode_timeout` | `RIVA_FRONTEND_LONG_FILE_DECODE_TIMEOUT` | 120 | seconds without decoder progress before the request fails |
 
 An option wins over its variable, and a warning names both when they differ. A value that cannot be
@@ -308,11 +310,11 @@ the table.
   transcription, because nothing is sent before the end. In nginx, for example, these are
   `client_max_body_size`, `proxy_read_timeout` and `proxy_request_buffering`; a proxy that buffers
   requests writes the audio to its own disk.
-- **Cost for other files.** While long files are on, the frontend asks a short-lived process for the
-  duration of an upload that could be too long: not of a PCM WAV of clearly permitted length, nor of an
-  upload below 500 bytes for each second of the limit (300 kB at 600 s). That adds about the start of a
-  Python process to such a request. If that process fails, or takes more than 10 s, the server logs a
-  warning and treats the file as an ordinary one.
+- **Ordinary files.** While long files are on, the frontend adds up the durations of the packets of every
+  upload before it goes on: some tens of milliseconds for a file of ten minutes. If that fails, or takes
+  more than 10 s, the server logs a warning and treats the file as an ordinary one. A file whose packets
+  do not tell its length takes one of the `long_file_max_concurrent` places while it is decoded. If there
+  is no place, budget or space for it, or it cannot be decoded, it is an ordinary file too.
 
 What a refused client receives, and what to do:
 

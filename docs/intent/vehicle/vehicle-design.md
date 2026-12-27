@@ -843,7 +843,7 @@ The set is deliberately the set of options with an operator-visible effect; prot
 | `long_file_min_free_bytes` | a tenth of the disk | free space every write leaves on the disk |
 | `long_file_max_concurrent` | 8 | long files at once; each is also a file owner (`max_file_owners`) |
 | `long_file_max_duration_seconds` | none | longest file |
-| `long_file_upload_timeout` | 120 s | longest time without upload progress |
+| `long_file_upload_timeout` | 120 s | longest time from one block of the upload on disk to the next, after `http_body_read_timeout` |
 | `long_file_decode_timeout` | 120 s | longest time without decoder progress |
 | `session_factory` | unset | entry-point name that selects one factory when several accept |
 | `resampler_identifier` | `scipy-poly-v1` | must equal the built-in identifier; a fixed fact |
