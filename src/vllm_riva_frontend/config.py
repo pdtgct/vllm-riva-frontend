@@ -2,14 +2,16 @@
 
 Options come from ``--additional-config`` under the key ``riva_frontend``.
 Validation is strict and reports every failure together, each naming the
-plugin key and the option. The engine's capacity is read from the
-``vllm_config`` core hands the plugin. Core sets no stream deadline, so
-nothing here reads one (ING-EP-116).
+plugin key and the option. The options of long files can also come from
+environment variables (``ENVIRONMENT_PREFIX``). The engine's capacity is
+read from the ``vllm_config`` core hands the plugin. Core sets no stream
+deadline, so nothing here reads one (ING-EP-116).
 """
 
 from __future__ import annotations
 
 import dataclasses
+import logging
 import math
 import re
 from collections.abc import Iterable, Mapping
@@ -20,6 +22,8 @@ from vllm_riva_frontend.frontend import RESAMPLER_ID
 
 #: The ``--additional-config`` key of the frontend's options.
 PLUGIN_KEY = "riva_frontend"
+
+_LOG = logging.getLogger(__name__)
 
 
 class StartupError(Exception):
@@ -97,6 +101,14 @@ class FrontendConfig:
     deployment_image: str = "unspecified"
     pin: str = "unspecified"
     precision_policy: str = "fp32-bringup-v1"
+    long_files: bool = True
+    long_file_directory: str | None = None
+    long_file_disk_bytes: int = 17_179_869_184
+    long_file_min_free_bytes: int | None = None
+    long_file_max_concurrent: int = 8
+    long_file_max_duration_seconds: float | None = None
+    long_file_upload_timeout: float = 120
+    long_file_decode_timeout: float = 120
 
 
 _INTEGER_OPTIONS = frozenset(
@@ -119,8 +131,12 @@ _INTEGER_OPTIONS = frozenset(
         "http_multipart_max_parts",
         "http_multipart_max_header_bytes",
         "http_text_field_max_bytes",
+        "long_file_disk_bytes",
+        "long_file_min_free_bytes",
+        "long_file_max_concurrent",
     }
 )
+_SWITCH_OPTIONS = frozenset({"long_files"})
 _STRING_OPTIONS = frozenset(
     {
         "grpc_bind",
@@ -129,10 +145,28 @@ _STRING_OPTIONS = frozenset(
         "deployment_image",
         "pin",
         "precision_policy",
+        "long_file_directory",
     }
 )
 _OPTIONS = tuple(field.name for field in fields(FrontendConfig))
-_NUMBER_OPTIONS = frozenset(_OPTIONS) - _INTEGER_OPTIONS - _STRING_OPTIONS
+_NUMBER_OPTIONS = (
+    frozenset(_OPTIONS) - _INTEGER_OPTIONS - _STRING_OPTIONS - _SWITCH_OPTIONS
+)
+
+#: The variables of the long-file options: this and the option in capitals.
+ENVIRONMENT_PREFIX = "RIVA_FRONTEND_"
+_ENVIRONMENT_OPTIONS = {
+    ENVIRONMENT_PREFIX + option.upper(): option
+    for option in _OPTIONS
+    if option.startswith("long_file")
+}
+#: Variables that Kubernetes sets for a service, for example for one named
+#: ``riva-frontend-long-files``.
+_KUBERNETES_VARIABLE = re.compile(
+    r".+_(SERVICE_HOST|SERVICE_PORT(_\w+)?"
+    r"|PORT(_\d+_(TCP|UDP|SCTP)(_(PROTO|PORT|ADDR))?)?)"
+)
+_SWITCH_TEXTS = {"true": True, "1": True, "false": False, "0": False}
 
 #: Values the metadata route publishes as this deployment's provenance.
 _PROVENANCE_OPTIONS = (
@@ -155,6 +189,10 @@ def _is_number(value: object) -> bool:
 
 def _value_failure(option: str, value: object) -> str | None:
     """The failure of one option's value on its own, or ``None``."""
+    if option in _SWITCH_OPTIONS:
+        if isinstance(value, bool):
+            return None
+        return f"{_named(option)} must be true or false, not {value!r}"
     if option in _INTEGER_OPTIONS:
         if type(value) is not int:
             return f"{_named(option)} must be an integer, not {value!r}"
@@ -263,11 +301,58 @@ def file_cap_failures(
     return failures
 
 
+# @spec ING-EP-119
+def _read_environment(
+    environ: Mapping[str, str],
+) -> tuple[dict[str, Any], list[str]]:
+    """The long-file options that ``environ`` sets, and what is wrong there.
+
+    A variable with the options' common beginning that names no option fails,
+    so that a misspelt switch does not leave long files on. No failure shows
+    a value.
+    """
+    values: dict[str, Any] = {}
+    failures: list[str] = []
+    for name, text in sorted(environ.items()):
+        option = _ENVIRONMENT_OPTIONS.get(name)
+        if option is None:
+            if name.startswith(
+                f"{ENVIRONMENT_PREFIX}LONG_FILE"
+            ) and not _KUBERNETES_VARIABLE.fullmatch(name):
+                failures.append(f"{name} is not a variable of {PLUGIN_KEY}")
+            continue
+        value: Any = text
+        kind = "a non-empty string"
+        try:
+            if option in _SWITCH_OPTIONS:
+                kind = "true, false, 1 or 0"
+                value = _SWITCH_TEXTS[text]
+            elif option in _INTEGER_OPTIONS:
+                kind = "a positive integer"
+                value = int(text)
+            elif option in _NUMBER_OPTIONS:
+                kind = "a finite positive number"
+                value = float(text)
+        except (KeyError, ValueError):
+            value = None
+        if value is None or _value_failure(option, value) is not None:
+            failures.append(f"{name} is not {kind}")
+        else:
+            values[option] = value
+    return values, failures
+
+
 # @spec ING-EP-018, ING-EP-046, ING-EP-047, ING-EP-048, ING-EP-049
 # @spec ING-EP-050, ING-EP-051, ING-EP-053, ING-EP-032, ING-ADM-018
 # @spec ING-NIMWS-012
-def parse_config(additional_config: Mapping[str, Any] | None) -> FrontendConfig:
+def parse_config(
+    additional_config: Mapping[str, Any] | None,
+    environ: Mapping[str, str] | None = None,
+) -> FrontendConfig:
     """Read and validate the ``riva_frontend`` options.
+
+    ``environ`` gives the long-file options' variables; an option wins over
+    its variable, with a warning when they differ.
 
     An absent key or option means its default. An unknown key, an explicit
     ``null``, a number that is not finite and positive, a non-integer for an
@@ -280,8 +365,8 @@ def parse_config(additional_config: Mapping[str, Any] | None) -> FrontendConfig:
         section = additional_config[PLUGIN_KEY]
     if not isinstance(section, Mapping):
         raise ConfigError([f"{PLUGIN_KEY} must be a JSON object"])
-    failures: list[str] = []
     values: dict[str, Any] = {}
+    defaults, failures = _read_environment(environ or {})
     for option, value in section.items():
         if option not in _OPTIONS:
             failures.append(f"{_named(str(option))} is not an option")
@@ -295,7 +380,16 @@ def parse_config(additional_config: Mapping[str, Any] | None) -> FrontendConfig:
                 failures.append(failure)
     if failures:
         raise ConfigError(failures)
-    config = FrontendConfig(**values)
+    for name, option in _ENVIRONMENT_OPTIONS.items():
+        if option not in defaults or option not in values:
+            continue
+        if values[option] != defaults[option]:
+            _LOG.warning(
+                "%s and the environment variable %s differ; the option applies",
+                _named(option),
+                name,
+            )
+    config = FrontendConfig(**{**defaults, **values})
     relations = _relation_failures(dataclasses.asdict(config))
     if relations:
         raise ConfigError(relations)

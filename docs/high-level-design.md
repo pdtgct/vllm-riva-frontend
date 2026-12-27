@@ -163,7 +163,9 @@ owners from the moment core sets it, before or without a `drain` call.
   (returns `None`), `flush` (returns the terminal segment report), `finish`, `abort`, `release` and
   synchronous `teardown`. A factory that declares `supports_transcribe_file` also offers
   `transcribe_file(samples, *, locale, ...)`, which takes `open`'s options and returns a file's
-  per-utterance finals (files leaf, The session path).
+  per-utterance finals (files leaf, The session path). A factory that declares
+  `supports_long_files` offers `transcribe_file(samples, *, locale)` for audio of any length (files
+  leaf, Long files).
 - **Cadence.** The cadence (the duration of audio the model processes per step) belongs to the
   model plugin, which runs every session and every complete file at the lookahead the server was
   started with, as a deployed Riva pipeline fixes its own. The frontend neither names nor reads a
@@ -298,8 +300,8 @@ owners from the moment core sets it, before or without a `drain` call.
 - **HTTP route.** The frontend's route is `POST /plugins/riva/v1/audio/transcriptions`, beside
   core's `POST /v1/audio/transcriptions`, which it leaves unchanged. After the
   ingress cap admits it, it reads the request body into memory up to a configured bound (larger
-  bodies get 413), parses the multipart form in memory with the frontend's bounded parser (no
-  filesystem), applies core's upload limit (`VLLM_MAX_AUDIO_CLIP_FILESIZE_MB`) to the file part as
+  bodies get 413), parses the multipart form in memory with the frontend's bounded parser,
+  applies core's upload limit (`VLLM_MAX_AUDIO_CLIP_FILESIZE_MB`) to the file part as
   core's route would, refuses `use_beam_search` and completion limits with 400, and takes a gate
   permit. On core's path it calls core's transcription service with the audio bytes and a
   request built with an in-memory upload, returns core's response or event stream as core's route
@@ -308,6 +310,10 @@ owners from the moment core sets it, before or without a `drain` call.
   decoder, within `unary_max_decoded_duration_seconds`, calls `transcribe_file`, and builds
   core's response shapes from the finals. The permit is held until the response body has been
   sent.
+  A file above core's upload or duration limit goes to a factory that declares
+  `supports_long_files`, and to nothing else: the route writes it to disk, decodes it there in a
+  child process and hands `transcribe_file` a read-only map of the samples (files leaf, Long
+  files). `Recognize` and core's route keep core's limits.
   `init_state` checks that the body bound covers core's upload limit. Core's serving class and
   decoder are internal, and RFC 2 documents the serving class as not yet a stable contract; the
   frontend pins what it uses with tests.
@@ -390,8 +396,12 @@ owners from the moment core sets it, before or without a `drain` call.
   it lands that limitation stands for ordinary requests. For a file that core serves as one
   input-driven stream (a model whose persistent state runs input-driven), core raises on an
   `error` finish instead of returning text.
-- **Audio never touches the filesystem.** The frontend buffers audio in memory only, within
-  configured bounds. Core's own file route is core's and spools large uploads as core does.
+- **Only a long file's audio touches the filesystem.** The frontend holds the audio of streams, of
+  `Recognize` and of ordinary files in memory only, within configured bounds. A file above core's
+  limits is written to a configured directory on a disk when long files are on: in files without a
+  name, readable by the server's user only, inside a disk budget, and gone when its request ends.
+  `long_files: false` restores the rule without exception. Core's own file route is core's and
+  spools large uploads as core does.
 - **Public sources.** The Riva and NIM surfaces are defined from public protocol, client and
   documentation sources and our own measurements.
 

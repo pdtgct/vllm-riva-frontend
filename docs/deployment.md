@@ -255,6 +255,81 @@ core's response shapes itself. In `verbose_json`, `avg_logprob`, `temperature` (
 (empty) and `no_speech_prob` (null) are not computed on this stream-packed file path;
 `stream=true` returns the whole text as one event. `Recognize` answers one result per utterance.
 
+## Files above vLLM's limits
+
+vLLM refuses an upload above 25 MB and audio above 600 s (`VLLM_MAX_AUDIO_CLIP_FILESIZE_MB`,
+`VLLM_MAX_AUDIO_DECODE_DURATION_S`). The frontend's file route takes longer files when the model
+plugin's session factory declares `supports_long_files`. Core's `POST /v1/audio/transcriptions` keeps
+vLLM's limits, and `Recognize` its own (`unary_max_encoded_audio_bytes`,
+`unary_max_decoded_duration_seconds`).
+
+**Such a file is written to disk while it is transcribed.** The upload and its decoded samples (230 MB
+an hour) go to files that have no name and that only the server's user can read. Their space is freed
+when the last use of them ends. That is normally the end of the request, later if the model plugin
+keeps the samples, and at the latest the end of the server. Audio within vLLM's limits stays in memory,
+with one exception: a file whose packets do not tell its length is decoded on the disk to find out.
+
+This is on by default. To turn it off, so that no audio reaches a disk, use either form:
+
+```bash
+export RIVA_FRONTEND_LONG_FILES=false
+```
+
+```json
+{"riva_frontend": {"long_files": false}}
+```
+
+The startup log says whether long files are on, with the directory and the budget, or why they are off.
+
+| Option in `riva_frontend` | Environment variable | Default | Meaning |
+| --- | --- | --- | --- |
+| `long_files` | `RIVA_FRONTEND_LONG_FILES` | `true` | the switch; the variable takes `true`, `false`, `1` or `0` |
+| `long_file_directory` | `RIVA_FRONTEND_LONG_FILE_DIRECTORY` | the system's temporary directory (`TMPDIR`) | where the files are written |
+| `long_file_disk_bytes` | `RIVA_FRONTEND_LONG_FILE_DISK_BYTES` | 17179869184 (16 GiB) | what all long files may use together |
+| `long_file_min_free_bytes` | `RIVA_FRONTEND_LONG_FILE_MIN_FREE_BYTES` | a tenth of the disk | free space that must stay on the disk |
+| `long_file_max_concurrent` | `RIVA_FRONTEND_LONG_FILE_MAX_CONCURRENT` | 8 | long files at once |
+| `long_file_max_duration_seconds` | `RIVA_FRONTEND_LONG_FILE_MAX_DURATION_SECONDS` | none | longest file |
+| `long_file_upload_timeout` | `RIVA_FRONTEND_LONG_FILE_UPLOAD_TIMEOUT` | 120 | seconds in which an upload above vLLM's limit must deliver its next 1 MiB, once `http_body_read_timeout` has passed |
+| `long_file_decode_timeout` | `RIVA_FRONTEND_LONG_FILE_DECODE_TIMEOUT` | 120 | seconds without decoder progress before the request fails |
+
+An option wins over its variable, and a warning names both when they differ. A value that cannot be
+read stops the server, and so does a variable that begins with `RIVA_FRONTEND_LONG_FILE` and is not in
+the table.
+
+- **The directory** must be on a disk. If you name one that is missing, not writable or in memory
+  (tmpfs), the server does not start. If the default one is unsuitable, the server starts with long
+  files off and logs a warning.
+- **In a container** the temporary directory is usually the container's writable layer. Kubernetes counts
+  that layer against the pod's `ephemeral-storage` limit and evicts a pod that exceeds it. Mount a volume,
+  name it in `long_file_directory`, and set `long_file_disk_bytes` below its size. The budget is one
+  server's: it does not see other servers on the same disk, but `long_file_min_free_bytes` does.
+- **Concurrency.** Each long file also takes one of `max_file_owners`, which defaults to
+  `max_concurrent_files` plus 2. Raise it when several long files are to run beside ordinary ones. A
+  long file takes no place of `max_concurrent_files`.
+- **Proxies.** A proxy in front must allow the upload's size and a response that takes as long as the
+  transcription, because nothing is sent before the end. In nginx, for example, these are
+  `client_max_body_size`, `proxy_read_timeout` and `proxy_request_buffering`; a proxy that buffers
+  requests writes the audio to its own disk.
+- **Ordinary files.** While long files are on, the frontend adds up the durations of the packets of every
+  upload before it goes on: some tens of milliseconds for a file of ten minutes. If that fails, or takes
+  more than 10 s, the server logs a warning and treats the file as an ordinary one. A file whose packets
+  do not tell its length takes one of the `long_file_max_concurrent` places while it is decoded. If there
+  is no place, budget or space for it, or it cannot be decoded, it is an ordinary file too.
+
+What a refused client receives, and what to do:
+
+| Answer | Cause | Action |
+| --- | --- | --- |
+| 503 `busy` that names `long_file_max_concurrent` or `long_file_disk_bytes` | the places or the budget are in use | retry later, or raise the option |
+| 503 `busy` that names `long_file_min_free_bytes`, or says that the disk is full | the disk is nearly full | free space, or name another directory |
+| 413 `request_too_large` | one file is above the whole budget or `long_file_max_duration_seconds` | raise the option, or split the file |
+| 408 `request_timeout` | the upload stalled | check the client and the proxy |
+| 504 `request_timeout` that names `long_file_decode_timeout` | the decoder stalled | check the disk; a damaged file can cause it |
+| 400 `invalid_audio` | the file cannot be decoded to its end | check the file |
+
+The server logs a warning with the reason for each 503. A 503 before that, without one of these names,
+comes from `max_file_owners` or `load_shed_max_sessions`.
+
 ## Authentication and exposure
 
 Under `--api-key`, the frontend's path-scoped middleware applies core's token check to every HTTP

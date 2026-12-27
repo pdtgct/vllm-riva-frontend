@@ -33,8 +33,9 @@ Principles:
   make streams refuse admission.
 - **Unsupported is refused, not ignored.** A request feature the file path cannot honour is
   answered explicitly before a permit is taken.
-- **Audio never touches the filesystem.** The frontend holds a request's audio in memory only,
-  within configured bounds.
+- **Only a long file's audio touches the filesystem.** The frontend holds a request's audio in
+  memory only, within configured bounds, except for a file above core's limits when long files are
+  on (Long files, below).
 - **Bounded and owned.** A file request is an owner task; its reads and waits are finite; a client
   disconnect releases everything it held.
 
@@ -187,8 +188,8 @@ The route runs in this order, each step before the next:
    discards only bounded memory.
 4. **Parse**: the raw ASGI body chunks feed `python-multipart.MultipartParser` callbacks directly.
    The route calls no `request.form()`, uses no file-object `FormParser` and no helper permitted to
-   spool, so nothing reaches the filesystem. The one file part goes to a bounded in-memory buffer,
-   text parts to separately bounded buffers.
+   spool. The one file part goes to a bounded in-memory buffer, text parts to separately bounded
+   buffers. Nothing reaches the filesystem, except the file part of a long file (Long files, below).
 5. **Validate and guard**: field set, locale, core's upload limit, then the guard.
 6. **Permit** (the gate), then **call** core's service.
 
@@ -453,7 +454,8 @@ which bound applies on each path (vehicle leaf, Deployment).
 
 **Memory.** Request audio is held in bounded memory; no filesystem write, local spool or retained
 upload artifact is created on success, rejection, cancellation, disconnect, shutdown or failure.
-The same holds for the file route's whole request path. Client fixture reads and test-result writes
+The same holds for the file route's whole request path, except for a long file, which leaves nothing
+behind on any of these endings (Long files, below). Client fixture reads and test-result writes
 are outside this prohibition.
 
 ## The session path
@@ -521,6 +523,99 @@ What differs:
   processed when the utterance closed. A file without a final answers one empty result over the
   whole file.
 
+## Long files
+
+Core refuses an upload above `VLLM_MAX_AUDIO_CLIP_FILESIZE_MB` and audio above
+`VLLM_MAX_AUDIO_DECODE_DURATION_S`. A model plugin may be able to transcribe longer files, for
+example window by window. Its session factory then declares `supports_long_files` and offers
+`transcribe_file(samples, *, locale)` for audio of any length. The declaration is separate from
+`supports_transcribe_file`, so ordinary files may stay on core's service.
+
+Only the frontend's file route takes long files, and only when `long_files` is true and the factory
+declares them. Otherwise nothing in this section happens: no packet is read, no process starts and
+no directory is checked. What the other sections say of the body limits, the permit and the
+execution deadline holds for a long file as this section changes it.
+
+```mermaid
+flowchart TD
+  body[Read the body] --> size{Above core's<br/>upload limit?}
+  size -- yes --> disk[Rest of the upload goes to disk]
+  size -- no --> packets{Duration by<br/>its packets?}
+  packets -- within core's limit --> ordinary[Ordinary file]
+  packets -- above it --> disk
+  packets -- cannot tell --> disk
+  disk --> decode[Decode to disk in a child process]
+  decode -- "packets could not tell,<br/>within core's limit" --> ordinary
+  decode --> call[transcribe_file on a map of the samples]
+```
+
+**Which file is long.** The first of two tests is the size: the parser hands the file part to the
+disk as soon as it is above core's upload limit. The second is the duration of an upload that
+stayed in memory, which the durations of its packets give without a decode. A packet without a
+duration, or packets whose sum and last end are more than 1 s apart, cannot tell; then the decode
+does, and a file that ends within core's limit goes the ordinary way. A container's own statement of
+its duration is not used, because a client writes it.
+
+Ordinary files must not get worse because long files are on, so this test runs in the server, on a
+thread. Core opens the same bytes in the same process, with the same library, whenever libsndfile
+cannot read them, so an attacker gains nothing by it. The end is measured from the first packet, as
+some containers do not start at zero. The pass stops at the first packet above the limit. It gives up,
+as if the packets could not tell, after more packets than a file within the limit can have (one each
+2.5 ms, the shortest of a codec in use). At most four passes run at once, each on a daemon thread of
+its own, not on the executor that core's decodes and the disk work share, because a native call that is
+stuck cannot be stopped. Such a pass keeps its turn, and its upload in memory, until the call returns.
+While all four are stuck, files go to core at once, with one warning. A pass that fails or takes more than 10 s leaves the file an
+ordinary one, with a warning. So does a file of unknown length for which there is no place, budget or
+space, or which the decoder refuses: core accepts or refuses it as before.
+
+**The upload.** Body bytes go to disk in blocks of 1 MiB, each after its budget and the disk's free
+space allow it. An upload of hours may take longer than `http_body_read_timeout`, so each block written
+lets the read last `long_file_upload_timeout` from then on, if that is later. Bytes that fill no block
+do not count: a client that sends one byte a minute would otherwise hold its owner for ever. A declared
+length gives no time either, because it proves nothing. The rest of the body stays within
+`http_multipart_envelope_max_bytes`, however the server cuts the body into chunks.
+
+**The decoder.** A thread that decodes cannot be stopped, and a decoder of untrusted input should
+not be able to end the server. So one child process a file decodes. It
+imports PyAV and numpy, and neither vLLM nor torch; it closes every descriptor but its own; it
+gives FFmpeg a list of allowed containers and no protocol, so that a playlist cannot name another
+file. It asks before it writes each block, and the server answers once the budget allows it. It
+averages the channels and resamples to 16 kHz as core's decoder does, and refuses a sample that is
+not finite. A small file can state a sample rate of 1 Hz and become gigabytes, so it resamples in slices
+of about one block, and on Linux it bounds its own memory to 1 GiB above what its imports hold. The
+server kills it at a refusal, at a disconnect and when it gives no message for
+`long_file_decode_timeout`. It ends when the server does: on Linux by the parent-death signal, elsewhere when
+its standard input closes.
+
+**The disk.** Both files, the upload and the samples, are created with `mkstemp` (mode 0600) and
+unlinked as soon as they are open. Their space therefore returns when the last descriptor and map
+close, also after a crash. The upload is closed after the decode. The budget
+(`long_file_disk_bytes`) is reserved before each write, for all requests together. What other
+programs write is seen as the disk's free space (`long_file_min_free_bytes`), from which the bytes
+already granted to other long files and not yet written are taken off. The decoder has written a
+grant when it asks for the next one.
+
+**What a request holds.**
+
+| Held | Taken | Freed |
+| --- | --- | --- |
+| Ingress admission and file-owner slot | at the request's start, as for every file | when the request and its children have ended |
+| A place (`long_file_max_concurrent`) | when the file goes to disk; with none free the request is refused at once, or goes to core if its length is unknown | when the decoder and the call have ended |
+| Disk budget | with each block | when the file is closed, for the samples when their map is gone too |
+| File-gate permit | never: the factory bounds its own windows | |
+
+`file_execution_timeout` does not bound the call, whose length follows the file's; the factory
+bounds each window. A disconnect, a failure, a shutdown and a second cancellation end the child or
+the call and free everything in the table. The response is built only from a finished
+call, as on the session path, so no partial transcript is ever sent.
+
+**Refusals.** `busy` (503, `authority: load_shed`): no free place, budget or disk space.
+`request_too_large` (413): one file above the whole budget or above
+`long_file_max_duration_seconds`. `request_timeout`: a stalled upload (408) or a stalled decoder
+(504). `invalid_audio` (400): the decoder cannot read the file to its end. `internal` (500): the
+child ended on its own. The fields refused on the session path are refused here before the decode,
+or after it when only the decode could tell that the file is long.
+
 ## Memory per owner
 
 A file owner holds these simultaneous copies, all bounded by configuration. These are the counted
@@ -552,7 +647,9 @@ stub that reads the bytes and returns a transcript, and measures the increase of
 traced peak over the baseline taken before the request (numpy buffers are traced). The default
 total is `max_file_owners` times the bound: 3 to 6 owners (the derived gate of 1 to 4 permits plus
 2 waiters), at most 768 MiB. Core's own decode memory is bounded by core's limits and is not part
-of this budget.
+of this budget. A long file holds at most what an ordinary file holds during its ingestion: core's
+upload limit and one block, or the whole upload when only its duration is above the limit. Its
+samples are in the page cache, which the kernel can take back.
 
 ## Equivalence
 
@@ -604,6 +701,8 @@ failure.
 | Locale on `Recognize` | `language_code` is the locale; exact in `vllm_xargs`; `language` set only for a supported language | Pass `language` and let the model map it | A Riva client that names a locale must get that locale; a guessed region changes transcripts silently |
 | Locale on the route | `language` forwarded unchanged; client `vllm_xargs` allowed with only `locale` | Exact-locale transport as for `Recognize` | OpenAI-style clients send languages, which the model maps; an explicit locale remains reachable through `locale` |
 | Upload limit | Core's `read_upload_with_limit` on the in-memory upload | A frontend limit | The same limit, message and status as core's route |
+| Files above core's limits | Written to disk by the route, decoded once in a child process, handed over as a read-only map | A shared memory segment; a pipe from the decoder to the factory; the decode in a thread | Eight hours are 1.8 GB of samples, which memory may not hold; the factory needs the end of the file before it can place its last windows; a thread cannot be stopped |
+| Long files by default | On when the factory declares them, off with one option or variable | Off by default | A model that takes long files should do so without configuration; an operator who may keep no audio on a disk needs one switch |
 | Upload object | In-memory (`BytesIO`) | `UploadFile` backed by a spooled file | Spooling writes large uploads to disk |
 | Re-raised core exceptions | Core's exception handlers deliver the HTTP error response; the re-raise ends the frontend's delivery obligation, and the cleanup continuation keeps the accounting until the frontend's and the core call's children settle; a returned `ErrorResponse` stays frontend-delivered and bounded | The frontend keeps ownership and bounds the response core's handler emits | Bounding the output of core's exception handlers would require wrapping core, which the port must not do; the accounting stays exact because it ends with the children, not with the send |
 | Permit release | When the response body is sent | When the service returns | A streaming response is still using the slot after the service returns |

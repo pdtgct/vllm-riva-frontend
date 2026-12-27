@@ -238,6 +238,7 @@ def test_runtime_dependencies_are_listed_and_riva_stubs_are_pinned() -> None:
         "numpy",
         "scipy",
         "python-multipart",
+        "av",
     ):
         assert required in names, f"missing runtime dependency {required}"
     assert "==" in names["nvidia-riva-client"], "the Riva stubs are pinned"
