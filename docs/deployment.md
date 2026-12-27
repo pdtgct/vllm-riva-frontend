@@ -25,7 +25,7 @@ vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b \
     --max-model-len 77000 \
     --shutdown-timeout 60 \
     --endpoint-plugin-drain-timeout 50 \
-    --additional-config '{"riva_frontend": {"grpc_bind": "0.0.0.0:50051", "deployment_image": "registry.example/riva-frontend:0.5.0rc3", "pin": "unspecified"}}'
+    --additional-config '{"riva_frontend": {"grpc_bind": "0.0.0.0:50051", "deployment_image": "registry.example/riva-frontend:0.5.0rc4", "pin": "unspecified"}}'
 ```
 
 One process serves:
@@ -229,7 +229,9 @@ The Parakeet Unified plugin has a second mode that is such a model. Its
 [quick start, step 7](https://github.com/pdtgct/vllm-parakeet-unified-plugin/blob/main/docs/quickstart.md#7-transcribe-whole-files)
 starts that mode with these three options and sends a file through each of the three routes. The plugin's
 [evidence](https://github.com/pdtgct/vllm-parakeet-unified-plugin/blob/main/docs/evidence.md#the-whole-file-mode-on-an-a40)
-gives its speed, accuracy and memory on one A40.
+gives its speed, accuracy and memory on one A40. That mode also takes
+[files above vLLM's limits](#files-above-vllms-limits) from plugin release v0.1.0rc4 on, and its command there
+has other numbers than the example above, because the parts of long files need engine slots too.
 
 If no installed model plugin serves the model (a Whisper server that names `riva_frontend` in
 `VLLM_PLUGINS`, for example), the frontend logs a warning and turns itself off, and the server starts
@@ -261,7 +263,11 @@ vLLM refuses an upload above 25 MB and audio above 600 s (`VLLM_MAX_AUDIO_CLIP_F
 `VLLM_MAX_AUDIO_DECODE_DURATION_S`). The frontend's file route takes longer files when the model
 plugin's session factory declares `supports_long_files`. Core's `POST /v1/audio/transcriptions` keeps
 vLLM's limits, and `Recognize` its own (`unary_max_encoded_audio_bytes`,
-`unary_max_decoded_duration_seconds`).
+`unary_max_decoded_duration_seconds`). One model plugin declares it today: Parakeet Unified from v0.1.0rc4 on, in
+its [whole-file mode](#models-that-serve-complete-files-only). In two runs on one A40,
+that mode transcribed a file of 3.9 hours at 326 and 331 times real time
+([evidence](https://github.com/pdtgct/vllm-parakeet-unified-plugin/blob/main/docs/evidence.md#files-above-vllms-limits-on-an-a40)).
+With other plugins, such files are refused as before, and nothing is written to disk.
 
 **Such a file is written to disk while it is transcribed.** The upload and its decoded samples (230 MB
 an hour) go to files that have no name and that only the server's user can read. Their space is freed
@@ -304,8 +310,9 @@ the table.
   name it in `long_file_directory`, and set `long_file_disk_bytes` below its size. The budget is one
   server's: it does not see other servers on the same disk, but `long_file_min_free_bytes` does.
 - **Concurrency.** Each long file also takes one of `max_file_owners`, which defaults to
-  `max_concurrent_files` plus 2. Raise it when several long files are to run beside ordinary ones. A
-  long file takes no place of `max_concurrent_files`.
+  `max_concurrent_files` plus 2. Raise it when several long files are to run beside ordinary ones, and keep
+  `load_shed_max_sessions` above it. A long file takes no place of `max_concurrent_files`, but the model plugin may
+  need engine slots for its parts: take `--max-num-seqs` from the plugin's quick start.
 - **Proxies.** A proxy in front must allow the upload's size and a response that takes as long as the
   transcription, because nothing is sent before the end. In nginx, for example, these are
   `client_max_body_size`, `proxy_read_timeout` and `proxy_request_buffering`; a proxy that buffers
