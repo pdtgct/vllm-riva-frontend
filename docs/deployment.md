@@ -265,7 +265,7 @@ plugin's session factory declares `supports_long_files`. Core's `POST /v1/audio/
 vLLM's limits, and `Recognize` its own (`unary_max_encoded_audio_bytes`,
 `unary_max_decoded_duration_seconds`). One model plugin declares it today: Parakeet Unified from v0.1.0rc4 on, in
 its [whole-file mode](#models-that-serve-complete-files-only). In two runs on one A40,
-that mode transcribed a file of 3.9 hours at 326 and 331 times real time
+that mode transcribed a file of 3.9 hours at 326 and 331 times real time, counted from the end of the upload
 ([evidence](https://github.com/pdtgct/vllm-parakeet-unified-plugin/blob/main/docs/evidence.md#files-above-vllms-limits-on-an-a40)).
 With other plugins, such files are refused as before, and nothing is written to disk.
 
