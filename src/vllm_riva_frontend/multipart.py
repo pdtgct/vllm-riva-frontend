@@ -2,7 +2,8 @@
 
 The file route reads its body itself instead of calling ``request.form()``:
 core's form parsing may spool a large upload to disk, and the frontend keeps
-request audio in memory only, inside configured bounds. Raw ASGI body chunks
+request audio in memory only, inside configured bounds, unless the route
+passes a ``Spool`` for files above core's upload limit. Raw ASGI body chunks
 feed ``python_multipart.MultipartParser`` callbacks as they arrive; the
 encoded body is never held whole. The one ``file`` part goes to an in-memory
 buffer that becomes the upload object handed to core without a copy, and
@@ -38,6 +39,7 @@ __all__ = [
     "parse_content_length",
     "parse_content_type",
     "parse_multipart",
+    "Spool",
 ]
 
 #: The name of the one part that carries the audio (core's request field).
@@ -52,6 +54,8 @@ _BOUNDARY_CHARS = frozenset(
     string.ascii_letters + string.digits + "'()+_,-./:=? "
 )
 _WHITESPACE = " \t"
+#: The file part's bytes that wait for one write to a ``Spool``.
+_SPOOL_BLOCK = 1024 * 1024
 
 
 class _Clock(Protocol):
@@ -64,6 +68,24 @@ class _Clock(Protocol):
 
 #: Starts a task; an owner passes one that keeps it under its record.
 Spawn = Callable[[Coroutine[Any, Any, Any]], asyncio.Future[Any]]
+
+
+class Spool(Protocol):
+    """Where the route puts a file part above ``memory_bytes``."""
+
+    @property
+    def memory_bytes(self) -> int:
+        """The bytes of a file part that stay in memory."""
+        ...
+
+    @property
+    def stall_timeout(self) -> float:
+        """The longest time without a body chunk once ``write`` was called."""
+        ...
+
+    async def write(self, data: bytes) -> None:
+        """Take the next bytes of the file part."""
+        ...
 
 
 @dataclass(frozen=True)
@@ -394,8 +416,11 @@ class _FormBuilder:
     ``FrontendError`` out of the parser's ``write``.
     """
 
-    def __init__(self, limits: MultipartLimits) -> None:
+    def __init__(
+        self, limits: MultipartLimits, spool: Spool | None = None
+    ) -> None:
         self.limits = limits
+        self.spool = spool
         self.form = MultipartForm()
         self.parts = 0
         self.ended = False
@@ -488,7 +513,10 @@ class _FormBuilder:
         size = end - start
         if part.is_file:
             self.file_bytes += size
-            if self.file_bytes > self.limits.envelope_max_bytes:
+            if (
+                self.spool is None
+                and self.file_bytes > self.limits.envelope_max_bytes
+            ):
                 raise FrontendError(
                     "request_too_large",
                     "the file part is above "
@@ -519,6 +547,24 @@ class _FormBuilder:
                 ) from None
             self.form.fields.append((part.name, value))
         self._part = None
+
+    # @spec ING-FILE-101
+    async def spill(self, *, last: bool = False) -> bool:
+        """Hand a file part above ``memory_bytes`` to the spool, in blocks.
+
+        Returns whether the file part goes to the spool.
+        """
+        spool, buffer = self.spool, self.form.file
+        if (
+            spool is None
+            or buffer is None
+            or self.file_bytes <= spool.memory_bytes
+        ):
+            return False
+        if buffer.tell() >= _SPOOL_BLOCK or (last and buffer.tell()):
+            self.form.file = _PartBuffer()
+            await spool.write(buffer.getvalue())
+        return True
 
     def end(self) -> None:
         self.ended = True
@@ -575,6 +621,19 @@ def _parser(boundary: bytes, builder: _FormBuilder) -> MultipartParser:
         ) from None
 
 
+class _ReadBound:
+    """When a body read fails: a fixed time, or ``stall`` after its progress."""
+
+    def __init__(self, clock: _Clock, deadline: float) -> None:
+        self._clock = clock
+        self.deadline = deadline
+        self.stall: float | None = None
+
+    def progress(self) -> None:
+        if self.stall is not None:
+            self.deadline = self._clock.monotonic() + self.stall
+
+
 # @spec ING-FILE-004, ING-FILE-037, ING-FILE-038, ING-HTTP-007, ING-HTTP-011
 # @spec ING-EP-106
 async def parse_multipart(
@@ -585,6 +644,8 @@ async def parse_multipart(
     deadline: float,
     clock: _Clock,
     spawn: Spawn | None = None,
+    spool: Spool | None = None,
+    declared: int | None = None,
 ) -> MultipartForm:
     """Read and parse the request body from ASGI ``receive``.
 
@@ -596,6 +657,11 @@ async def parse_multipart(
     ``spawn``, so an owner keeps both under its registry record; a
     cancellation of the caller cancels both and propagates.
 
+    With ``spool`` a file part above ``spool.memory_bytes`` goes there, and
+    ``envelope_max_bytes`` bounds the rest of the body. From then on, or from
+    the start when the ``declared`` length is above ``envelope_max_bytes``,
+    the read fails only after ``spool.stall_timeout`` without a body chunk.
+
     Raises:
         FrontendError: ``malformed_request`` for bad framing, a truncated
             body, a malformed part, a second or a missing file part;
@@ -605,18 +671,34 @@ async def parse_multipart(
         ClientDisconnect: The client disconnected before the body ended.
     """
     start = spawn or asyncio.ensure_future
-    reader = start(_read(receive, boundary, limits))
-    timer = start(clock.sleep(max(0.0, deadline - clock.monotonic())))
+    bound = _ReadBound(clock, deadline)
+    if spool is not None and (declared or 0) > limits.envelope_max_bytes:
+        bound.stall = spool.stall_timeout
+        bound.progress()
+    reader = start(_read(receive, boundary, limits, spool, bound))
     try:
-        await asyncio.wait({reader, timer}, return_when=asyncio.FIRST_COMPLETED)
+        while True:
+            timer = start(
+                clock.sleep(max(0.0, bound.deadline - clock.monotonic()))
+            )
+            try:
+                await asyncio.wait(
+                    {reader, timer}, return_when=asyncio.FIRST_COMPLETED
+                )
+            finally:
+                timer.cancel()
+            if reader.done() or bound.deadline <= clock.monotonic():
+                break
     finally:
-        timer.cancel()
         if not reader.done():
             reader.cancel()
     if not reader.done() or reader.cancelled():
         raise FrontendError(
             "request_timeout",
-            "the request body was not received within http_body_read_timeout",
+            "the request body was not received within http_body_read_timeout"
+            if bound.stall is None
+            else "the request body made no progress within "
+            "long_file_upload_timeout",
         )
     return typing.cast(MultipartForm, reader.result())
 
@@ -625,9 +707,11 @@ async def _read(
     receive: Callable[[], Awaitable[Mapping[str, Any]]],
     boundary: bytes,
     limits: MultipartLimits,
+    spool: Spool | None,
+    bound: _ReadBound,
 ) -> MultipartForm:
     """The body read of ``parse_multipart``, without its deadline."""
-    builder = _FormBuilder(limits)
+    builder = _FormBuilder(limits, spool)
     parser = _parser(boundary, builder)
     total = 0
     while True:
@@ -640,7 +724,8 @@ async def _read(
         body = message.get("body", b"")
         if body:
             total += len(body)
-            if total > limits.envelope_max_bytes:
+            kept = total if spool is None else total - builder.file_bytes
+            if kept > limits.envelope_max_bytes:
                 raise FrontendError(
                     "request_too_large",
                     "the request body is above "
@@ -650,7 +735,12 @@ async def _read(
                 parser.write(body)
             except MultipartParseError as exc:
                 raise _malformed(f"malformed multipart body: {exc}") from None
+            if spool is not None:
+                if await builder.spill():
+                    bound.stall = spool.stall_timeout
+                bound.progress()
         if not message.get("more_body", False):
             break
     parser.finalize()
+    await builder.spill(last=True)
     return builder.finish()

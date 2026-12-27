@@ -785,11 +785,20 @@ the key or of an option means its default. Validation is strict and runs in `ini
 
 - an unknown key fails, listing every unknown key;
 - an explicit `null` fails, naming the option; no option accepts `null` to mean "no limit" or "use
-  the default" (`grpc_keepalive_seconds` and `max_session_duration` mean "off" by omission);
+  the default" (`grpc_keepalive_seconds`, `max_session_duration` and
+  `long_file_max_duration_seconds` mean "off" by omission);
 - every number is finite and positive, integers where the table says so;
 - every failure names the plugin key `riva_frontend` and the offending option, and all failures are
   reported together;
 - the relations in the table hold.
+
+The options of long files can also be set with environment variables, so that a container's operator
+can turn them off or move them without a new command line. The variable is
+`RIVA_FRONTEND_` and the option in capitals. The option wins, with a warning when the two
+differ. A value that does not parse, an empty one included, fails; so does a variable that begins
+with `RIVA_FRONTEND_LONG_FILE` and names no option, because a misspelt switch would leave the disk
+in use. Exempt are the names that Kubernetes generates for a service. No failure shows an environment
+value.
 
 The set is deliberately the set of options with an operator-visible effect; protocol constants
 (timeouts of the model plugin, the resampler's window, the settle reserve) are not options.
@@ -828,6 +837,14 @@ The set is deliberately the set of options with an operator-visible effect; prot
 | `http_body_read_timeout` | 120 s | total time to read the request body |
 | `file_execution_timeout` | derived: `max(300 s, 2 * unary_max_decoded_duration_seconds)` | bound on core's execution of one file, `Recognize` and route |
 | `response_send_timeout` | 60 s | bound on each send and close, on the route and both streaming surfaces (clipped to the RPC deadline and the drain deadline) |
+| `long_files` | true | whether the file route takes files above core's limits, when the factory declares `supports_long_files` (files leaf, Long files); a boolean |
+| `long_file_directory` | the system's temporary directory (`TMPDIR`) | where they are written; a named directory that is unsuitable fails startup |
+| `long_file_disk_bytes` | 17,179,869,184 | disk budget of all long files: uploads and decoded samples |
+| `long_file_min_free_bytes` | a tenth of the disk | free space every write leaves on the disk |
+| `long_file_max_concurrent` | 8 | long files at once; each is also a file owner (`max_file_owners`) |
+| `long_file_max_duration_seconds` | none | longest file |
+| `long_file_upload_timeout` | 120 s | longest time without upload progress |
+| `long_file_decode_timeout` | 120 s | longest time without decoder progress |
 | `session_factory` | unset | entry-point name that selects one factory when several accept |
 | `resampler_identifier` | `scipy-poly-v1` | must equal the built-in identifier; a fixed fact |
 | `deployment_image`, `pin`, `precision_policy` | `unspecified`, `unspecified`, `fp32-bringup-v1` | deployment-owned identifiers shown by the metadata route |

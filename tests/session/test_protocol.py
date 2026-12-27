@@ -35,6 +35,7 @@ FACTORY_MEMBERS = frozenset(
         "supports_strip_punctuation",
         "supports_transcribe_file",
         "transcribe_file",
+        "supports_long_files",
         "open",
         "drain",
         "teardown_all",
@@ -48,6 +49,7 @@ OPTIONAL_FLAGS = frozenset(
         "supports_strip_punctuation",
         "supports_transcribe_file",
         "transcribe_file",
+        "supports_long_files",
     }
 )
 #: The lease members the frontend uses: ``teardown()`` is not one of them.

@@ -17,7 +17,8 @@ service:
   aborts the fixed engine request ID itself until the call has settled and
   releases the permit, the file-owner slot and the server-load count exactly
   once from a cleanup continuation registered with its record;
-* ``file_route``: the handler of the frontend's file route;
+* ``file_route``: the handler of the frontend's file route, which sends a
+  file above core's limits to disk and to the session factory (``long_files``);
 * ``recognize_file``: the ``Recognize`` execution path.
 """
 
@@ -25,10 +26,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import functools
 import io
 import json
 import logging
+import math
 import typing
 import uuid
 import wave
@@ -57,6 +60,7 @@ from vllm_riva_frontend.errors import (
     seam_error,
 )
 from vllm_riva_frontend.errors import catalog as default_catalog
+from vllm_riva_frontend.long_files import DecoderStalled, LongFile
 from vllm_riva_frontend.multipart import (
     MultipartLimits,
     _memory_upload,
@@ -86,6 +90,8 @@ __all__ = [
 ]
 
 _LOG = logging.getLogger(__name__)
+
+_T = typing.TypeVar("_T")
 
 #: Seconds between the repeated aborts of an unsettled engine request.
 ABORT_PERIOD = 0.25
@@ -595,7 +601,8 @@ class _Accounting:
     """What one file request holds, each released exactly once.
 
     The permit, the file-owner slot (the ingress admission), the server-load
-    count and, when this module registered it, the registry record.
+    count and, when this module registered it, the registry record. A file
+    above core's limits holds a ``LongFile`` in place of a permit.
     """
 
     def __init__(
@@ -613,6 +620,7 @@ class _Accounting:
         self.load_state = load_state
         self.owns_record = owns_record
         self.permit: Permit | None = None
+        self.long_file: LongFile | None = None
         self.released = False
 
     def release(self) -> None:
@@ -620,6 +628,7 @@ class _Accounting:
             return
         self.released = True
         for step in (
+            self._long_file,
             self._permit,
             self._admission,
             self._load,
@@ -629,6 +638,10 @@ class _Accounting:
                 step()
             except Exception:
                 _LOG.exception("releasing a file request's accounting failed")
+
+    def _long_file(self) -> None:
+        if self.long_file is not None:
+            self.long_file.close()
 
     def _permit(self) -> None:
         if self.permit is not None:
@@ -716,16 +729,20 @@ class SessionFile:
     call after the permit), ``options`` the call's keywords and ``render``
     the route's response for the returned transcript (``None`` for
     ``Recognize``, whose caller builds it). The owner takes ``audio`` once,
-    when it builds the call, so the call alone holds the upload.
+    when it builds the call, so the call alone holds the upload. A
+    ``long_file`` is decoded already: the owner maps it for the call.
     """
 
     factory: Any
     audio: np.ndarray | Callable[[], np.ndarray] | None
     options: dict[str, Any]
     render: Callable[[Any], Response] | None = None
+    long_file: LongFile | None = None
 
     def take_audio(self) -> np.ndarray | Callable[[], np.ndarray]:
         """Hand the audio over, keeping no reference."""
+        if self.long_file is not None:
+            return self.long_file.samples()
         audio, self.audio = self.audio, None
         assert audio is not None
         return audio
@@ -768,6 +785,10 @@ class FileRequestOwner:
     it), its failures are projected as the session's, and the route's
     response is ``session.render`` of the transcript. Every other rule is
     the same.
+
+    A ``session.long_file`` takes no permit, holding its own place instead,
+    and ``file_execution_timeout`` does not bound its call: the factory
+    bounds each of its windows (ING-FILE-104).
     """
 
     def __init__(
@@ -796,6 +817,7 @@ class FileRequestOwner:
         app state and ``session`` the file on the session path.
         """
         self._session = session
+        self._long_file = None if session is None else session.long_file
         self._service = service
         self._engine = engine_client
         self._config = config
@@ -890,7 +912,10 @@ class FileRequestOwner:
             assert raw_request is not None
             self._request_id = _engine_request_id(self._service, raw_request)
         try:
-            if not self._boundary():
+            if self._long_file is not None:
+                if not self._boundary() and not self._gate_closed():
+                    await self._execute(audio, request, raw_request)
+            elif not self._boundary():
                 permit = await self._take_permit()
                 if permit is not None:
                     self._accounting.permit = permit
@@ -909,6 +934,8 @@ class FileRequestOwner:
     ) -> None:
         self._execution_deadline = (
             self._clock.monotonic() + self._config.file_execution_timeout
+            if self._long_file is None
+            else math.inf
         )
         session = self._session
         if session is not None:
@@ -959,7 +986,10 @@ class FileRequestOwner:
         self._call = call
         # An engine death escalates whichever cause decides the response
         # (a disconnect or deadline may win the boundary).
-        call.start().add_done_callback(self._escalate_engine_death)
+        task = call.start()
+        task.add_done_callback(self._escalate_engine_death)
+        if self._long_file is not None:
+            task.add_done_callback(self._long_file.call_ended)
         await self._await_call()
         if self._cause is not None:
             return
@@ -1019,16 +1049,14 @@ class FileRequestOwner:
         if drain is not None and drain > now:
             bound = min(bound, drain)
         self._cleanup_by = bound
+        # A call exists only once its request holds a permit or, for a long
+        # file, its place.
         call = self._call
-        self._abort_needed = (
-            self._accounting.permit is not None
-            and call is not None
-            and (
-                not call.settled
-                if isinstance(call, file_session.SessionFileCall)
-                else not call.returned
-                or (call.generator is not None and not call.exhausted)
-            )
+        self._abort_needed = call is not None and (
+            not call.settled
+            if isinstance(call, file_session.SessionFileCall)
+            else not call.returned
+            or (call.generator is not None and not call.exhausted)
         )
         return True
 
@@ -1282,6 +1310,20 @@ class FileRequestOwner:
 
     # -- permit and call -------------------------------------------------------
 
+    def _gate_closed(self) -> bool:
+        """Refuse a long file where the gate would refuse a new waiter."""
+        gate = self._gate
+        if gate is None or not gate.closed:
+            return False
+        return self._select(
+            FileCause(
+                "failure",
+                FrontendError(
+                    "service_unavailable", "the server is shutting down"
+                ),
+            )
+        )
+
     async def _take_permit(self) -> Permit | None:
         gate = self._gate
         if gate is None:
@@ -1340,7 +1382,9 @@ class FileRequestOwner:
         execution = self._execution_deadline
         rpc = self._rpc_deadline
         deadline = execution if rpc is None else min(execution, rpc)
-        outcome = await self._wait(call.task, deadline)
+        outcome = await self._wait(
+            call.task, None if math.isinf(deadline) else deadline
+        )
         if outcome not in (_DONE, _TIMEOUT):
             return  # the client left or the owner was cancelled: recorded
         # A return or failure that is visible together with the client's
@@ -1706,7 +1750,7 @@ class FileRequestOwner:
                 if late:
                     _LOG.warning(
                         "the file call has not ended by the cleanup bound; "
-                        "the request keeps its permit until it does"
+                        "the request keeps its permit or place until it does"
                     )
                     await asyncio.wait(late)
             return
@@ -1831,6 +1875,7 @@ async def _refuse(
     error: FrontendError,
     *,
     record: Any = None,
+    status: int | None = None,
 ) -> None:
     """Send the route's own error in core's shape as one bounded send.
 
@@ -1840,9 +1885,10 @@ async def _refuse(
     awaits the send inline and owns it until it ends or is registered as a
     send without an owner (ING-EP-095); with one, the send is a child of
     the request's record. A send past its bound or a failed transport ends
-    delivery; a cancellation of the handler propagates.
+    delivery; a cancellation of the handler propagates. ``status`` replaces
+    the catalog's.
     """
-    status = _catalog(plugin).http_status(error.code)
+    status = status or _catalog(plugin).http_status(error.code)
     response = JSONResponse(error.http_body(status), status_code=status)
     messages: list[Message] = [
         _start(status, list(response.raw_headers)),
@@ -1951,11 +1997,17 @@ _GUARD = RequestGuard()
 
 
 async def _ingest(
-    plugin: Any, raw_request: Request, receive: Receive, record: Any
+    plugin: Any,
+    raw_request: Request,
+    receive: Receive,
+    record: Any,
+    long_file: LongFile | None,
 ) -> tuple[Any, bytes]:
     """Steps 2 to 5 of the route: content type to the guard.
 
-    The body read and its timer are children of the request's ``record``.
+    The body read and its timer are children of the request's ``record``. An
+    upload above core's limit goes to ``long_file``, if there is one, and the
+    returned audio is empty.
     """
     from vllm.entrypoints.speech_to_text.base.utils import (
         read_upload_with_limit,
@@ -1970,7 +2022,15 @@ async def _ingest(
             "the request needs one multipart/form-data Content-Type",
         )
     boundary = parse_content_type(values[0], limits)
-    parse_content_length(raw_request.headers, limits)
+    bounds = limits
+    if long_file is not None:
+        # The file part may fill the disk budget; the rest stays bounded.
+        bounds = dataclasses.replace(
+            limits,
+            envelope_max_bytes=limits.envelope_max_bytes
+            + config.long_file_disk_bytes,
+        )
+    declared = parse_content_length(raw_request.headers, bounds)
     form = await parse_multipart(
         receive,
         boundary,
@@ -1978,6 +2038,8 @@ async def _ingest(
         deadline=plugin.clock.monotonic() + config.http_body_read_timeout,
         clock=plugin.clock,
         spawn=functools.partial(surfaces.child, record),
+        spool=long_file,
+        declared=declared,
     )
     data = _form_data(form.fields)
     data["file"] = make_upload(form)
@@ -1986,44 +2048,66 @@ async def _ingest(
     error = _xargs_error(request, locales)
     if error is not None:
         raise error
-    audio = await read_upload_with_limit(request.file)
+    audio = b""
+    if long_file is None or not long_file.spooled:
+        audio = await read_upload_with_limit(request.file)
     error = _GUARD.check(request, locales=locales)
     if error is not None:
         raise error
     return request, audio
 
 
-# @spec ING-FILE-093, ING-FILE-094
-def _session_file(plugin: Any, request: Any, audio: bytes) -> SessionFile:
-    """The route's file on the session path, checked, with its decode.
-
-    Runs before the permit, after the guard. The upload is decoded inside
-    the call, after the permit, on a worker thread with core's decoder,
-    within the file duration bound (``SessionFileCall``).
+# @spec ING-FILE-093
+def _route_options(plugin: Any, request: Any) -> file_session.RouteOptions:
+    """Check the route's request for the session path.
 
     Raises:
         FrontendError: A refusal of the request.
     """
-    factory = plugin.factory
-    service = getattr(plugin, "transcription", None)
     models = getattr(
         getattr(plugin, "state", None), "openai_serving_models", None
     )
     is_base = getattr(models, "is_base_model", None)
-    options = file_session.route_options(
+    service = getattr(plugin, "transcription", None)
+    return file_session.route_options(
         request,
-        factory=factory,
+        factory=plugin.factory,
         served_model=getattr(plugin, "served_model", None),
         locale_language=locale_language,
         is_served=is_base if callable(is_base) else None,
         force_usage=bool(getattr(service, "enable_force_include_usage", False)),
     )
-    decode = functools.partial(
-        file_session.decode_upload,
-        audio,
-        max_duration_s=float(plugin.config.unary_max_decoded_duration_seconds),
-        max_decode_bytes=getattr(service, "max_audio_decode_bytes", None),
-    )
+
+
+# @spec ING-FILE-094
+def _session_file(
+    plugin: Any,
+    options: file_session.RouteOptions,
+    audio: bytes,
+    long_file: LongFile | None = None,
+) -> SessionFile:
+    """The route's file on the session path, with its decode.
+
+    Runs before the permit, after the guard. The upload is decoded inside
+    the call, after the permit, on a worker thread with core's decoder,
+    within the file duration bound (``SessionFileCall``). A ``long_file`` is
+    decoded already.
+    """
+    factory = plugin.factory
+    decode = None
+    if long_file is None:
+        decode = functools.partial(
+            file_session.decode_upload,
+            audio,
+            max_duration_s=float(
+                plugin.config.unary_max_decoded_duration_seconds
+            ),
+            max_decode_bytes=getattr(
+                getattr(plugin, "transcription", None),
+                "max_audio_decode_bytes",
+                None,
+            ),
+        )
     return SessionFile(
         factory=factory,
         audio=decode,
@@ -2031,7 +2115,47 @@ def _session_file(plugin: Any, request: Any, audio: bytes) -> SessionFile:
             factory, locale=options.locale, word_time_offsets=options.words
         ),
         render=functools.partial(file_session.route_response, options),
+        long_file=long_file,
     )
+
+
+# @spec ING-FILE-100, ING-FILE-103
+async def _long_session(
+    plugin: Any, request: Any, audio: bytes, long_file: LongFile
+) -> SessionFile | None:
+    """The file as a long one, decoded, or ``None`` for an ordinary one.
+
+    ``audio`` is an upload that stayed in memory. Its packets tell whether it
+    lasts longer than core allows. When they cannot, a decode to disk does,
+    and a file within core's limit then goes the ordinary way, so a request
+    that only a long file is refused for is refused after that decode.
+
+    Raises:
+        FrontendError: A refusal of the request, or a failed decode.
+    """
+    spooled = long_file.spooled
+    long: bool | None = True
+    if not spooled:
+        long = await plugin.long_files.exceeds_duration(audio)
+        if long is False:
+            return None
+    options, refusal = None, None
+    try:
+        options = _route_options(plugin, request)
+    except FrontendError as error:
+        if long:
+            raise
+        refusal = error
+    if not spooled:
+        await long_file.write(audio)
+    seconds = await long_file.decode()
+    if not spooled and seconds <= plugin.long_files.duration_limit:
+        long_file.close()
+        return None
+    if refusal is not None:
+        raise refusal
+    assert options is not None
+    return _session_file(plugin, options, b"", long_file)
 
 
 async def _watch_disconnect(receive: Receive) -> None:
@@ -2042,7 +2166,33 @@ async def _watch_disconnect(receive: Receive) -> None:
             return
 
 
+def _retrieve(task: asyncio.Future[Any]) -> None:
+    if not task.cancelled():
+        task.exception()
+
+
+async def _unless_gone(
+    work: asyncio.Future[_T], watcher: asyncio.Future[None]
+) -> _T:
+    """The result of ``work``, which is cancelled when the client leaves.
+
+    Raises:
+        ClientDisconnect: The client disconnected first.
+    """
+    try:
+        both: set[asyncio.Future[Any]] = {work, watcher}
+        await asyncio.wait(both, return_when=asyncio.FIRST_COMPLETED)
+        if watcher.done():
+            raise ClientDisconnect
+        return work.result()
+    finally:
+        # An error that the client's leaving hides needs no log line.
+        work.add_done_callback(_retrieve)
+        work.cancel()
+
+
 # @spec ING-FILE-083, ING-FILE-082, ING-FILE-086, ING-FILE-090, ING-EP-106
+# @spec ING-FILE-104
 async def _serve_file_request(
     plugin: Any, raw_request: Request, receive: Receive, send: Send
 ) -> None:
@@ -2094,20 +2244,47 @@ async def _serve_file_request(
     )
     owner: FileRequestOwner | None = None
     watcher: asyncio.Future[None] | None = None
+    long_file: LongFile | None = None
+    if getattr(plugin, "long_files", None) is not None:
+        long_file = accounting.long_file = LongFile(plugin.long_files)
     try:
         session: SessionFile | None = None
         try:
-            request, audio = await _ingest(plugin, raw_request, receive, record)
-            if getattr(plugin, "file_path", None) == file_session.SESSION:
-                session = _session_file(plugin, request, audio)
+            request, audio = await _ingest(
+                plugin, raw_request, receive, record, long_file
+            )
+            if long_file is not None:
+                watcher = surfaces.child(record, _watch_disconnect(receive))
+                session = await _unless_gone(
+                    surfaces.child(
+                        record, _long_session(plugin, request, audio, long_file)
+                    ),
+                    watcher,
+                )
+            if (
+                session is None
+                and getattr(plugin, "file_path", None) == file_session.SESSION
+            ):
+                session = _session_file(
+                    plugin, _route_options(plugin, request), audio
+                )
+            if session is not None:
                 # Only the call's decode keeps the upload: the request (with
                 # its upload object) and this reference go now.
                 request, audio = None, b""
         except FrontendError as error:
-            await _refuse(plugin, send, error, record=record)
+            if long_file is not None:
+                long_file.close()
+            await _refuse(
+                plugin,
+                send,
+                error,
+                record=record,
+                status=504 if isinstance(error, DecoderStalled) else None,
+            )
             return
         except ClientDisconnect:
-            return  # only bounded multipart memory is dropped
+            return  # bounded multipart memory and a long file are dropped
         except asyncio.CancelledError:
             if not _cancelled_by_plugin(plugin, record, rpc=False):
                 raise
@@ -2123,7 +2300,8 @@ async def _serve_file_request(
                 record=record,
             )
             return
-        watcher = surfaces.child(record, _watch_disconnect(receive))
+        if watcher is None:
+            watcher = surfaces.child(record, _watch_disconnect(receive))
         owner = FileRequestOwner(
             service=state.openai_serving_transcription,
             engine_client=state.engine_client,

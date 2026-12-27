@@ -11,7 +11,9 @@ readme = "README.md"
 requires-python = ">=3.11,<3.15"
 license = "Apache-2.0"
 # @spec ING-EP-002, ING-EP-021 (no vLLM or model-plugin dependency)
+# PyAV decodes files above vLLM's limits, in a process of its own.
 dependencies = [
+    "av>=14",
     "grpcio>=1.60",
     "grpcio-health-checking>=1.60",
     "grpcio-reflection>=1.60",
@@ -115,6 +117,8 @@ disallow_incomplete_defs = false
 
 [[tool.mypy.overrides]]
 module = [
+    "av",
+    "av.*",
     "grpc",
     "grpc.*",
     "grpc_health",

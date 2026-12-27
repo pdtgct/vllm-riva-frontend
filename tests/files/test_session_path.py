@@ -570,7 +570,9 @@ async def test_the_execution_deadline_cancels_the_call(session_env):
     block = Block()
     env.file_factory.file_script.append(block)
     exchange = env.request([], file=_sine_wav()).start()
-    await until(lambda: block.entered.is_set(), what="transcribe_file")
+    # The decode runs on a thread: wait without polling, which would take the
+    # interpreter from it, and for as long as a slow machine may need.
+    await asyncio.wait_for(block.entered.wait(), timeout=30)
     await env.clock.advance(env.plugin.config.file_execution_timeout + 0.1)
     await exchange.finish()
     assert exchange.status == 504, exchange.body

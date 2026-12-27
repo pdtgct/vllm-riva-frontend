@@ -163,6 +163,12 @@ class SessionFactory(Protocol):
     do, and a cancellation of the awaiting task ends its stream. Both
     complete-file entries call it when declared (files leaf); it is not a
     protocol member either.
+
+    A factory that declares ``supports_long_files`` offers
+    ``async transcribe_file(samples, *, locale)`` for audio of any length,
+    with ``word_time_offsets`` and ``punctuation_cleanup`` where it declares
+    them. ``samples`` is a read-only memory map; the file route's long files
+    go there (files leaf), whatever ``supports_transcribe_file`` says.
     """
 
     locales: frozenset[str]

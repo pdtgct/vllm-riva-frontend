@@ -22,6 +22,7 @@ import importlib.metadata
 import inspect
 import logging
 import math
+import os
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -68,6 +69,7 @@ __all__ = [
 
 if TYPE_CHECKING:
     from vllm_riva_frontend.grpc import NonOwnerCalls
+    from vllm_riva_frontend.long_files import LongFiles
 
 logger = logging.getLogger(__name__)
 
@@ -721,6 +723,8 @@ class RivaFrontendPlugin:
         self.streams_enabled = False
         self.files_enabled = False
         self.file_path: str | None = None
+        # The files above core's limits, when they are on (ING-FILE-098).
+        self.long_files: LongFiles | None = None
         self.transcription: Any = None
         self.provenance: DeploymentProvenance | None = None
         self.factory: Any = None
@@ -894,27 +898,24 @@ class RivaFrontendPlugin:
         if not isinstance(additional, Mapping):
             additional = {}
 
-        config = parse_config(additional)
+        config = parse_config(additional, os.environ)
         tasks = await engine_client.get_supported_tasks()
         self.streams_enabled = "realtime" in tasks
         inputs = (config, state, args, envs, AuthenticationMiddleware)
-        if self.streams_enabled:
-            if self._collisions:
-                raise StartupError(self._collisions)
-            await self._initialize(*inputs)
-            return
-        try:
-            await self._discover_factory(engine_client, config)
-        except NoSessionFactoryError as error:
-            self._turn_off(error)
-            return
+        if not self.streams_enabled:
+            try:
+                await self._discover_factory(engine_client, config)
+            except NoSessionFactoryError as error:
+                self._turn_off(error)
+                return
         try:
             if self._collisions:
                 raise StartupError(self._collisions)
             await self._initialize(*inputs)
         except BaseException as error:
             factory, self.factory, self.servicer = self.factory, None, None
-            await self._settle_failed([factory], error)
+            if factory is not None:
+                await self._settle_failed([factory], error)
             raise
 
     # @spec ING-EP-118
@@ -956,13 +957,13 @@ class RivaFrontendPlugin:
         self.capacity = _engine_capacity(vllm_config)
 
         service = getattr(state, "openai_serving_transcription", None)
+        upload_limit = int(envs.VLLM_MAX_AUDIO_CLIP_FILESIZE_MB * 1024 * 1024)
+        decode_limit = float(envs.VLLM_MAX_AUDIO_DECODE_DURATION_S)
         config = self._size_file_service(
             config,
             service,
-            upload_limit=int(
-                envs.VLLM_MAX_AUDIO_CLIP_FILESIZE_MB * 1024 * 1024
-            ),
-            decode_limit=float(envs.VLLM_MAX_AUDIO_DECODE_DURATION_S),
+            upload_limit=upload_limit,
+            decode_limit=decode_limit,
         )
         self.config = config
         self.transcription = service
@@ -989,6 +990,9 @@ class RivaFrontendPlugin:
         if self.factory is None:
             await self._discover_factory(engine_client, config)
         self._select_file_path(service)
+        self._open_long_files(
+            config, upload_limit, _core_decode_limit(service, decode_limit)
+        )
 
         # Core's launcher reads --shutdown-timeout from vllm_config and
         # --endpoint-plugin-drain-timeout from app.state.args; an unset drain
@@ -1103,6 +1107,33 @@ class RivaFrontendPlugin:
             if path == SESSION
             else "core's transcription service",
         )
+
+    # @spec ING-FILE-098
+    def _open_long_files(
+        self, config: FrontendConfig, upload_limit: int, decode_limit: float
+    ) -> None:
+        """Turn on files above core's limits where the factory takes them."""
+        from vllm_riva_frontend.file_session import SESSION
+        from vllm_riva_frontend.lease import supports
+        from vllm_riva_frontend.long_files import open_long_files
+
+        if not self.files_enabled:
+            return
+        if not supports(self.factory, "long_files"):
+            reason = "the session factory does not declare supports_long_files"
+        elif not config.long_files:
+            reason = "long_files is false"
+        else:
+            self.long_files = open_long_files(
+                config,
+                clock=self.clock,
+                upload_limit=upload_limit,
+                duration_limit=config.unary_max_decoded_duration_seconds
+                if self.file_path == SESSION
+                else decode_limit,
+            )
+            return
+        logger.info("%s: long files are off: %s", PLUGIN_KEY, reason)
 
     @staticmethod
     def _warn_inherited_sampling(service: Any) -> None:

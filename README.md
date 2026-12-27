@@ -13,7 +13,9 @@ One `vllm serve` process, with this plugin and a streaming model plugin installe
   Riva Realtime client reaches it with `--server host:port/plugins/riva`;
 - **complete files** at `POST /plugins/riva/v1/audio/transcriptions`: the transcription request and
   response of core's route, behind the frontend's ingress cap, file gate, request guard and bounded
-  in-memory multipart parser;
+  in-memory multipart parser; with a model plugin that takes long files, also files above vLLM's
+  upload and duration limits, which go through a disk
+  ([deployment guide](docs/deployment.md#files-above-vllms-limits));
 - the NIM **operational routes** `/plugins/riva/v1/health/ready`, `/plugins/riva/v1/health/live`,
   `/plugins/riva/v1/version` and `/plugins/riva/v1/metadata`.
 

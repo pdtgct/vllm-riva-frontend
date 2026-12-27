@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from typing import Any
 
@@ -378,3 +379,176 @@ def test_deployment_provenance_is_built_from_the_four_fields() -> None:
     assert sorted(map(str, fields)) == sorted(
         ["img:1", "abc1234def", "fp32-bringup-v1", "scipy-poly-v1"]
     )
+
+
+# ------------------------------------------------------------ long files
+
+LONG_FILE_DEFAULTS = {
+    "long_files": True,
+    "long_file_directory": None,
+    "long_file_disk_bytes": 16 * 1024**3,
+    "long_file_min_free_bytes": None,
+    "long_file_max_concurrent": 8,
+    "long_file_max_duration_seconds": None,
+    "long_file_upload_timeout": 120,
+    "long_file_decode_timeout": 120,
+}
+
+
+def parse_with(
+    environ: dict[str, str], options: dict[str, Any] | None = None
+) -> Any:
+    from vllm_riva_frontend.config import parse_config
+
+    return parse_config({"riva_frontend": options or {}}, environ)
+
+
+def environment_failures(
+    environ: dict[str, str], options: dict[str, Any] | None = None
+) -> list[str]:
+    from vllm_riva_frontend.config import ConfigError
+
+    with pytest.raises(ConfigError) as info:
+        parse_with(environ, options)
+    return list(info.value.failures)
+
+
+# @spec ING-EP-119
+def test_long_file_defaults() -> None:
+    config = parse(None)
+    for option, default in LONG_FILE_DEFAULTS.items():
+        assert getattr(config, option) == default, option
+
+
+# @spec ING-EP-119
+@pytest.mark.parametrize(
+    ("option", "text", "value"),
+    [
+        ("long_files", "false", False),
+        ("long_files", "0", False),
+        ("long_files", "true", True),
+        ("long_files", "1", True),
+        ("long_file_directory", "/data/long", "/data/long"),
+        ("long_file_disk_bytes", "1000000", 1_000_000),
+        ("long_file_min_free_bytes", "5000", 5_000),
+        ("long_file_max_concurrent", "3", 3),
+        ("long_file_max_duration_seconds", "7200.5", 7200.5),
+        ("long_file_upload_timeout", "30", 30.0),
+        ("long_file_decode_timeout", "0.5", 0.5),
+    ],
+)
+def test_each_long_file_setting_has_two_forms(option, text, value) -> None:
+    name = f"RIVA_FRONTEND_{option.upper()}"
+    assert getattr(parse_with({name: text}), option) == value
+    assert getattr(parse({option: value}), option) == value
+
+
+# @spec ING-EP-119
+@pytest.mark.parametrize(
+    ("option", "text"),
+    [
+        ("long_files", "no"),
+        ("long_files", "TRUE"),
+        ("long_files", ""),
+        ("long_file_directory", ""),
+        ("long_file_disk_bytes", "16GiB"),
+        ("long_file_disk_bytes", "1.5"),
+        ("long_file_min_free_bytes", "0"),
+        ("long_file_max_concurrent", ""),
+        ("long_file_max_duration_seconds", "inf"),
+        ("long_file_upload_timeout", "nan"),
+        ("long_file_decode_timeout", "-31"),
+    ],
+)
+def test_a_wrong_variable_is_named_without_its_value(option, text) -> None:
+    name = f"RIVA_FRONTEND_{option.upper()}"
+    (failure,) = environment_failures({name: text})
+    assert failure.startswith(f"{name} is not ")
+    if len(text) > 2:
+        assert text not in failure
+
+
+# @spec ING-EP-119
+@pytest.mark.parametrize("value", [1, 0, "true", None])
+def test_the_switch_takes_only_a_boolean(value) -> None:
+    (failure,) = parse_failures({"long_files": value})
+    assert "riva_frontend.long_files" in failure
+
+
+# @spec ING-EP-119
+def test_environment_and_option_failures_are_reported_together() -> None:
+    failures = environment_failures(
+        {
+            "RIVA_FRONTEND_LONG_FILES": "off",
+            "RIVA_FRONTEND_LONG_FILE_DISK_BYTE": "secret-value",
+        },
+        {"surprise": 1, "long_file_max_concurrent": 0},
+    )
+    for part in (
+        "RIVA_FRONTEND_LONG_FILES is not true, false, 1 or 0",
+        "RIVA_FRONTEND_LONG_FILE_DISK_BYTE is not a variable of",
+        "surprise",
+        "long_file_max_concurrent",
+    ):
+        assert sum(part in failure for failure in failures) == 1, part
+    assert "secret-value" not in " ".join(failures)
+
+
+# @spec ING-EP-119
+def test_an_option_wins_over_its_variable(caplog) -> None:
+    name = "RIVA_FRONTEND_LONG_FILE_DISK_BYTES"
+    option = "long_file_disk_bytes"
+    caplog.set_level(logging.WARNING)
+    assert parse_with({name: "5000"}, {option: 5000}).long_file_disk_bytes == (
+        5000
+    )
+    assert caplog.records == []
+    config = parse_with({name: "7777"}, {option: 5000})
+    assert config.long_file_disk_bytes == 5000
+    (record,) = caplog.records
+    assert name in record.getMessage() and option in record.getMessage()
+    assert "7777" not in record.getMessage()
+
+
+# @spec ING-EP-119
+@pytest.mark.parametrize("service", ["LONG_FILES", "LONG_FILE_STORE"])
+def test_the_names_of_a_kubernetes_service_are_no_misspelling(service) -> None:
+    base = f"RIVA_FRONTEND_{service}"
+    names = [
+        "SERVICE_HOST",
+        "SERVICE_PORT",
+        "SERVICE_PORT_HTTP",
+        "PORT",
+        "PORT_80_TCP",
+        "PORT_80_TCP_PROTO",
+        "PORT_80_UDP_PORT",
+        "PORT_80_SCTP_ADDR",
+    ]
+    environ = {f"{base}_{name}": "tcp://10.0.0.1:80" for name in names}
+    assert parse_with(environ) == parse(None)
+
+
+# @spec ING-EP-119
+@pytest.mark.parametrize(
+    "name",
+    [
+        "RIVA_FRONTEND_LONG_FILE",
+        "RIVA_FRONTEND_LONG_FILES_ENABLED",
+        "RIVA_FRONTEND_LONG_FILES_SERVICE",
+        "RIVA_FRONTEND_LONG_FILE_DIR",
+        "RIVA_FRONTEND_LONG_FILES_PORT_80_HTTP",
+    ],
+)
+def test_a_misspelt_variable_stops_the_server(name) -> None:
+    (failure,) = environment_failures({name: "false"})
+    assert failure.startswith(f"{name} is not a variable of riva_frontend")
+
+
+# @spec ING-EP-119
+def test_other_variables_are_nobody_s_business() -> None:
+    environ = {
+        "RIVA_FRONTEND_GRPC_BIND": "x",
+        "RIVA_FRONTEND_FLOOR_GATE_REQUIRED": "1",
+        "LONG_FILES": "no",
+    }
+    assert parse_with(environ) == parse(None)

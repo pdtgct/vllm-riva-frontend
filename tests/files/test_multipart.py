@@ -552,3 +552,72 @@ async def test_bad_part_disposition_is_malformed(clock, disposition):
     with pytest.raises(FrontendError) as raised:
         await _parse(chunked(_raw_part(disposition), 11), clock=clock)
     assert _code(raised) == "malformed_request"
+
+
+class _Spool:
+    """A ``Spool`` that keeps what it is given."""
+
+    memory_bytes = 1000
+    stall_timeout = 10.0
+
+    def __init__(self) -> None:
+        self.data = b""
+        self.writes: list[int] = []
+
+    async def write(self, data: bytes) -> None:
+        self.data += data
+        self.writes.append(len(data))
+
+
+async def _spooled(clock, body, *, size=700, **limits):
+    from vllm_riva_frontend.multipart import parse_multipart
+
+    spool = _Spool()
+    form = await parse_multipart(
+        _receive(chunked(body, size)),
+        BOUNDARY,
+        _limits(**limits),
+        deadline=clock.monotonic() + 60,
+        clock=clock,
+        spool=spool,
+    )
+    return form, spool
+
+
+# @spec ING-FILE-101
+async def test_a_file_part_above_the_memory_limit_goes_to_the_spool(clock):
+    file = bytes(range(256)) * 40  # above ``envelope_max_bytes`` too
+    for first in (True, False):
+        body = multipart_body([("language", "en")], file=file, file_first=first)
+        form, spool = await _spooled(clock, body)
+        assert spool.data == file
+        assert form.fields == [("language", "en")]
+        assert form.file is not None and form.file.getvalue() == b""
+
+
+# @spec ING-FILE-101
+async def test_a_large_file_part_is_spooled_in_blocks(clock):
+    file = b"x" * (3 * MiB + 5)
+    _, spool = await _spooled(
+        clock, multipart_body(file=file), size=65536, envelope_max_bytes=99_999
+    )
+    assert spool.data == file
+    assert len(spool.writes) == 3
+    assert max(spool.writes) < MiB + 65536
+
+
+# @spec ING-FILE-101
+async def test_a_file_part_within_the_memory_limit_is_not_spooled(clock):
+    form, spool = await _spooled(clock, multipart_body(file=b"y" * 1000))
+    assert spool.writes == []
+    assert form.file is not None and form.file.getvalue() == b"y" * 1000
+
+
+# @spec ING-FILE-101, ING-FILE-004
+async def test_the_rest_of_the_body_stays_bounded_with_a_spool(clock):
+    from vllm_riva_frontend.errors import FrontendError
+
+    body = multipart_body(file=b"z" * 9000) + b"-" * 5000
+    with pytest.raises(FrontendError) as raised:
+        await _spooled(clock, body)
+    assert _code(raised) == "request_too_large"
