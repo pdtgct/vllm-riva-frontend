@@ -428,6 +428,44 @@ async def test_a_packet_pass_waits_for_its_turn(long_env, monkeypatch):
 
 
 # @spec ING-FILE-100
+async def test_a_turn_taken_by_a_later_pass_does_not_extend_the_wait(
+    long_env, monkeypatch, caplog
+):
+    from vllm_riva_frontend import long_file_decoder
+
+    def unexpected(*args: Any) -> None:
+        raise AssertionError("a pass began after its request's own time")
+
+    monkeypatch.setattr(long_file_decoder, "exceeds", unexpected)
+    env = await long_env()
+    files, clock = env.plugin.long_files, env.clock
+    loop = asyncio.get_running_loop()
+
+    def take_turn(_: Any = None) -> asyncio.Future[bool | None]:
+        turn: asyncio.Future[bool | None] = loop.create_future()
+        files._passes[turn] = clock.monotonic() + 10
+        turn.add_done_callback(files._pass_ended)
+        return turn
+
+    turns = [take_turn() for _ in range(4)]
+    await clock.advance(2)
+    waits = asyncio.create_task(files.exceeds_duration(b"x"))
+    for turn in turns:  # each is taken again before the waiting pass looks
+        await clock.advance(2)
+        turn.add_done_callback(take_turn)
+        turn.set_result(False)
+        await clock.settle()
+        assert len(files._passes) == 4 and not waits.done()
+    await clock.advance(1.9)
+    assert not waits.done()
+    await clock.advance(0.2)
+    # Its own ten seconds; the turns that others hold last longer.
+    assert waits.done() and await waits is False
+    assert min(files._passes.values()) > clock.monotonic()
+    assert any("(TimeoutError)" in r.getMessage() for r in caplog.records)
+
+
+# @spec ING-FILE-100
 def test_a_stuck_packet_pass_does_not_hold_up_the_exit(tmp_path):
     code = (
         "import asyncio, sys, time\n"
@@ -1217,6 +1255,8 @@ async def test_the_budget_waits_for_the_map(long_env):
     assert (await post(env, wav(40.0))).status == 200
     files = env.plugin.long_files
     await eventually(lambda: files.active == 0, "the place")
+    # The encoded file is closed on a thread.
+    await eventually(lambda: files.used_bytes <= 40 * RATE * 4, "the upload")
     assert files.used_bytes == 40 * RATE * 4
     np.testing.assert_array_equal(
         kept[0], pcm16_sine(40.0)[1000:2000].astype(np.float32) / 32768

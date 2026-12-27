@@ -284,7 +284,10 @@ class LongFiles:
             last = max(self._passes.values())
             if last <= self.clock.monotonic():
                 raise _PassesStalled
-            await self._until(last, *self._passes)
+            # A later arrival may take the turn that ends the wait.
+            await self._until(min(deadline, last), *self._passes)
+            if self.clock.monotonic() >= deadline:
+                raise TimeoutError
         work: asyncio.Future[bool | None] = loop.create_future()
         self._passes[work] = deadline
         work.add_done_callback(self._pass_ended)
