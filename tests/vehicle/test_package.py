@@ -1952,3 +1952,88 @@ def _line_of(source: str, needle: str) -> int:
         for number, line in enumerate(source.splitlines(), start=1)
         if needle in line
     )
+
+
+# ----------------------------------------------------------------- log lines
+
+
+#: Core's own logging setup, which attaches its handler to ``vllm`` alone.
+_CONFIGURE = (
+    "from vllm.config.logging import LoggingConfig\n"
+    "from vllm.logger import configure_logging\n"
+    "configure_logging(LoggingConfig(configure_logging=True))\n"
+)
+_EARLY_CHECK = (
+    "logging.getLogger('vllm_riva_frontend.long_files')"
+    ".isEnabledFor(logging.INFO)\n"
+)
+
+
+def _log_a_line(*steps: str) -> list[str]:
+    """Run the steps in a child, log one INFO line, return where it shows."""
+    script = "".join(
+        (
+            "import logging, sys\n",
+            *steps,
+            "log = logging.getLogger('vllm_riva_frontend.long_files')\n",
+            "log.info('a line')\n",
+        )
+    )
+    env = {k: v for k, v in os.environ.items() if "VLLM_LOGGING" not in k}
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=True,
+        env=env,
+    )
+    output = result.stdout + result.stderr
+    return [x for x in output.splitlines() if x.endswith("a line")]
+
+
+@pytest.mark.parametrize("configured", ["before", "after"])
+def test_info_lines_reach_the_server_log(configured: str) -> None:
+    """The entry point puts the package's INFO lines in the server's log.
+
+    The deployment guide tells the operator to look for ``long files are on``.
+    A level decision that was cached before does not hide the line.
+    """
+    load = "import vllm_riva_frontend\n"
+    activate = "vllm_riva_frontend.plugin()\n"
+    steps = (
+        (_CONFIGURE, load, _EARLY_CHECK, activate)
+        if configured == "before"
+        else (load, _EARLY_CHECK, activate, _CONFIGURE)
+    )
+    lines = _log_a_line(*steps)
+    assert len(lines) == 1, lines
+    assert "INFO" in lines[0]
+    assert "pid=" in lines[0], "vLLM's format"
+
+
+@pytest.mark.parametrize("owner", ["import only", "own handler"])
+def test_an_applications_log_routing_stays(owner: str) -> None:
+    """An import, or a logger the application configured, keeps its routing."""
+    handler = (
+        "handler = logging.StreamHandler(sys.stdout)\n"
+        "handler.setFormatter(logging.Formatter('app: %(message)s'))\n"
+    )
+    if owner == "import only":
+        steps = (
+            handler,
+            "logging.basicConfig(level=logging.INFO, handlers=[handler])\n",
+            _CONFIGURE,
+            "import vllm_riva_frontend\n",
+        )
+    else:
+        steps = (
+            handler,
+            "own = logging.getLogger('vllm_riva_frontend')\n",
+            "own.addHandler(handler)\n",
+            "own.setLevel(logging.INFO)\n",
+            _CONFIGURE,
+            "import vllm_riva_frontend\n",
+            "vllm_riva_frontend.plugin()\n",
+        )
+    assert _log_a_line(*steps) == ["app: a line"]
