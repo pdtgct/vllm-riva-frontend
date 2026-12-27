@@ -1,9 +1,29 @@
 """The Riva and Speech NIM compatibility frontend, a vLLM endpoint plugin."""
 
+import logging
+
 from vllm_riva_frontend.lifecycle import RivaFrontendPlugin
 from vllm_riva_frontend.version import __version__
 
 __all__ = ["RivaFrontendPlugin", "__version__", "plugin"]
+
+
+def _place_logger_under_vllm() -> None:
+    """Make vLLM's ``vllm`` logger the parent of the package's root logger.
+
+    Core's default logging configuration attaches its handler to ``vllm``
+    alone, so without this the package's INFO lines have no handler under
+    ``vllm serve``. Only the parent changes. Setting the root logger's own
+    level again clears the level decisions that loggers cache, which
+    assigning ``parent`` does not. Python documents ``Logger.parent`` as
+    read-only; vLLM-Omni assigns it the same way for ``vllm_omni``.
+    """
+    root = logging.getLogger(__name__)
+    root.parent = logging.getLogger("vllm")
+    root.setLevel(root.level)
+
+
+_place_logger_under_vllm()
 
 
 # @spec ING-EP-001

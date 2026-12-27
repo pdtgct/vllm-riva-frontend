@@ -1952,3 +1952,36 @@ def _line_of(source: str, needle: str) -> int:
         for number, line in enumerate(source.splitlines(), start=1)
         if needle in line
     )
+
+
+# ----------------------------------------------------------------- log lines
+
+
+def test_info_lines_reach_the_server_log() -> None:
+    """An INFO line of the package appears under core's logging configuration.
+
+    That configuration attaches its handler to ``vllm`` alone, and the
+    deployment guide tells the operator to look for ``long files are on``.
+    """
+    script = (
+        "import logging\n"
+        "import vllm_riva_frontend\n"
+        "from vllm.config.logging import LoggingConfig\n"
+        "from vllm.logger import configure_logging\n"
+        "configure_logging(LoggingConfig())\n"
+        "log = logging.getLogger('vllm_riva_frontend.long_files')\n"
+        "log.info('a line')\n"
+    )
+    env = {k: v for k, v in os.environ.items() if "VLLM_LOGGING" not in k}
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=True,
+        env=env,
+    )
+    output = result.stdout + result.stderr
+    lines = [x for x in output.splitlines() if x.endswith("a line")]
+    assert len(lines) == 1, output
+    assert "INFO" in lines[0]
