@@ -13,20 +13,25 @@ def _place_logger_under_vllm() -> None:
 
     Core's default logging configuration attaches its handler to ``vllm``
     alone, so without this the package's INFO lines have no handler under
-    ``vllm serve``. Only the parent changes. Setting the root logger's own
-    level again clears the level decisions that loggers cache, which
+    ``vllm serve``. A logger that the application configured itself (a handler
+    of its own, or no propagation) stays as it is. Setting the root logger's
+    own level again clears the level decisions that loggers cache, which
     assigning ``parent`` does not. Python documents ``Logger.parent`` as
     read-only; vLLM-Omni assigns it the same way for ``vllm_omni``.
     """
     root = logging.getLogger(__name__)
+    if root.handlers or not root.propagate:
+        return
     root.parent = logging.getLogger("vllm")
     root.setLevel(root.level)
 
 
-_place_logger_under_vllm()
-
-
 # @spec ING-EP-001
 def plugin() -> RivaFrontendPlugin:
-    """Return the frontend plugin; the ``riva_frontend`` entry point."""
+    """Return the frontend plugin; the ``riva_frontend`` entry point.
+
+    Core calls it in each API server process. Only then do the package's log
+    records go to vLLM's handler; an import alone changes no logging.
+    """
+    _place_logger_under_vllm()
     return RivaFrontendPlugin()
