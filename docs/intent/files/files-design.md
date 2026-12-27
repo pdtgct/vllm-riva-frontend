@@ -561,7 +561,10 @@ thread. Core opens the same bytes in the same process, with the same library, wh
 cannot read them, so an attacker gains nothing by it. The end is measured from the first packet, as
 some containers do not start at zero. The pass stops at the first packet above the limit. It gives up,
 as if the packets could not tell, after more packets than a file within the limit can have (one each
-2.5 ms, the shortest of a codec in use). A pass that fails or takes more than 10 s leaves the file an
+2.5 ms, the shortest of a codec in use). At most four passes run at once, each on a daemon thread of
+its own, not on the executor that core's decodes and the disk work share, because a native call that is
+stuck cannot be stopped. Such a pass keeps its turn, and its upload in memory, until the call returns.
+While all four are stuck, files go to core at once, with one warning. A pass that fails or takes more than 10 s leaves the file an
 ordinary one, with a warning. So does a file of unknown length for which there is no place, budget or
 space, or which the decoder refuses: core accepts or refuses it as before.
 

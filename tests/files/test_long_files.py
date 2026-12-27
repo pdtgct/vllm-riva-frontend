@@ -18,8 +18,10 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
@@ -343,6 +345,110 @@ async def test_a_failed_packet_pass_leaves_the_file_to_core(
     assert env.service.calls[0].audio_data == file
     assert children == []
     assert any("was not read" in r.getMessage() for r in caplog.records)
+
+
+# @spec ING-FILE-100
+async def test_stuck_packet_passes_hold_up_nothing_else(
+    long_env, monkeypatch, caplog, children
+):
+    from vllm_riva_frontend import long_file_decoder
+
+    caplog.set_level(logging.WARNING)
+    env = await long_env(max_concurrent_files=8, max_file_owners=12)
+    loop = asyncio.get_running_loop()
+    executor = ThreadPoolExecutor(2)  # fewer workers than stuck passes
+    loop.set_default_executor(executor)
+    real, release = long_file_decoder.exceeds, threading.Event()
+    stuck: list[threading.Thread] = []
+
+    def native(*args: Any) -> None:
+        stuck.append(threading.current_thread())
+        release.wait(60)
+
+    file = encoded(6.0, "mp3", "libmp3lame")
+    monkeypatch.setattr(long_file_decoder, "exceeds", native)
+    try:
+        first = [env.request([], file=file).start() for _ in range(4)]
+        await eventually(lambda: len(stuck) == 4, "four stuck passes")
+        assert all(thread.daemon for thread in stuck)
+        await env.clock.advance(6)
+        waits = env.request([], file=file).start()
+        await env.clock.advance(3.9)
+        assert not any(exchange.done for exchange in (*first, waits))
+        await env.clock.advance(0.2)
+        # The fifth waited for a turn; none can come, so it goes at once too.
+        for exchange in (*first, waits):
+            await exchange.finish(timeout=30)
+        now = env.clock.monotonic()
+        for _ in range(2):
+            assert (await post(env, file)).status == 200
+        assert env.clock.monotonic() == now and len(stuck) == 4
+        assert len(env.service.calls) == 7
+        said = [r.getMessage() for r in caplog.records]
+        assert sum("is stuck" in message for message in said) == 1
+        # The executor is free: a job, and a long upload with its disk writes.
+        assert await loop.run_in_executor(None, lambda: 5) == 5
+        assert children == []
+        assert (await post(env, wav(40.0))).status == 200
+        assert len(env.file_factory.file_calls) == 1
+    finally:
+        release.set()
+    await eventually(lambda: not env.plugin.long_files._passes, "the turns")
+    monkeypatch.setattr(long_file_decoder, "exceeds", real)
+    assert (await post(env, file)).status == 200
+    assert len(env.file_factory.file_calls) == 2
+
+
+# @spec ING-FILE-100
+async def test_a_packet_pass_waits_for_its_turn(long_env, monkeypatch):
+    from vllm_riva_frontend import long_file_decoder
+
+    env = await long_env(max_concurrent_files=8, max_file_owners=12)
+    real, release = long_file_decoder.exceeds, threading.Event()
+    entered: list[None] = []
+
+    def slow(*args: Any) -> bool | None:
+        entered.append(None)
+        release.wait(60)
+        return real(*args)
+
+    monkeypatch.setattr(long_file_decoder, "exceeds", slow)
+    file = encoded(6.0, "mp3", "libmp3lame")
+    exchanges = [env.request([], file=file).start() for _ in range(6)]
+    try:
+        await eventually(lambda: len(entered) == 4, "four passes")
+        await asyncio.sleep(0.05)
+        assert len(entered) == 4
+    finally:
+        release.set()
+    for exchange in exchanges:
+        await exchange.finish(timeout=30)
+        assert exchange.status == 200, exchange.body
+    assert len(env.file_factory.file_calls) == 6
+
+
+# @spec ING-FILE-100
+def test_a_stuck_packet_pass_does_not_hold_up_the_exit(tmp_path):
+    code = (
+        "import asyncio, sys, time\n"
+        "from vllm_riva_frontend import long_file_decoder, long_files\n"
+        "from vllm_riva_frontend.clock import RealClock\n"
+        "from vllm_riva_frontend.config import FrontendConfig\n"
+        "long_file_decoder.exceeds = lambda *args: time.sleep(600)\n"
+        "long_files._PACKET_PASS_SECONDS = 0.1\n"
+        "files = long_files.LongFiles(FrontendConfig(), clock=RealClock(),\n"
+        "    directory=sys.argv[1], upload_limit=1, duration_limit=1.0)\n"
+        "print(asyncio.run(files.exceeds_duration(b'x')))\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", code, str(tmp_path)],
+        env=os.environ | {"PYTHONPATH": os.pathsep.join(sys.path)},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.endswith("False\n"), done.stderr
 
 
 # @spec ING-FILE-100
@@ -851,6 +957,24 @@ async def test_free_space_counts_what_others_may_still_write(
     one.close()
     await eventually(lambda: files.used_bytes == 0, "the budget")
     assert files.unwritten_bytes == 0
+
+    # A write that ends while the disk is asked is in neither number.
+    one, other = long_files._DiskFile(files), long_files._DiskFile(files)
+    one.open()
+    other.open()
+    free[0] = 1150
+    await one.reserve(100)
+
+    def ends_meanwhile(descriptor: int) -> Any:
+        one.written()
+        return SimpleNamespace(f_bavail=1150, f_frsize=1)
+
+    monkeypatch.setattr(long_files.os, "fstatvfs", ends_meanwhile)
+    with pytest.raises(FrontendError, match="long_file_min_free_bytes"):
+        await other.reserve(100)
+    one.close()
+    other.close()
+    await eventually(lambda: files.used_bytes == 0, "the budget")
 
 
 # ------------------------------------------------------------ the decoder

@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import ctypes
 import errno
+import functools
 import importlib.util
 import json
 import logging
@@ -51,6 +52,10 @@ _IN_MEMORY = frozenset({0x01021994, 0x858458F6})
 #: limit from memory, some tens of milliseconds of work, and every ordinary
 #: file waits for it.
 _PACKET_PASS_SECONDS = 10.0
+#: Packet passes at once. A pass stuck in the library cannot be stopped and
+#: keeps its upload, so this also bounds what stuck passes hold: four uploads
+#: of core's upload limit. Four are enough, at tens of milliseconds a pass.
+_PACKET_PASSES = 4
 _NO_SPACE = frozenset({errno.ENOSPC, errno.EDQUOT, errno.EFBIG})
 
 
@@ -66,6 +71,10 @@ class DecoderStalled(FrontendError):
         )
 
 
+class _PassesStalled(Exception):
+    """Every packet pass at work is past its time."""
+
+
 class _NoSpace(Exception):
     """The disk has too little free space for the next write."""
 
@@ -73,12 +82,6 @@ class _NoSpace(Exception):
 def _busy(detail: str) -> FrontendError:
     _LOG.warning("%s: no room for a long file: %s", PLUGIN_KEY, detail)
     return FrontendError("busy", detail, authority="load_shed")
-
-
-def _retrieve(work: asyncio.Future[Any]) -> None:
-    """Take the outcome of work nobody waits for, so no log line reports it."""
-    if not work.cancelled():
-        work.exception()
 
 
 async def _to_end(work: Awaitable[T]) -> T:
@@ -230,6 +233,9 @@ class LongFiles:
         self.used_bytes = 0
         self.unwritten_bytes = 0
         self._lock = threading.Lock()
+        #: The packet passes at work, each with the time it had to end by.
+        self._passes: dict[asyncio.Future[bool | None], float] = {}
+        self._stall_logged = False
 
     def charge(self, *, used: int = 0, unwritten: int = 0) -> None:
         """Change what is reserved, and what of it is not yet written."""
@@ -247,35 +253,81 @@ class LongFiles:
         decides on it as before: long files must not cost an ordinary file
         its transcript.
         """
-        stopped = threading.Event()
-        work = asyncio.get_running_loop().run_in_executor(
-            None,
-            long_file_decoder.exceeds,
-            audio,
-            self.duration_limit,
-            stopped.is_set,
-        )
-        timer = self.clock.timer(self.clock.monotonic() + _PACKET_PASS_SECONDS)
         try:
-            await asyncio.wait(
-                {work, timer}, return_when=asyncio.FIRST_COMPLETED
-            )
-            if not work.done():
-                raise TimeoutError
-            return work.result()
+            return await self._read_packets(audio)
+        except _PassesStalled:
+            if not self._stall_logged:
+                self._stall_logged = True
+                _LOG.warning(
+                    "%s: every read of a file's duration is stuck; until one "
+                    "returns, core decides on files within its upload limit",
+                    PLUGIN_KEY,
+                )
         except Exception as error:
             _LOG.warning(
                 "%s: a file's duration was not read (%s); core decides on it",
                 PLUGIN_KEY,
                 type(error).__name__,
             )
-            return False
+        return False
+
+    async def _read_packets(self, audio: bytes) -> bool | None:
+        """Run the packet pass, within its time and after others if need be.
+
+        Each pass has a daemon thread of its own: one that is stuck keeps no
+        worker from core's decodes or the disk, and does not hold up the
+        interpreter's exit. It keeps its turn until its call returns.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = self.clock.monotonic() + _PACKET_PASS_SECONDS
+        while len(self._passes) >= _PACKET_PASSES:
+            last = max(self._passes.values())
+            if last <= self.clock.monotonic():
+                raise _PassesStalled
+            await self._until(last, *self._passes)
+        work: asyncio.Future[bool | None] = loop.create_future()
+        self._passes[work] = deadline
+        work.add_done_callback(self._pass_ended)
+        stopped = threading.Event()
+
+        def run() -> None:
+            settle: Callable[[], None]
+            try:
+                answer = long_file_decoder.exceeds(
+                    audio, self.duration_limit, stopped.is_set
+                )
+                settle = functools.partial(work.set_result, answer)
+            except Exception as error:
+                settle = functools.partial(work.set_exception, error)
+            with suppress(RuntimeError):  # the loop is closed
+                loop.call_soon_threadsafe(settle)
+
+        try:
+            threading.Thread(target=run, daemon=True).start()
+        except RuntimeError as error:  # no more threads
+            work.set_exception(error)
+        try:
+            await self._until(deadline, work)
+            if not work.done():
+                raise TimeoutError
+            return work.result()
+        finally:
+            stopped.set()  # it ends at its next packet
+
+    def _pass_ended(self, work: asyncio.Future[bool | None]) -> None:
+        del self._passes[work]
+        self._stall_logged = False
+        work.exception()  # nobody may be waiting for it any more
+
+    async def _until(self, deadline: float, *work: asyncio.Future[Any]) -> None:
+        """Wait for the first of ``work`` until ``deadline``; cancel nothing."""
+        timer = self.clock.timer(deadline)
+        try:
+            await asyncio.wait(
+                {timer, *work}, return_when=asyncio.FIRST_COMPLETED
+            )
         finally:
             timer.cancel()
-            # The thread ends at its next packet; nobody waits for it.
-            stopped.set()
-            work.add_done_callback(_retrieve)
-            work.cancel()
 
     # @spec ING-FILE-102
     async def run_decoder(
@@ -356,18 +408,13 @@ class LongFiles:
     async def _within(self, step: Coroutine[Any, Any, T]) -> T:
         """One step of the conversation, within ``long_file_decode_timeout``."""
         task = asyncio.ensure_future(step)
-        timer = self.clock.timer(
-            self.clock.monotonic() + self.config.long_file_decode_timeout
-        )
+        bound = self.config.long_file_decode_timeout
         try:
-            await asyncio.wait(
-                {task, timer}, return_when=asyncio.FIRST_COMPLETED
-            )
+            await self._until(self.clock.monotonic() + bound, task)
             if not task.done():
                 raise DecoderStalled
             return task.result()
         finally:
-            timer.cancel()
             task.cancel()
 
 
@@ -440,9 +487,11 @@ class _DiskFile:
 
     def _check_free(self) -> None:
         assert self.descriptor is not None
+        # What other files may still write is as good as gone. It is read
+        # first: a write that ends in between then counts twice, not never.
+        unwritten = self._files.unwritten_bytes
         disk = os.fstatvfs(self.descriptor)
-        # What other files may still write is as good as gone.
-        free = disk.f_bavail * disk.f_frsize - self._files.unwritten_bytes
+        free = disk.f_bavail * disk.f_frsize - unwritten
         if free < self._files.min_free:
             raise _NoSpace
 
