@@ -171,6 +171,7 @@ REFUSED_REASONS = frozenset(
         "capacity",
         "active_limit",
         "engine_paused",
+        "engine_shutting_down",
         "retirement_failed",
         "request_id_in_use",
         "locale",

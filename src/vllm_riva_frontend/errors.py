@@ -329,6 +329,10 @@ def _refused(reason: str) -> FrontendError:
         )
     if reason == "engine_paused":
         return FrontendError("service_unavailable", "the engine is paused")
+    if reason == "engine_shutting_down":
+        return FrontendError(
+            "service_unavailable", "the server is shutting down"
+        )
     if reason == "retirement_failed":
         return FrontendError(
             "service_unavailable",
@@ -437,6 +441,9 @@ def classify_core_exception(exc: BaseException) -> FrontendError:
             return FrontendError("request_too_large", message)
         fields = (parameter,) if isinstance(parameter, str) else ()
         return FrontendError("invalid_config_field", message, fields=fields)
+    if _is_core_error(exc, "vllm.exceptions", "RetryableRequestError"):
+        # Core refused the request, for example while it shuts down.
+        return FrontendError("service_unavailable", str(exc))
     if _is_core_error(exc, "vllm.v1.engine.exceptions", "EngineDeadError"):
         return FrontendError("service_unavailable", "the engine is dead")
     if isinstance(exc, ValueError):
