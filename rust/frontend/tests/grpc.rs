@@ -4,16 +4,22 @@
 
 mod support;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use expect_test::expect;
-use support::{End, Scripted, Served, wav};
+use support::{End, Scripted, Served, held_link, slow_link, wav};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
+use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Code;
+use tonic_health::pb::HealthCheckRequest;
+use tonic_health::pb::health_client::HealthClient;
 use vllm_riva_frontend::FrontendConfig;
 use vllm_riva_frontend::session::Capabilities;
 use vllm_riva_proto::AudioEncoding;
+use vllm_riva_proto::asr::riva_speech_recognition_client::RivaSpeechRecognitionClient;
 use vllm_riva_proto::asr::streaming_recognize_request::StreamingRequest;
 use vllm_riva_proto::asr::{
     EndpointingConfig, RecognitionConfig, RecognizeRequest, RivaSpeechRecognitionConfigRequest,
@@ -541,6 +547,152 @@ async fn shutdown_finalizes_open_streams_and_refuses_new_ones() {
     served.listener.await.unwrap().unwrap();
 }
 
+/// One client keeps sending audio until its stream ends; returns whether its
+/// last reply, of 1 MiB over a slow link, arrived.
+async fn last_reply_arrives_while_sending() -> bool {
+    let model = Scripted {
+        padding: 1 << 20,
+        ..Scripted::new()
+    };
+    let served = Served::start(FrontendConfig::default(), model).await;
+    let address = slow_link(served.address).await;
+    let mut client =
+        RivaSpeechRecognitionClient::connect(format!("http://{address}")).await.unwrap();
+    let config = configure(pcm16(AudioEncoding::LinearPcm, 16_000), false);
+    let requests = tokio_stream::once(config).chain(
+        tokio_stream::iter(std::iter::repeat_with(|| audio(vec![0; 3_200])))
+            .throttle(Duration::from_millis(5)),
+    );
+    let mut responses = client.streaming_recognize(requests).await.unwrap().into_inner();
+    served.fed(8_000).await;
+
+    served.shutdown.cancel();
+    let mut finals = Vec::new();
+    let ended = loop {
+        match responses.message().await {
+            Ok(Some(response)) => {
+                finals.extend(response.results.into_iter().filter(|result| result.is_final));
+            }
+            ended => break ended,
+        }
+    };
+    served.listener.await.unwrap().unwrap();
+    // The stream's status follows its last reply on the connection.
+    ended.is_ok() && finals.len() == 1 && finals[0].alternatives[0].transcript.len() >= 1 << 20
+}
+
+#[tokio::test]
+async fn shutdown_loses_no_reply_while_the_client_still_sends() {
+    let clients = (0..8).map(|_| last_reply_arrives_while_sending());
+    let arrived = futures::future::join_all(clients).await;
+    assert_eq!(arrived, [true; 8]);
+}
+
+/// How long a drain with `grace` takes when a client whose stream has ended
+/// never closes its side of the connection.
+async fn drain_with_a_held_connection(grace: Duration) -> Duration {
+    let served = Served::start_with_grace(FrontendConfig::default(), Scripted::new(), grace).await;
+    let (address, held) = held_link(served.address).await;
+    let mut client =
+        RivaSpeechRecognitionClient::connect(format!("http://{address}")).await.unwrap();
+    let config = configure(pcm16(AudioEncoding::LinearPcm, 16_000), false);
+    let requests = tokio_stream::iter(vec![config, audio(vec![0; 32_000])]);
+    let mut responses = client.streaming_recognize(requests).await.unwrap().into_inner();
+    while responses.message().await.unwrap().is_some() {}
+
+    let start = Instant::now();
+    served.shutdown.cancel();
+    served.listener.await.unwrap().unwrap();
+    let drained = start.elapsed();
+    let closed = tokio::time::timeout(Duration::from_secs(2), held).await;
+    closed.expect("the connection is closed with the listener").unwrap();
+    drained
+}
+
+/// A connection without a stream that the client keeps open: one that has sent
+/// nothing, and one with a health `Watch`.
+#[tokio::test]
+async fn idle_connections_hold_the_drain_for_five_seconds_at_most() {
+    let grace = Duration::from_secs(20);
+    let served = Served::start_with_grace(FrontendConfig::default(), Scripted::new(), grace).await;
+    let silent = TcpStream::connect(served.address).await.unwrap();
+    let mut health = HealthClient::new(served.channel().await);
+    let mut watch = health.watch(HealthCheckRequest::default()).await.unwrap().into_inner();
+    watch.message().await.unwrap().unwrap();
+
+    let start = Instant::now();
+    served.shutdown.cancel();
+    served.listener.await.unwrap().unwrap();
+    let drained = start.elapsed();
+    assert!((5.0..10.0).contains(&drained.as_secs_f64()), "{drained:?}");
+    drop((silent, watch));
+}
+
+/// A file that runs for longer than idle connections may stay keeps its
+/// connection until it has been answered.
+#[tokio::test]
+async fn a_file_keeps_its_connection_for_the_whole_grace() {
+    let stalled = Scripted {
+        stall_finish: true,
+        ..Scripted::new()
+    };
+    let grace = Duration::from_secs(6);
+    let served = Served::start_with_grace(FrontendConfig::default(), stalled, grace).await;
+    let mut client = served.client().await;
+    let request = RecognizeRequest {
+        config: Some(pcm16(AudioEncoding::LinearPcm, 16_000)),
+        audio: vec![0; 32_000],
+        ..Default::default()
+    };
+    let call = tokio::spawn(async move { client.recognize(request).await });
+    served.fed(16_000).await;
+    let start = Instant::now();
+    served.shutdown.cancel();
+    let status = call.await.unwrap().unwrap_err();
+    assert_eq!(status.code(), Code::Unavailable);
+    assert_eq!(
+        status.message(),
+        "service_unavailable: the server is shutting down"
+    );
+    assert!(start.elapsed() >= grace, "{:?}", start.elapsed());
+    served.listener.await.unwrap().unwrap();
+}
+
+/// Outside a drain a connection closes at once, as without the wrapper.
+#[tokio::test]
+async fn a_connection_that_fails_before_a_drain_does_not_wait_for_its_client() {
+    let served = Served::start(FrontendConfig::default(), Scripted::new()).await;
+    let mut client = TcpStream::connect(served.address).await.unwrap();
+    // HTTP/2's preface and an empty SETTINGS frame, then a DATA frame on
+    // stream 0, which is a connection error.
+    client.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").await.unwrap();
+    client.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.unwrap();
+    client.write_all(&[0, 0, 0, 0, 1, 0, 0, 0, 0]).await.unwrap();
+    let _ = client.read_to_end(&mut Vec::new()).await;
+    // The server has shut its side down. A closed connection refuses more.
+    let refused = async {
+        while client.write_all(&[0]).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    (tokio::time::timeout(Duration::from_secs(3), refused).await)
+        .expect("the server closed the connection");
+    served.shutdown.cancel();
+    served.listener.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_client_that_never_closes_holds_the_drain_for_five_seconds_at_most() {
+    let drained = drain_with_a_held_connection(Duration::from_secs(20)).await;
+    assert!((5.0..10.0).contains(&drained.as_secs_f64()), "{drained:?}");
+}
+
+#[tokio::test]
+async fn a_client_that_never_closes_does_not_hold_the_drain_past_its_grace() {
+    let drained = drain_with_a_held_connection(Duration::from_secs(1)).await;
+    assert!((1.0..4.0).contains(&drained.as_secs_f64()), "{drained:?}");
+}
+
 #[tokio::test]
 async fn a_stream_that_outlasts_the_grace_ends_unavailable() {
     let stalled = Scripted {
@@ -650,7 +802,7 @@ async fn the_listener_describes_itself() {
         ]
     );
 
-    let mut health = tonic_health::pb::health_client::HealthClient::new(served.channel().await);
+    let mut health = HealthClient::new(served.channel().await);
     let status = health
         .check(tonic_health::pb::HealthCheckRequest {
             service: vllm_riva_proto::ASR_SERVICE_NAME.to_owned(),

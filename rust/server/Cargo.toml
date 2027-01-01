@@ -42,6 +42,7 @@ vllm-tokenizer = { git = "https://github.com/pdtgct/vllm", rev = "a061a0d88f158d
 
 [dev-dependencies]
 expect-test = "1.5.1"
+libc = "0.2"
 rmp-serde = "1.3.1"
 rmpv = "1.3.0"
 tempfile = "3.23.0"
