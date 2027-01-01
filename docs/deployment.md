@@ -120,9 +120,11 @@ the grace period can then still cut them short.
 - When the engine process exits, the frontend answers new files and streams at once, and those
   already waiting for the engine in about two seconds, with 503 (`UNAVAILABLE` on gRPC). `/ready`
   answers 503 from then on. Core then shuts the server down, unless
-  `VLLM_KEEP_ALIVE_ON_ENGINE_DEATH` is set. A live stream that was open at that moment, or a long
-  file in progress, makes the frontend request the shutdown in either case. While a failed engine
-  process is still exiting, requests wait as they do for a busy engine.
+  `VLLM_KEEP_ALIVE_ON_ENGINE_DEATH` is set. A live stream or a long file that core fails for this
+  reason makes the frontend request the shutdown in either case. A file's event stream that has
+  started keeps its status 200 and ends with an error event, whose code is 503 or, when core writes
+  the event itself, 500. While a failed engine process is still exiting, requests wait as they do
+  for a busy engine.
 - Orchestrators probe core's `/ready` for readiness. It needs no token, reports engine health,
   every plugin's readiness and `state.draining`, and answers 503 once core begins draining.
 - A liveness probe that cannot supply the bearer token probes core's `/health`, which stays

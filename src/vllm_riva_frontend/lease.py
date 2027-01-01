@@ -938,7 +938,7 @@ class StreamOwner:
             "open", "open", lambda: self._opener(locale=locale, **options)
         )
         if self._cause is None and task.cancelled():
-            self._select(Cause("service_unavailable", "shutdown"))
+            self._select(self._cancelled_inside("factory"))
         elif self._cause is None and task.exception() is not None:
             error = task.exception()
             assert error is not None
@@ -1315,8 +1315,7 @@ class StreamOwner:
         """Turn a failed call, or a cause selected meanwhile, into the end."""
         if self._cause is None:
             if task.cancelled():
-                # Only the server cancels a call the owner did not.
-                self._select(Cause("service_unavailable", "shutdown"))
+                self._select(self._cancelled_inside("engine"))
             elif task.exception() is not None:
                 self._select(self._failure(task.exception(), "engine"))
         if self._cause is not None:
@@ -1472,16 +1471,22 @@ class StreamOwner:
     async def _settled_within_bound(self, task: asyncio.Future[Any]) -> bool:
         """Whether a cancelled call settles before the cleanup deadline.
 
+        The death of the engine shortens the wait (ING-EP-120).
         An expired deadline still gives the call one turn of the loop to
         act on its cancellation, so a call that settles at once is never
         reported unsettled.
         """
+        engine = EngineExit(self._registry, self._clock)
         while not task.done():
             deadline = self._cleanup_deadline()
-            await self._shielded(self._until({task}, deadline))
+            await self._shielded(
+                self._until({task, *engine.pending}, engine.clip(deadline))
+            )
             if task.done():
                 break
-            if deadline is not None and self._clock.monotonic() >= deadline:
+            if engine.expired or (
+                deadline is not None and self._clock.monotonic() >= deadline
+            ):
                 return False
         return True
 
@@ -1552,6 +1557,8 @@ class StreamOwner:
             # replaces it; an already selected cause stands.
             projected = project_seam_error(error, call=name)
             self._select(Cause(projected.code, "engine", error=projected))
+        elif task.cancelled() and engine.dead:
+            self._select(_engine_dead("engine"))  # core cancelled the call
         elif name == "abort" and task.cancelled():
             # An abort cancelled from outside the owner did not end the
             # session (one the cleanup bound cut short selected above).
@@ -1608,11 +1615,19 @@ class StreamOwner:
     def _failure(self, error: BaseException | None, phase: str) -> Cause:
         """The cause a failed seam call selects (errors leaf mapping)."""
         if error is None:
-            if EngineExit(self._registry, self._clock).dead:
-                return _engine_dead(phase)  # core cancelled the call
             return Cause("internal", phase)
         projected = project_seam_error(error)
         return Cause(projected.code, phase, error=projected)
+
+    def _cancelled_inside(self, phase: str) -> Cause:
+        """The cause of a call that was cancelled, but not by its owner.
+
+        Core cancels what waits on its sockets when its engine dies;
+        otherwise only the server does it, as it shuts down.
+        """
+        if EngineExit(self._registry, self._clock).dead:
+            return _engine_dead(phase)
+        return Cause("service_unavailable", "shutdown")
 
     def _expired(self, due: tuple[float, str]) -> Cause:
         deadline, phase = due

@@ -9,6 +9,8 @@ vehicle leaf apply unless ``riva_options`` sets an option.
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 from support.fake_session import Block, Raise, failed, refused
 
@@ -448,6 +450,62 @@ async def test_a_call_that_outlives_the_engine_is_service_unavailable(
     helpers.assert_row(
         outcome, "service_unavailable", "UNAVAILABLE", event, close
     )
+
+
+# @spec ING-EP-120, ING-ERR-024
+@pytest.mark.parametrize("resists", [False, True])
+@pytest.mark.parametrize(
+    ("call", "event", "close"),
+    [
+        ("open", "error", 1013),
+        ("feed", FAILED, 1011),
+        ("flush", FAILED, 1011),
+        ("release", FAILED, 1011),
+    ],
+)
+async def test_a_call_that_ends_by_cancellation_at_the_death_is_no_shutdown(
+    call,
+    event,
+    close,
+    resists,
+    surface,
+    started,
+    stream,
+    fake_factory,
+    clock,
+    helpers,
+) -> None:
+    """Core cancels the call, or the call resists the owner's cancellation."""
+    drv = stream(surface, started)
+    block = Block(then=Raise(asyncio.CancelledError()), delay_cancel=resists)
+    if call == "open":
+        fake_factory.script("open", block)
+        if surface == "grpc":
+            await drv.send_first(helpers.config_request())
+        else:
+            await drv.send_first(
+                {
+                    "type": "transcription_session.update",
+                    "session": drv.session(),
+                }
+            )
+    else:
+        await drv.configure()
+        _lease(fake_factory).script(call, block)
+        await drv.send_audio(helpers.speech_bytes())
+        if call != "feed":
+            await drv.finalize()
+    await helpers.until(block.entered.is_set)
+    started.engine_client.die()
+    if not resists:
+        block.release()
+    for _ in range(4):
+        await clock.advance(1.0)
+    outcome = await drv.outcome()
+    helpers.assert_row(
+        outcome, "service_unavailable", "UNAVAILABLE", event, close
+    )
+    block.release()
 
 
 # @spec ING-ERR-024, ING-ERR-035

@@ -799,17 +799,20 @@ every second on a timer of its clock, which needs no task and does not wait for 
 progress:
 
 1. The first time it is true, the plugin records a fault and closes admission for good, so new
-   owners are refused at once. It does not ask core to shut down: core's watchdog does, and an
+   owners are refused at once, and so are the files that wait for a place in the file gate. It does
+   not ask core to shut down: core's watchdog does, and an
    operator can have core keep the server alive.
 2. A call that is still in flight one second later, or one second after it began, ends with
    `service_unavailable`. In that second core can deliver what the engine sent before it died, so a
    result that has arrived, or the events of a stream that core still holds, reach the client. The
    owner cancels the call, since no engine is left to abort at. The same bound covers the calls of a
-   stream's cleanup.
+   stream's cleanup, and the wait for a cancelled call that does not end.
 
 Core stops its engine itself at the end of a shutdown, and `errored` is then true as well. After a
 `drain` call the watch has ended. At a zero drain budget core calls no `drain`, so the plugin does
-not read `errored` while core drains without it; `stop` settles the owners.
+not read `errored` while core drains without it. Once `stop` has begun it reads it again, without
+recording a fault: `stop` has to settle the owners, and a file's call that still waits for the
+stopped engine ends only when it is cancelled.
 
 Core learns of the death when the engine's process exits. While a failed engine process is still
 shutting down, neither core nor the frontend can tell it from a busy one.

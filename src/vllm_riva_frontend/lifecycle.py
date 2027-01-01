@@ -1214,9 +1214,14 @@ class RivaFrontendPlugin:
 
         Core's ``errored`` is also true once core has stopped the engine. It
         does that after ``drain``, which ends the watch, or without a ``drain``
-        call at a zero drain budget, where ``stop`` settles the owners.
+        call at a zero drain budget. That is no fault, so the answer stays no
+        until ``stop`` begins, which has to settle the calls left waiting.
         """
-        if getattr(self.state, "draining", False) and not self.draining:
+        if (
+            getattr(self.state, "draining", False)
+            and not self.draining
+            and not self.torn_down
+        ):
             return False
         return getattr(self.engine_client, "errored", False) is True
 
@@ -1225,12 +1230,16 @@ class RivaFrontendPlugin:
         """Record the fault and close admission.
 
         Core's own watchdog ends the server, unless the operator has core keep
-        it alive, so this requests no shutdown.
+        it alive, so this requests no shutdown. Once ``stop`` has begun, core
+        has stopped the engine itself and there is no fault to record.
         """
-        if self.fault is None:
-            self.fault = engine_dead()
-        logger.error("%s: the engine is dead; admission closes", PLUGIN_KEY)
+        if not self.torn_down:
+            if self.fault is None:
+                self.fault = engine_dead()
+            logger.error("%s: the engine is dead; admission closes", PLUGIN_KEY)
         self._close_admission()
+        if self.file_gate is not None:
+            self.file_gate.refuse_waiters(engine_dead)
 
     # @spec ING-EP-069, ING-EP-064, ING-EP-076
     async def _discover_factory(

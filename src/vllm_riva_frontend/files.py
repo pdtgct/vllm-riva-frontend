@@ -12,11 +12,12 @@ service:
   honour (beam search, completion limits, non-default sampling, ignored
   fields, foreign ``vllm_xargs`` keys) before a permit is taken;
 * ``FileRequestOwner``: the owner of one file request. It takes the permit,
-  calls ``create_transcription`` in a child task it never cancels, advances
-  core's event generator one pull at a time, records one terminal cause,
-  aborts the fixed engine request ID itself until the call has settled and
-  releases the permit, the file-owner slot and the server-load count exactly
-  once from a cleanup continuation registered with its record;
+  calls ``create_transcription`` in a child task it never cancels while the
+  engine lives, advances core's event generator one pull at a time, records
+  one terminal cause, aborts the fixed engine request ID itself until the
+  call has settled and releases the permit, the file-owner slot and the
+  server-load count exactly once from a cleanup continuation registered with
+  its record;
 * ``file_route``: the handler of the frontend's file route, which sends a
   file above core's limits to disk and to the session factory (``long_files``);
 * ``recognize_file``: the ``Recognize`` execution path.
@@ -255,6 +256,13 @@ class FileGate:
         """Refuse new waiters; waiters already queued keep their place."""
         self._closed = True
 
+    # @spec ING-EP-120
+    def refuse_waiters(self, error: Callable[[], FrontendError]) -> None:
+        """Refuse every queued waiter, each with an ``error`` of its own."""
+        for waiter in self._waiters:
+            if not waiter.done():
+                waiter.set_exception(error())
+
     async def acquire(
         self,
         deadline: float,
@@ -268,7 +276,8 @@ class FileGate:
         an owner keeps it under its registry record (ING-EP-106).
 
         Raises:
-            FrontendError: ``service_unavailable`` on a closed gate; ``busy``
+            FrontendError: ``service_unavailable`` on a closed gate, or what
+                ``refuse_waiters`` gave; ``busy``
                 (``authority: load_shed``) when ``deadline`` passes first.
         """
         if self.closed:
@@ -301,8 +310,13 @@ class FileGate:
                     "no complete-file slot freed within file_gate_wait_timeout",
                     authority="load_shed",
                 )
+            waiter.result()
         except BaseException:
-            if waiter.done() and not waiter.cancelled():
+            if (
+                waiter.done()
+                and not waiter.cancelled()
+                and waiter.exception() is None
+            ):
                 # Granted as the wait was abandoned: pass the slot on.
                 self._release_slot()
             raise
@@ -494,9 +508,9 @@ class TranscriptionCall:
 
     ``start`` runs ``create_transcription`` in a child task; ``pull`` runs
     one pull of the event generator it returned (``stream=true``) in
-    another. Pulls never overlap. Nothing in the frontend cancels either
-    task, in ``drain`` and ``stop`` alike: the engine request ends only
-    through ``abort`` (ING-FILE-077).
+    another. Pulls never overlap. While the engine lives, nothing in the
+    frontend cancels either task, in ``drain`` and ``stop`` alike: the engine
+    request ends only through ``abort`` (ING-FILE-077).
     """
 
     def __init__(
@@ -700,8 +714,7 @@ def _core_failure(exception: BaseException) -> FileCause:
     """The cause for an exception that core's service raises for a call.
 
     Core's own handlers would answer its refusal during a shutdown and its
-    engine's death with 500, so the frontend decides those answers. Core has
-    returned neither a response nor an event generator for the call.
+    engine's death with 500, so the frontend decides those answers.
     """
     if (error := retryable_core_failure(exception)) is not None:
         return FileCause("failure", error)
@@ -773,7 +786,8 @@ class FileRequestOwner:
     """The owner of one complete-file request, on either surface.
 
     The owner takes a gate permit, calls core's service in a child task
-    (``TranscriptionCall``) that it never cancels, and, on the route,
+    (``TranscriptionCall``) that it cancels only once the engine is dead
+    (ING-EP-120), and, on the route,
     delivers core's response or event stream with each send bounded by
     ``response_send_timeout``. It records exactly one terminal cause at its
     operation boundaries (the permit, the call's return, each pull, each
@@ -1637,7 +1651,7 @@ class FileRequestOwner:
                 return
             error = pull.exception()
             if error is not None:
-                self._select(FileCause("failure", exception=error))
+                self._select(_core_failure(error))
                 return
             event = pull.result()
             if event is _EXHAUSTED:
@@ -1760,17 +1774,28 @@ class FileRequestOwner:
             self._gone.cancel()
 
     async def _abort(self) -> None:
+        """One abort, in a child task, that a dead engine does not hold up."""
         self._aborted.append(self._request_id)
-        try:
-            await self._engine.abort(self._request_id)
-        except asyncio.CancelledError:
-            task = asyncio.current_task()
-            if task is not None and task.cancelling():
-                raise
-            # Core cancelled what the abort waited on, not this task.
+        abort = self._spawn(self._engine.abort(self._request_id))
+        engine = EngineExit(self._registry, self._clock)
+        while not abort.done() and not engine.expired:
+            bound = engine.deadline
+            timer = None if bound is None else self._timer(bound)
+            try:
+                await asyncio.wait(
+                    {abort, *engine.pending} | ({timer} if timer else set()),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                if timer is not None:
+                    timer.cancel()
+        if not abort.done():
+            abort.cancel()
+        elif abort.cancelled():
+            # Core cancelled what the abort waited on.
             _LOG.warning("abort of %s was cancelled", self._request_id)
-        except Exception:
-            _LOG.warning("abort of %s failed", self._request_id, exc_info=True)
+        elif (error := abort.exception()) is not None:
+            _LOG.warning("abort of %s failed", self._request_id, exc_info=error)
 
     async def _abort_until_settled(self) -> None:
         """Abort every ``ABORT_PERIOD`` until the call settles, then once more.
