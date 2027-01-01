@@ -41,13 +41,14 @@ async def _recognize(plugin, request):
         ("size", "RESOURCE_EXHAUSTED", "request_too_large"),
         ("value", "INVALID_ARGUMENT", "invalid_config_field"),
         ("dead", "UNAVAILABLE", "service_unavailable"),
+        ("retryable", "UNAVAILABLE", "service_unavailable"),
         ("other", "INTERNAL", "internal"),
     ],
 )
 async def test_recognize_projects_cores_raised_exceptions(
     raised, status, code, started, fake_transcription, helpers
 ) -> None:
-    from vllm.exceptions import VLLMValidationError
+    from vllm.exceptions import RetryableRequestError, VLLMValidationError
     from vllm.v1.engine.exceptions import EngineDeadError
 
     exc = {
@@ -56,6 +57,7 @@ async def test_recognize_projects_cores_raised_exceptions(
         ),
         "value": ValueError("something core did not like"),
         "dead": EngineDeadError(),
+        "retryable": RetryableRequestError("Server is shutting down."),
         "other": RuntimeError("boom"),
     }[raised]
     fake_transcription.script(Raise(exc))

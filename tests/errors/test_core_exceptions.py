@@ -181,6 +181,16 @@ def test_engine_dead_error_is_service_unavailable() -> None:
 
 
 # @spec ING-ERR-040
+def test_retryable_request_error_is_service_unavailable() -> None:
+    from vllm.exceptions import RetryableRequestError
+
+    message = "Server is shutting down. Please retry on another instance."
+    error = _classify(RetryableRequestError(message))
+    assert error.code == "service_unavailable"
+    assert error.detail == message
+
+
+# @spec ING-ERR-040
 @pytest.mark.parametrize(
     "exc", [RuntimeError("boom"), KeyError("x"), TypeError("y")]
 )

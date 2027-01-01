@@ -61,6 +61,34 @@ fn failure(error: Error) -> SessionFailure {
     }
 }
 
+/// What the engine answers any call with once it is shutting down, the
+/// admission of a stream included. The client reports it as a failed call.
+const ENGINE_SHUTDOWN_MESSAGE: &str = "Server shutting down";
+
+/// Why the engine did not open a stream.
+fn refusal(error: Error) -> SessionError {
+    match error {
+        // The engine's refusal codes: its stream slots, then its
+        // admission limit.
+        Error::StreamRefused { reason, .. }
+            if matches!(reason.as_str(), "capacity" | "active_limit") =>
+        {
+            SessionRefusal::Capacity.into()
+        }
+        Error::StreamRefused { reason, .. } => SessionRefusal::Unavailable {
+            message: format!("the engine refused the stream: {reason}"),
+        }
+        .into(),
+        Error::UtilityCallFailed { message, .. } if message == ENGINE_SHUTDOWN_MESSAGE => {
+            SessionRefusal::Unavailable {
+                message: "the engine is shutting down".to_string(),
+            }
+            .into()
+        }
+        error => failure(error).into(),
+    }
+}
+
 #[async_trait]
 impl StreamEngine for EngineCoreClient {
     async fn open(
@@ -73,18 +101,7 @@ impl StreamEngine for EngineCoreClient {
                 outputs,
                 delivered: VecDeque::new(),
             })),
-            // The engine's refusal codes: its stream slots, then its
-            // admission limit.
-            Err(Error::StreamRefused { reason, .. })
-                if matches!(reason.as_str(), "capacity" | "active_limit") =>
-            {
-                Err(SessionRefusal::Capacity.into())
-            }
-            Err(Error::StreamRefused { reason, .. }) => Err(SessionRefusal::Unavailable {
-                message: format!("the engine refused the stream: {reason}"),
-            }
-            .into()),
-            Err(error) => Err(failure(error).into()),
+            Err(error) => Err(refusal(error)),
         }
     }
 }
@@ -146,6 +163,28 @@ mod tests {
         assert!(matches!(
             failure(Error::EngineCoreDead),
             SessionFailure::EngineDead
+        ));
+    }
+
+    fn failed_admission(message: &str) -> Error {
+        Error::UtilityCallFailed {
+            method: "admit_stream".to_string(),
+            call_id: Default::default(),
+            message: message.to_string(),
+        }
+    }
+
+    // A client may send a stream refused at shutdown to another replica, so
+    // it must not see an internal error; any other failed admission is one.
+    #[test]
+    fn a_shutdown_answer_to_the_admission_is_a_refusal() {
+        assert!(matches!(
+            refusal(failed_admission("Server shutting down")),
+            SessionError::Refused(SessionRefusal::Unavailable { .. })
+        ));
+        assert!(matches!(
+            refusal(failed_admission("Call failed")),
+            SessionError::Failed(SessionFailure::Other { .. })
         ));
     }
 }
