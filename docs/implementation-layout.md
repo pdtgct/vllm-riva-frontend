@@ -342,7 +342,8 @@ entry names its ground: a design section, a spec, a core file or the public clie
   ING-FILE-079.
 - Registry contracts. `OwnerRegistry` carries what an owner needs from the plugin without holding
   it: `torn_down`, `drain_deadline` (`D`, only while a `drain` call runs its graceful work),
-  `send_bounds_passed` and `shutdown_trigger` while draining, `on_fault` and `escalate(error)` (an
+  `send_bounds_passed` and `shutdown_trigger` while draining, `engine_gone` (a future, done once the
+  engine is dead and will end no call in flight, ING-EP-120), `on_fault` and `escalate(error)` (an
   `engine_dead` reason escalates to a requested shutdown). No owner calls a lease method for the
   plugin's stopping: the lease's cleanup is `abort`/`release` as its state allows, and a session
   left to the factory is the factory settlement's (ING-EP-096). `attach_owner(record, owner)` sets the record's shutdown

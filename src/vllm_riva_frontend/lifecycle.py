@@ -52,7 +52,7 @@ from vllm_riva_frontend.config import (
     parse_config,
     read_capacity,
 )
-from vllm_riva_frontend.errors import ErrorCatalog, catalog
+from vllm_riva_frontend.errors import ErrorCatalog, catalog, engine_dead
 from vllm_riva_frontend.operational import operational_endpoints
 
 __all__ = [
@@ -207,7 +207,9 @@ class OwnerRegistry:
     ``torn_down`` (``stop`` began), ``drain_deadline`` (``D``, only while a
     ``drain`` call runs its graceful work), ``send_bounds_passed`` (every
     send bound counts as passed, ING-EP-110), ``shutdown_trigger`` once
-    raised, and ``escalate`` for a failure that escalates.
+    raised, ``engine_gone`` (done once the engine is dead and will end no call
+    that is still in flight, ING-EP-120) and ``escalate`` for a failure that
+    escalates.
     """
 
     # @spec ING-EP-106
@@ -223,6 +225,7 @@ class OwnerRegistry:
         self.send_bounds_passed = False
         self.shutdown_trigger: ShutdownTrigger | None = None
         self.on_fault: Callable[[BaseException], None] | None = None
+        self.engine_gone: asyncio.Future[None] | None = None
 
     @property
     def records(self) -> Mapping[int, OwnerRecord]:
@@ -449,8 +452,9 @@ class FaultCollector:
 
     Every ``period`` it calls ``factory.drain`` with an immediate deadline,
     under the lock every other ``factory.drain`` call of the plugin takes,
-    so two callers never take the same faults. ``request_stop`` ends it by
-    a signal it awaits, never by cancelling it (ING-EP-100).
+    so two callers never take the same faults. Before each call it runs
+    ``check_engine`` (ING-EP-120). ``request_stop`` ends it by a signal it
+    awaits, never by cancelling it (ING-EP-100).
     """
 
     def __init__(
@@ -461,8 +465,10 @@ class FaultCollector:
         *,
         clock: Clock | None = None,
         lock: asyncio.Lock | None = None,
+        check_engine: Callable[[], None] | None = None,
     ) -> None:
         """Bind the factory, the period, the fault handler and the clock."""
+        self._check_engine = check_engine
         self._factory = factory
         self._period = period
         self._on_fault = on_fault
@@ -490,6 +496,8 @@ class FaultCollector:
                 timer.cancel()
             if self._stopping:
                 return
+            if self._check_engine is not None:
+                self._check_engine()
             await self._collect()
 
     def _stop_signal(self) -> asyncio.Future[None]:
@@ -746,6 +754,8 @@ class RivaFrontendPlugin:
         self._factory_lock = asyncio.Lock()
         # Futures of the sends waiting for their bounds to change.
         self._drain_waiters: set[asyncio.Future[None]] = set()
+        # Whether a check found the engine dead (ING-EP-120).
+        self._engine_dead = False
         # A ``factory.drain(D)`` call still running when ``D`` passed.
         self._factory_drain: asyncio.Future[None] | None = None
 
@@ -1309,12 +1319,16 @@ class RivaFrontendPlugin:
                 )
             await self.server.start()
             assert self.registry is not None and self.ingress is not None
+            self.registry.engine_gone = (
+                asyncio.get_running_loop().create_future()
+            )
             collector = FaultCollector(
                 self.factory,
                 COLLECTOR_PERIOD,
                 self.escalate,
                 clock=self.clock,
                 lock=self._factory_lock,
+                check_engine=self._check_engine,
             )
             self._collector = collector
             self.fault_collector = asyncio.ensure_future(collector.run())
@@ -1434,6 +1448,32 @@ class RivaFrontendPlugin:
             request()
         else:
             logger.error("%s: state.request_shutdown is missing", PLUGIN_KEY)
+
+    # @spec ING-EP-120
+    def _check_engine(self) -> None:
+        """Close admission once the engine is dead, then end what waits for it.
+
+        Core fails the requests it tracks when its engine dies, but never a
+        call that was on its way to the engine, such as the admission of a
+        file or a stream. The collector runs this every period. The calls in
+        flight get one period in which core delivers what the engine sent
+        before it died; those that remain then end with ``engine_gone``.
+
+        Core's own watchdog ends the server, unless the operator has core keep
+        it alive, so this requests no shutdown.
+        """
+        if getattr(self.engine_client, "errored", False) is not True:
+            return
+        if not self._engine_dead:
+            self._engine_dead = True
+            if self.fault is None:
+                self.fault = engine_dead()
+            logger.error("%s: the engine is dead; admission closes", PLUGIN_KEY)
+            self._close_admission()
+            return
+        gone = None if self.registry is None else self.registry.engine_gone
+        if gone is not None and not gone.done():
+            gone.set_result(None)
 
     # --------------------------------------------------------------- drain
 

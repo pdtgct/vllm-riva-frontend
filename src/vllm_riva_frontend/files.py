@@ -55,10 +55,11 @@ from vllm_riva_frontend.admission import OwnerKind
 from vllm_riva_frontend.errors import (
     FrontendError,
     classify_core_exception,
+    engine_dead,
     project_error_response,
     project_seam_error,
+    retryable_core_failure,
     seam_error,
-    shutdown_refusal,
 )
 from vllm_riva_frontend.errors import catalog as default_catalog
 from vllm_riva_frontend.long_files import DecoderStalled, LongFile
@@ -697,11 +698,11 @@ class FileCause:
 def _core_failure(exception: BaseException) -> FileCause:
     """The cause for an exception that core's service raises for a call.
 
-    Core's own handlers would answer its refusal during a shutdown with 500,
-    so the frontend decides that answer. Core raises the refusal before it
-    returns a response or an event generator.
+    Core's own handlers would answer its refusal during a shutdown and its
+    engine's death with 500, so the frontend decides those answers. Core has
+    returned neither a response nor an event generator for the call.
     """
-    if (error := shutdown_refusal(exception)) is not None:
+    if (error := retryable_core_failure(exception)) is not None:
         return FileCause("failure", error)
     return FileCause("failure", exception=exception)
 
@@ -711,6 +712,7 @@ _GONE = "gone"
 _TIMEOUT = "timeout"
 _CANCELLED = "cancelled"
 _NOTICE = "notice"
+_ENGINE_GONE = "engine gone"
 
 
 def _resolve(future: asyncio.Future[None]) -> None:
@@ -792,7 +794,8 @@ class FileRequestOwner:
     client left) and core's result for ``Recognize`` (``send`` is
     ``None``), whose caller projects ``cause``. On the route a raised core
     exception that decides the response is re-raised for core's exception
-    handlers, except core's refusal at shutdown (``_core_failure``).
+    handlers, except core's refusal at shutdown and its engine's death
+    (``_core_failure``).
 
     With ``session`` the owner calls the factory's ``transcribe_file``
     instead (``SessionFileCall``): the call has no engine request ID, its
@@ -1253,15 +1256,17 @@ class FileRequestOwner:
         *,
         watch: bool = True,
         notice: bool = False,
+        engine: bool = False,
     ) -> str:
         """Wait for ``target``, which is never cancelled here.
 
         Returns ``_DONE``, ``_GONE`` (the client left), ``_TIMEOUT``
         (``deadline`` passed), ``_NOTICE`` (with ``notice``: the plugin
-        changed the send bounds) or ``_CANCELLED`` (the owner task was
-        cancelled, by the plugin or its transport; the cause is recorded
-        and the cancellation withdrawn). The deadline is a registered
-        timer, never a task outside the record.
+        changed the send bounds), ``_ENGINE_GONE`` (with ``engine``: the
+        engine died and will not end ``target``) or ``_CANCELLED`` (the
+        owner task was cancelled, by the plugin or its transport; the cause
+        is recorded and the cancellation withdrawn). The deadline is a
+        registered timer, never a task outside the record.
         """
         while True:
             if target.done():
@@ -1275,6 +1280,11 @@ class FileRequestOwner:
             waiters: set[asyncio.Future[Any]] = {target}
             if gone is not None:
                 waiters.add(gone)
+            dead = self._engine_gone() if engine else None
+            if dead is not None:
+                if dead.done():
+                    return _ENGINE_GONE
+                waiters.add(dead)
             change = self._notice() if notice else None
             if change is not None:
                 waiters.add(change)
@@ -1398,9 +1408,11 @@ class FileRequestOwner:
         rpc = self._rpc_deadline
         deadline = execution if rpc is None else min(execution, rpc)
         outcome = await self._wait(
-            call.task, None if math.isinf(deadline) else deadline
+            call.task,
+            None if math.isinf(deadline) else deadline,
+            engine=True,
         )
-        if outcome not in (_DONE, _TIMEOUT):
+        if outcome not in (_DONE, _TIMEOUT, _ENGINE_GONE):
             return  # the client left or the owner was cancelled: recorded
         # A return or failure that is visible together with the client's
         # leaving or an expired deadline yields to them.
@@ -1429,6 +1441,8 @@ class FileRequestOwner:
                     )
                 else:
                     self._select(_core_failure(error))
+        elif outcome == _ENGINE_GONE:
+            self._select(FileCause("failure", engine_dead()))
         elif outcome == _TIMEOUT:
             if rpc is not None and rpc < execution:
                 self._select(self._rpc_timeout(rpc))
@@ -1586,8 +1600,8 @@ class FileRequestOwner:
         while self._cause is None:
             pull = call.pull()
             execution = self._execution_deadline
-            outcome = await self._wait(pull, execution)
-            if outcome not in (_DONE, _TIMEOUT):
+            outcome = await self._wait(pull, execution, engine=True)
+            if outcome not in (_DONE, _TIMEOUT, _ENGINE_GONE):
                 return  # the client left or the owner was cancelled
             if outcome == _DONE and _exhausted(pull):
                 # The engine request has ended: a cause selected here
@@ -1597,6 +1611,9 @@ class FileRequestOwner:
                 return
             if outcome == _TIMEOUT:
                 self._select(self._execution_timeout())
+                return
+            if outcome == _ENGINE_GONE:
+                self._select(FileCause("failure", engine_dead()))
                 return
             if pull.cancelled():
                 self._select(
@@ -1729,6 +1746,18 @@ class FileRequestOwner:
         if self._gone is not None and not self._gone.done():
             self._gone.cancel()
 
+    # @spec ING-EP-120
+    def _engine_gone(self) -> asyncio.Future[None] | None:
+        """The future that is done once the engine will end no call."""
+        gone: asyncio.Future[None] | None = getattr(
+            self._registry, "engine_gone", None
+        )
+        return gone
+
+    def _engine_is_gone(self) -> bool:
+        gone = self._engine_gone()
+        return gone is not None and gone.done()
+
     async def _abort(self) -> None:
         self._aborted.append(self._request_id)
         try:
@@ -1741,7 +1770,8 @@ class FileRequestOwner:
 
         Each period is a registered timer child (ING-EP-106). On the session
         path the abort is the cancellation of the call's task, whose end the
-        factory does not delay.
+        factory does not delay. Once the engine is gone no abort can end
+        core's call, so its tasks are cancelled instead (ING-EP-120).
         """
         call = self._call
         assert call is not None
@@ -1769,20 +1799,35 @@ class FileRequestOwner:
                     )
                     await asyncio.wait(late)
             return
-        await self._abort()
+        if not self._engine_is_gone():
+            await self._abort()
         while not call.settled:
+            pending = call.pending()
+            if self._engine_is_gone():
+                for task in pending:
+                    task.cancel()
+                await asyncio.wait(pending)
+                continue
+            waiters: set[asyncio.Future[Any]] = {*pending}
+            if (gone := self._engine_gone()) is not None:
+                waiters.add(gone)
             timer = self._timer(self._clock.monotonic() + ABORT_PERIOD)
             try:
                 await asyncio.wait(
-                    {*call.pending(), timer},
-                    return_when=asyncio.FIRST_COMPLETED,
+                    {*waiters, timer}, return_when=asyncio.FIRST_COMPLETED
                 )
             finally:
                 timer.cancel()
-            if not call.settled and timer.done() and not timer.cancelled():
+            if (
+                not call.settled
+                and not self._engine_is_gone()
+                and timer.done()
+                and not timer.cancelled()
+            ):
                 await self._abort()
-        # Core submits lazily, so earlier aborts may have preceded it.
-        await self._abort()
+        if not self._engine_is_gone():
+            # Core submits lazily, so earlier aborts may have preceded it.
+            await self._abort()
 
     async def _cleanup(self) -> None:
         """The cleanup continuation: settle, then release exactly once.

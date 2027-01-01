@@ -49,7 +49,12 @@ from typing import Any, Protocol, TypeVar, runtime_checkable
 import numpy as np
 import numpy.typing as npt
 
-from .errors import FrontendError, project_seam_error, seam_error
+from .errors import (
+    FrontendError,
+    engine_dead,
+    project_seam_error,
+    seam_error,
+)
 
 T = TypeVar("T")
 
@@ -1231,9 +1236,11 @@ class StreamOwner:
 
         The first deadline to expire selects its cause and the cleanup task
         cancels the call; a cause selected elsewhere does the same. The
-        shutdown trigger only clips the wait to ``D``. Once a cause stands,
-        the call's settlement is awaited only until the cleanup answers the
-        stream, so the caller may return with the call still running.
+        shutdown trigger only clips the wait to ``D``. Nothing will end a call
+        that is still in flight when the registry says that the engine is gone,
+        so that selects a cause too. Once a cause stands, the call's settlement
+        is awaited only until the cleanup answers the stream, so the caller may
+        return with the call still running.
         """
         while not task.done():
             if self._cause is not None:
@@ -1242,8 +1249,17 @@ class StreamOwner:
                     return
                 await self._until({task, answer}, None)
                 continue
+            waited = {task}
+            gone = getattr(self._registry, "engine_gone", None)
+            if gone is not None:
+                if gone.done():
+                    phase = "factory" if kind == "open" else "engine"
+                    error = engine_dead()
+                    self._select(Cause(error.code, phase, error=error))
+                    continue
+                waited.add(gone)
             due = self._due(kind)
-            await self._until({task}, None if due is None else due[0])
+            await self._until(waited, None if due is None else due[0])
             if task.done():
                 return
             if (

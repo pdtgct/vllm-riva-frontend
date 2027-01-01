@@ -408,13 +408,14 @@ async def stream_with_lease(
     return call, factory.leases[before]
 
 
-def file_request_body() -> tuple[bytes, list[tuple[str, str]]]:
-    """A minimal valid file-route body and its headers."""
+def file_request_body(**fields: str) -> tuple[bytes, list[tuple[str, str]]]:
+    """A minimal valid file-route body, with ``fields``, and its headers."""
     from support.audio import pcm16_sine, wav_pcm16
     from support.http import content_type, multipart_body
 
     body = multipart_body(
-        [("model", SERVED), ("language", "en")], file=wav_pcm16(pcm16_sine(0.5))
+        [("model", SERVED), ("language", "en"), *fields.items()],
+        file=wav_pcm16(pcm16_sine(0.5)),
     )
     return body, [
         ("content-type", content_type()),

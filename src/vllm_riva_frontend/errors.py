@@ -459,6 +459,23 @@ def shutdown_refusal(exc: BaseException) -> FrontendError | None:
     return FrontendError("service_unavailable", "the server is shutting down")
 
 
+# @spec ING-EP-120, ING-ERR-040, ING-FILE-066
+def engine_dead() -> FrontendError:
+    """The error of work that the engine's death ended."""
+    return FrontendError("service_unavailable", "the engine is dead")
+
+
+# @spec ING-ERR-040, ING-FILE-066
+def retryable_core_failure(exc: BaseException) -> FrontendError | None:
+    """The error of a core call that another server can take, or ``None``.
+
+    Core refused the call because it is shutting down, or its engine is dead.
+    """
+    if _is_core_error(exc, "vllm.v1.engine.exceptions", "EngineDeadError"):
+        return engine_dead()
+    return shutdown_refusal(exc)
+
+
 # @spec ING-ERR-052, ING-ERR-053, ING-ERR-039, ING-ERR-040, ING-FILE-081
 def classify_core_exception(exc: BaseException) -> FrontendError:
     """Map an exception raised by core's transcription service to a code."""
@@ -473,7 +490,7 @@ def classify_core_exception(exc: BaseException) -> FrontendError:
         # Core marks the request safe to send again.
         return FrontendError("service_unavailable", str(exc))
     if _is_core_error(exc, "vllm.v1.engine.exceptions", "EngineDeadError"):
-        return FrontendError("service_unavailable", "the engine is dead")
+        return engine_dead()
     if isinstance(exc, ValueError):
         message = str(exc)
         if message.startswith(_DECODE_LIMIT_PREFIXES):

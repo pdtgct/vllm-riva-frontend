@@ -117,6 +117,11 @@ the grace period can then still cut them short.
 - The serve mode that runs core's Rust frontend is unsupported: it starts a Rust frontend process
   instead of Python API-server processes, so no endpoint plugin loads and the frontend's startup
   checks never run.
+- When the engine process exits, the frontend answers new files and streams at once, and those
+  already waiting for the engine within two seconds, with 503 (`UNAVAILABLE` on gRPC). Core then
+  shuts the server down, unless `VLLM_KEEP_ALIVE_ON_ENGINE_DEATH` is set; `/ready` answers 503 in
+  both cases. While a failed engine process is still exiting, requests wait as they do for a busy
+  engine.
 - Orchestrators probe core's `/ready` for readiness. It needs no token, reports engine health,
   every plugin's readiness and `state.draining`, and answers 503 once core begins draining.
 - A liveness probe that cannot supply the bearer token probes core's `/health`, which stays

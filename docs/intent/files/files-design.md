@@ -310,8 +310,9 @@ ends it). Core submits the request to the engine lazily, on the generator's firs
 sent before submission finds nothing and a pull can submit the request between two retries.
 Therefore, once the call has returned and any outstanding pull has finished, the owner sends one
 final awaited abort for the ID, before it closes the generator and before any accounting is
-released. It then cancels the disconnect watcher and, for a returned event generator, closes it with
-`aclose`. Aborting an ID the engine does not know is harmless. The cleanup deadline starts when the
+released. Once the engine is dead no abort can end the call, so the owner cancels the call and any
+outstanding pull instead (vehicle leaf, Faults and escalation). It then cancels the disconnect
+watcher and, for a returned event generator, closes it with `aclose`. Aborting an ID the engine does not know is harmless. The cleanup deadline starts when the
 cause is selected and covers the abort retries, the final abort, the generator's close and the
 children's settlement: `session_cleanup_timeout`, or, for a cause selected during a drain's
 graceful work, the smaller of that and the time left to the drain deadline. The deadline is fixed
@@ -387,9 +388,10 @@ keeps the record, permit, file-owner slot and load count until the frontend's ch
 core-call child have settled. A returned `ErrorResponse` stays a response the frontend delivers
 under `response_send_timeout`.
 
-One exception of core's is not re-raised: its refusal of a file because its engine is shutting down.
-Core's handler would answer 500, and the file has not started, so the route answers its own 503
-`service_unavailable`, which a client can retry (errors leaf, Decisions).
+Two exceptions of core's are not re-raised: its refusal of a file because its engine is shutting
+down, and `EngineDeadError`. Core's handlers would answer 500, and the client has received nothing,
+so the route answers its own 503 `service_unavailable`, which a client can retry (errors leaf,
+Decisions).
 
 ## `Recognize`
 
@@ -425,9 +427,11 @@ applies to `Recognize` from servicer entry, through validation, the gate wait an
 it and `file_execution_timeout` both apply, the earliest wins under the errors leaf's precedence
 rule. Expiry of the bound is
 `request_timeout`; cancellation or deadline expiry aborts the engine request and settles under the
-rules above, the permit being released after settlement, and emits no response. Engine death while a file runs on core's path is core's to
-handle through its own engine watchdog; the frontend does not escalate for it (vehicle leaf). On
-the session path it escalates as a stream's does (The session path).
+rules above, the permit being released after settlement, and emits no response. When the engine
+dies while a file runs on core's path, the file ends with `service_unavailable`: core raises
+`EngineDeadError`, or the plugin ends a call or an event pull that core leaves waiting (vehicle
+leaf, Faults and escalation). Core's own engine watchdog ends the server, so the frontend does not
+escalate. On the session path it escalates as a stream's does (The session path).
 
 **Server-load accounting.** `Recognize` has no HTTP request, so it is outside the server-load
 counter, which reports HTTP load; only the route is counted.
