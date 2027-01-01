@@ -7,13 +7,15 @@ mod support;
 use std::time::Duration;
 
 use expect_test::expect;
-use support::{End, Scripted, Served, wav};
+use support::{End, Scripted, Served, slow_link, wav};
 use tokio::sync::mpsc;
+use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Code;
 use vllm_riva_frontend::FrontendConfig;
 use vllm_riva_frontend::session::Capabilities;
 use vllm_riva_proto::AudioEncoding;
+use vllm_riva_proto::asr::riva_speech_recognition_client::RivaSpeechRecognitionClient;
 use vllm_riva_proto::asr::streaming_recognize_request::StreamingRequest;
 use vllm_riva_proto::asr::{
     EndpointingConfig, RecognitionConfig, RecognizeRequest, RivaSpeechRecognitionConfigRequest,
@@ -539,6 +541,41 @@ async fn shutdown_finalizes_open_streams_and_refuses_new_ones() {
     }
     drop((client, requests));
     served.listener.await.unwrap().unwrap();
+}
+
+/// One client keeps sending audio until its stream ends; returns whether its
+/// last reply, of 1 MiB over a slow link, arrived.
+async fn last_reply_arrives_while_sending() -> bool {
+    let model = Scripted {
+        padding: 1 << 20,
+        ..Scripted::new()
+    };
+    let served = Served::start(FrontendConfig::default(), model).await;
+    let address = slow_link(served.address).await;
+    let mut client =
+        RivaSpeechRecognitionClient::connect(format!("http://{address}")).await.unwrap();
+    let config = configure(pcm16(AudioEncoding::LinearPcm, 16_000), false);
+    let requests = tokio_stream::once(config).chain(
+        tokio_stream::iter(std::iter::repeat_with(|| audio(vec![0; 3_200])))
+            .throttle(Duration::from_millis(5)),
+    );
+    let mut responses = client.streaming_recognize(requests).await.unwrap().into_inner();
+    served.fed(8_000).await;
+
+    served.shutdown.cancel();
+    let mut finals = 0;
+    while let Ok(Some(response)) = responses.message().await {
+        finals += response.results.iter().filter(|result| result.is_final).count();
+    }
+    served.listener.await.unwrap().unwrap();
+    finals == 1
+}
+
+#[tokio::test]
+async fn shutdown_loses_no_reply_while_the_client_still_sends() {
+    let clients = (0..8).map(|_| last_reply_arrives_while_sending());
+    let arrived = futures::future::join_all(clients).await;
+    assert_eq!(arrived, [true; 8]);
 }
 
 #[tokio::test]

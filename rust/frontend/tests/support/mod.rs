@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::net::TcpListener;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::Channel;
@@ -52,6 +53,8 @@ pub struct Scripted {
     pub stall: bool,
     /// Never return from `finish`.
     pub stall_finish: bool,
+    /// Pad every stream's last transcript with this many bytes.
+    pub padding: usize,
     /// Fail every `feed` because the engine is dead.
     pub engine_dead: bool,
     pub records: Mutex<Vec<Record>>,
@@ -125,7 +128,8 @@ impl Session for ScriptedSession {
         if self.factory.stall_finish {
             std::future::pending::<()>().await;
         }
-        let report = self.report(Some(CloseReason::Terminal));
+        let mut report = self.report(Some(CloseReason::Terminal));
+        report.text.push_str(&"x".repeat(self.factory.padding));
         self.record.as_mut().unwrap().end = End::Finished;
         Ok(vec![report])
     }
@@ -251,6 +255,27 @@ impl Served {
         }
         panic!("{count} streams did not end");
     }
+}
+
+/// A relay to `server` that forwards its bytes at 16 KiB every 5 ms.
+pub async fn slow_link(server: SocketAddr) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (client, _) = listener.accept().await.unwrap();
+        let server = TcpStream::connect(server).await.unwrap();
+        let (mut from_client, mut to_client) = client.into_split();
+        let (mut from_server, mut to_server) = server.into_split();
+        tokio::spawn(async move { tokio::io::copy(&mut from_client, &mut to_server).await });
+        let mut bytes = vec![0; 16_384];
+        while let Ok(read @ 1..) = from_server.read(&mut bytes).await {
+            if to_client.write_all(&bytes[..read]).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    address
 }
 
 /// A RIFF/WAVE file of one channel.

@@ -3,6 +3,7 @@
 //! The Riva gRPC surface: `nvidia.riva.asr.RivaSpeechRecognition`, with gRPC
 //! health and server reflection, on the frontend's own listener.
 
+mod linger;
 mod recognize;
 mod stream;
 mod validate;
@@ -12,6 +13,7 @@ use std::time::Duration;
 
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
+use tokio_stream::StreamExt;
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tokio_util::sync::CancellationToken;
 use tonic::transport::Server;
@@ -29,6 +31,7 @@ use vllm_riva_proto::{ASR_SERVICE_NAME, FILE_DESCRIPTOR_SET};
 
 use crate::Frontend;
 use crate::config::seconds;
+use crate::grpc::linger::Lingering;
 
 /// How long a stream's last status may take to reach its client once the
 /// drain's grace has ended.
@@ -113,7 +116,9 @@ impl RivaSpeechRecognition for RivaService {
 /// When `shutdown` is cancelled the frontend stops admitting, health reports
 /// `NOT_SERVING` and every open stream finalizes as if its client had
 /// half-closed. Whatever is still running `grace` later ends with
-/// `UNAVAILABLE`. The session factory must stay usable until this returns.
+/// `UNAVAILABLE`. A closing connection discards what its client still sends,
+/// for at most five seconds, so that no reply is lost to a connection reset.
+/// The session factory must stay usable until this returns.
 pub async fn serve(
     frontend: Arc<Frontend>,
     listener: TcpListener,
@@ -151,13 +156,15 @@ pub async fn serve(
                 .await;
         }
     };
+    // A client may still be sending as its connection closes.
+    let connections = TcpListenerStream::new(listener).map(|stream| stream.map(Lingering::new));
     let serve = Server::builder()
         .http2_keepalive_interval(config.grpc_keepalive_seconds.map(seconds))
         .add_service(service)
         .add_service(health)
         .add_service(reflection_v1)
         .add_service(reflection_v1alpha)
-        .serve_with_incoming_shutdown(TcpListenerStream::new(listener), drain);
+        .serve_with_incoming_shutdown(connections, drain);
     tokio::pin!(serve);
 
     // The grace bounds every stream and file, not only the gRPC calls: the
