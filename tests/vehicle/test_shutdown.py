@@ -631,6 +631,32 @@ async def test_d_before_the_last_answer_goes_straight_to_the_settlement(
 
 
 # @spec ING-EP-074
+@pytest.mark.parametrize("late", [0.5, 1.0])
+async def test_the_grace_is_what_is_left_as_the_stop_begins(
+    started, clock, monkeypatch, late
+) -> None:
+    """Time that passes before the stop's task runs is not added to ``D``."""
+    plugin, _ = started
+    events: list[Any] = []
+    spy_listener_stop(plugin, monkeypatch, events, clock)
+    now = clock.monotonic()
+    ensure_future = asyncio.ensure_future
+
+    def delayed(coroutine: Any) -> Any:
+        clock.set(now + late)
+        return ensure_future(coroutine)
+
+    monkeypatch.setattr(asyncio, "ensure_future", delayed)
+    stopped = await plugin._stop_listener(now + 1.0)
+    monkeypatch.undo()
+    if late < 1.0:
+        assert stopped
+        assert events == [("listener.stop", 1.0 - late, now + late)]
+    else:
+        assert not stopped and events == [], "D passed: no graceful stop"
+
+
+# @spec ING-EP-074
 async def test_calls_that_arrive_after_the_owners_do_not_hold_the_stop(
     started, clock, helpers, monkeypatch
 ) -> None:
@@ -701,7 +727,28 @@ async def test_the_registry_holds_an_rpc_until_it_ends(
         elif ending != "deadline":
             release.set()
         await helpers.until(lambda: not plugin.registry.open_rpcs)
-        call.cancel()
+        if ending == "abandons":
+            await asyncio.sleep(0.05)
+            assert not call.done(), "gRPC keeps the call open, unanswered"
+            call.cancel()
+            return
+        if ending == "returns" and method == "StreamingRecognize":
+            reply = await asyncio.wait_for(call.read(), 2.0)
+            assert isinstance(reply, rasr.StreamingRecognizeResponse)
+        elif ending == "returns":
+            reply = await asyncio.wait_for(call, 2.0)
+            assert isinstance(reply, rasr.RecognizeResponse)
+        code = await asyncio.wait_for(call.code(), 2.0)
+        assert (
+            code
+            is {
+                "returns": grpc.StatusCode.OK,
+                "aborts": grpc.StatusCode.UNAVAILABLE,
+                "raises": grpc.StatusCode.UNKNOWN,
+                "cancelled": grpc.StatusCode.CANCELLED,
+                "deadline": grpc.StatusCode.DEADLINE_EXCEEDED,
+            }[ending]
+        )
 
 
 # @spec ING-EP-074

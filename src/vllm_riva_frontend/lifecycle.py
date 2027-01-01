@@ -740,7 +740,7 @@ class RivaFrontendPlugin:
         self._serving = False
         self._listener_closing = False
         self._listener_stopped = False
-        self._listener_stop: asyncio.Future[None] | None = None
+        self._listener_stop: asyncio.Future[bool] | None = None
         self._shutdown_requested = False
         # Serializes every factory.drain call of the plugin (ING-EP-067).
         self._factory_lock = asyncio.Lock()
@@ -1701,20 +1701,22 @@ class RivaFrontendPlugin:
                 lambda: answering.isdisjoint(registry.open_rpcs), deadline
             ):
                 return False
-        grace = deadline - self.clock.monotonic()
-        if grace <= 0:
+        if self.clock.monotonic() >= deadline:
             return False
         self._end_non_owner_calls()
-        await self._stop_listener(grace)
-        return True
+        return await self._stop_listener(deadline)
 
     def _end_non_owner_calls(self) -> None:
         """End the listener's RPCs that own nothing (ING-EP-074)."""
         if self.non_owner_calls is not None:
             self.non_owner_calls.end()
 
-    async def _stop_listener(self, grace: float | None) -> None:
+    async def _stop_listener(self, deadline: float | None) -> bool:
         """Stop the gRPC server once; its exit is then not a fault.
+
+        The stop is graceful until ``deadline``, or has no grace when it is
+        ``None``. Returns whether the server has stopped: a graceful stop
+        does not begin once ``deadline`` has passed.
 
         gRPC's stop must not be cancelled: once its grace has expired it
         awaits the future every other stop awaits, and its cancellation
@@ -1723,18 +1725,31 @@ class RivaFrontendPlugin:
         without grace ends it and takes its outcome.
         """
         if self.server is None or self._listener_stopped:
-            return
+            return True
         self._listener_closing = True
+        server = self.server
+
+        async def stop() -> bool:
+            # The grace is what is left as the task runs, not as it is made.
+            grace = None
+            if deadline is not None:
+                grace = deadline - self.clock.monotonic()
+                if grace <= 0:
+                    return False
+            await server.stop(grace)
+            return True
+
         earlier = self._listener_stop
-        self._listener_stop = asyncio.ensure_future(self.server.stop(grace))
+        self._listener_stop = asyncio.ensure_future(stop())
         try:
-            await asyncio.shield(self._listener_stop)
+            stopped = await asyncio.shield(self._listener_stop)
         finally:
             if earlier is not None:
                 await asyncio.wait({earlier})
                 if not earlier.cancelled():
                     earlier.exception()
-        self._listener_stopped = True
+        self._listener_stopped = stopped
+        return stopped
 
     async def _end_collector(self, deadline: float = math.inf) -> bool:
         """Signal the fault collector to end and await it, uncancelled.
