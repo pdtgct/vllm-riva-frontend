@@ -25,7 +25,7 @@ vllm serve nvidia/nemotron-3.5-asr-streaming-0.6b \
     --max-model-len 77000 \
     --shutdown-timeout 60 \
     --endpoint-plugin-drain-timeout 50 \
-    --additional-config '{"riva_frontend": {"grpc_bind": "0.0.0.0:50051", "deployment_image": "registry.example/riva-frontend:0.5.0rc4", "pin": "unspecified"}}'
+    --additional-config '{"riva_frontend": {"grpc_bind": "0.0.0.0:50051", "deployment_image": "registry.example/riva-frontend:0.5.0rc5", "pin": "unspecified"}}'
 ```
 
 One process serves:
@@ -118,10 +118,11 @@ the grace period can then still cut them short.
   instead of Python API-server processes, so no endpoint plugin loads and the frontend's startup
   checks never run.
 - When the engine process exits, the frontend answers new files and streams at once, and those
-  already waiting for the engine within two seconds, with 503 (`UNAVAILABLE` on gRPC). Core then
-  shuts the server down, unless `VLLM_KEEP_ALIVE_ON_ENGINE_DEATH` is set; `/ready` answers 503 in
-  both cases. While a failed engine process is still exiting, requests wait as they do for a busy
-  engine.
+  already waiting for the engine in about two seconds, with 503 (`UNAVAILABLE` on gRPC). `/ready`
+  answers 503 from then on. Core then shuts the server down, unless
+  `VLLM_KEEP_ALIVE_ON_ENGINE_DEATH` is set. A live stream that was open at that moment, or a long
+  file in progress, makes the frontend request the shutdown in either case. While a failed engine
+  process is still exiting, requests wait as they do for a busy engine.
 - Orchestrators probe core's `/ready` for readiness. It needs no token, reports engine health,
   every plugin's readiness and `state.draining`, and answers 503 once core begins draining.
 - A liveness probe that cannot supply the bearer token probes core's `/health`, which stays

@@ -311,7 +311,11 @@ sent before submission finds nothing and a pull can submit the request between t
 Therefore, once the call has returned and any outstanding pull has finished, the owner sends one
 final awaited abort for the ID, before it closes the generator and before any accounting is
 released. Once the engine is dead no abort can end the call, so the owner cancels the call and any
-outstanding pull instead (vehicle leaf, Faults and escalation). It then cancels the disconnect
+outstanding pull instead, again every 250 ms until they have ended, and sends no further abort; a
+request whose call the dead engine left waiting is answered without waiting for its cleanup (vehicle
+leaf, Faults and escalation). A thread in which core still decodes the file of a cancelled call keeps
+that file's memory after the permit is released; admission stays closed once the engine is dead, so
+no other file takes the permit. It then cancels the disconnect
 watcher and, for a returned event generator, closes it with `aclose`. Aborting an ID the engine does not know is harmless. The cleanup deadline starts when the
 cause is selected and covers the abort retries, the final abort, the generator's close and the
 children's settlement: `session_cleanup_timeout`, or, for a cause selected during a drain's

@@ -116,6 +116,39 @@ async def test_engine_dead_after_the_trigger_is_the_shutdown_abort_row(
     await _finish_drain(drain, clock)
 
 
+# @spec ING-EP-120, ING-ERR-024
+async def test_shutdown_after_the_engine_died_keeps_the_first_cause(
+    surface, started, app_state, stream, clock, fake_factory, helpers
+) -> None:
+    """The trigger comes while the stream still cleans up."""
+    drv = stream(surface, started)
+    await drv.configure()
+    lease = _lease(fake_factory)
+    feed, abort = Block(), Block()
+    lease.script("feed", feed)
+    lease.script("abort", abort)
+    await drv.send_audio(helpers.speech_bytes())
+    await helpers.until(feed.entered.is_set)
+    drain = await _drain(app_state, started)
+    await clock.advance(SETTLE - 2.25)
+    started.engine_client.die()
+    await clock.advance(1.0)
+    await clock.advance(1.0)
+    await helpers.until(abort.entered.is_set)
+    await clock.advance(0.5)
+    assert started.registry.shutdown_trigger is not None
+    abort.release()
+    outcome = await drv.outcome()
+    helpers.assert_row(
+        outcome,
+        "service_unavailable",
+        "UNAVAILABLE",
+        "conversation.item.input_audio_transcription.failed",
+        1011,
+    )
+    await _finish_drain(drain, clock)
+
+
 # @spec ING-ERR-062, ING-ERR-056
 async def test_drain_deadline_before_shutdown_finalization_is_the_abort_row(
     surface, started, app_state, stream, clock, fake_factory, helpers

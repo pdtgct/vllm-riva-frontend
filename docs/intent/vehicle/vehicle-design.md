@@ -793,15 +793,23 @@ escalates as a stream's does. The frontend's other triggers concern the stream p
 
 When the engine dies, core raises `EngineDeadError` from the requests it has registered and from
 every later call. It does not end a call that still waits for the engine's answer, such as the
-admission of a stream or a file: the caller would wait for its own time limit. The collector
-therefore reads core's `engine_client.errored` before each of its calls:
+admission of a stream or a file: the caller would wait for its own time limit. The plugin
+therefore reads core's `engine_client.errored` whenever it decides whether to admit an owner, and
+every second on a timer of its clock, which needs no task and does not wait for a collection in
+progress:
 
-1. The first time it is true, the plugin records a fault and closes admission, so new owners are
-   refused at once. It does not ask core to shut down: core's watchdog does, and an operator can
-   have core keep the server alive.
-2. One period later, after core has delivered what the engine sent before it died, the plugin ends
-   the calls still in flight with `service_unavailable`. It cancels them, since no engine is left
-   to abort at.
+1. The first time it is true, the plugin records a fault and closes admission for good, so new
+   owners are refused at once. It does not ask core to shut down: core's watchdog does, and an
+   operator can have core keep the server alive.
+2. A call that is still in flight one second later, or one second after it began, ends with
+   `service_unavailable`. In that second core can deliver what the engine sent before it died, so a
+   result that has arrived, or the events of a stream that core still holds, reach the client. The
+   owner cancels the call, since no engine is left to abort at. The same bound covers the calls of a
+   stream's cleanup.
+
+Core stops its engine itself at the end of a shutdown, and `errored` is then true as well. After a
+`drain` call the watch has ended. At a zero drain budget core calls no `drain`, so the plugin does
+not read `errored` while core drains without it; `stop` settles the owners.
 
 Core learns of the death when the engine's process exits. While a failed engine process is still
 shutting down, neither core nor the frontend can tell it from a busy one.
