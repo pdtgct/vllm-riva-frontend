@@ -116,9 +116,9 @@ impl RivaSpeechRecognition for RivaService {
 /// When `shutdown` is cancelled the frontend stops admitting, health reports
 /// `NOT_SERVING` and every open stream finalizes as if its client had
 /// half-closed. Whatever is still running `grace` later ends with
-/// `UNAVAILABLE`. A closing connection discards what its client still sends,
-/// so that no reply is lost to a connection reset. It does so for at most five
-/// seconds, and never after the grace has ended.
+/// `UNAVAILABLE`. During the drain a closing connection discards what its
+/// client still sends, so that no reply is lost to a connection reset. It does
+/// so for at most five seconds, and never after the grace has ended.
 /// The session factory must stay usable until this returns.
 pub async fn serve(
     frontend: Arc<Frontend>,
@@ -160,8 +160,11 @@ pub async fn serve(
     let grace_ended = CancellationToken::new();
     // A client may still be sending as its connection closes.
     let connections = TcpListenerStream::new(listener).map({
-        let grace_ended = grace_ended.clone();
-        move |stream| stream.map(|stream| Lingering::new(stream, grace_ended.clone()))
+        let drain = linger::Drain {
+            begun: shutdown.clone(),
+            grace_ended: grace_ended.clone(),
+        };
+        move |stream| stream.map(|stream| Lingering::new(stream, drain.clone()))
     });
     let serve = Server::builder()
         .http2_keepalive_interval(config.grpc_keepalive_seconds.map(seconds))

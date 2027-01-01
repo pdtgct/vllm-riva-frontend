@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! A connection that reads what its client still sends while it closes.
+//! A connection that, while the server drains, reads what its client still
+//! sends before it closes.
 //!
 //! Closing a socket that holds unread input resets the connection, and a
 //! reset can destroy the part of a reply that has not reached the client.
@@ -20,21 +21,37 @@ use tonic::transport::server::{Connected, TcpConnectInfo};
 /// drain's limit can end the wait sooner.
 const LINGER: Duration = Duration::from_secs(5);
 
-/// A `TcpStream` whose shutdown ends once the client has closed its side.
+/// The drain of the listener, as its connections see it.
+#[derive(Clone)]
+pub(super) struct Drain {
+    /// Cancelled when the drain begins. Before it a connection closes at once.
+    pub(super) begun: CancellationToken,
+    /// Cancelled when the drain's grace ends. No connection waits past it.
+    pub(super) grace_ended: CancellationToken,
+}
+
+/// A `TcpStream` whose shutdown, during a drain, ends once the client has
+/// closed its side.
 pub(super) struct Lingering {
     stream: TcpStream,
-    /// Cancelled when the drain's grace ends: no connection waits past it.
-    limit: CancellationToken,
-    /// Completes when the wait must end; set once the write side is shut down.
-    until: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    drain: Drain,
+    closing: Closing,
+}
+
+enum Closing {
+    /// The write side is open.
+    No,
+    /// The write side is shut down; the wait ends with the future at the latest.
+    Waiting(Pin<Box<dyn Future<Output = ()> + Send>>),
+    Done,
 }
 
 impl Lingering {
-    pub(super) fn new(stream: TcpStream, limit: CancellationToken) -> Self {
+    pub(super) fn new(stream: TcpStream, drain: Drain) -> Self {
         Self {
             stream,
-            limit,
-            until: None,
+            drain,
+            closing: Closing::No,
         }
     }
 }
@@ -82,34 +99,51 @@ impl AsyncWrite for Lingering {
         Pin::new(&mut self.stream).poll_flush(cx)
     }
 
-    /// Shut the write side down, then discard input until the client closes.
+    /// Shut the write side down. During a drain, then discard input until the
+    /// client closes.
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let Self {
             stream,
-            limit,
-            until,
+            drain,
+            closing,
         } = &mut *self;
-        if until.is_none() {
+        if let Closing::No = closing {
             ready!(Pin::new(&mut *stream).poll_shutdown(cx))?;
+            *closing = if drain.begun.is_cancelled() {
+                let grace_ended = drain.grace_ended.clone().cancelled_owned();
+                Closing::Waiting(Box::pin(async move {
+                    let _ = tokio::time::timeout(LINGER, grace_ended).await;
+                }))
+            } else {
+                Closing::Done
+            };
         }
-        let until = until.get_or_insert_with(|| {
-            let limit = limit.clone().cancelled_owned();
-            Box::pin(async move {
-                let _ = tokio::time::timeout(LINGER, limit).await;
-            })
-        });
-        let mut discarded = [0; 8192];
-        // Tokio's cooperative budget makes one of the two polls pend when a
-        // client sends without pause.
-        loop {
-            if until.as_mut().poll(cx).is_ready() {
-                return Poll::Ready(Ok(()));
-            }
-            let mut input = ReadBuf::new(&mut discarded);
-            let read = ready!(Pin::new(&mut *stream).poll_read(cx, &mut input));
-            if read.is_err() || input.filled().is_empty() {
-                return Poll::Ready(Ok(()));
-            }
+        if let Closing::Waiting(until) = closing {
+            ready!(poll_closed(stream, until.as_mut(), cx));
+            *closing = Closing::Done;
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// Discard what `stream` receives until its client has closed or `until`
+/// completes.
+fn poll_closed(
+    stream: &mut TcpStream,
+    mut until: Pin<&mut (dyn Future<Output = ()> + Send)>,
+    cx: &mut Context<'_>,
+) -> Poll<()> {
+    let mut discarded = [0; 8192];
+    // Tokio's cooperative budget makes one of the two polls pend when a client
+    // sends without pause.
+    loop {
+        if until.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(());
+        }
+        let mut input = ReadBuf::new(&mut discarded);
+        let read = ready!(Pin::new(&mut *stream).poll_read(cx, &mut input));
+        if read.is_err() || input.filled().is_empty() {
+            return Poll::Ready(());
         }
     }
 }

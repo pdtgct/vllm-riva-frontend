@@ -108,8 +108,9 @@ const DRAIN_MARGIN: Duration = Duration::from_secs(3);
 /// The engine of the running server.
 ///
 /// The handle keeps nothing of the server alive. Each stream holds a lease
-/// on the server until the stream is dropped, so the server shuts its engine
-/// client down once the last session has ended.
+/// on the server until the stream is dropped, and [`serve`] holds one until
+/// the Riva listener has drained, so the server shuts its engine client down
+/// once both have ended.
 struct ServerEngine(ServerHandle);
 
 fn shutting_down() -> SessionError {
@@ -259,20 +260,23 @@ async fn serve(
         // The server ended before it built its router.
         return Ok(());
     };
-    let served_model = {
-        let Some(lease) = handle.lease() else {
-            // The server shut down before the Riva surface started.
-            return Ok(());
-        };
-        if lease.engine_core_client().is_none() {
-            bail!(
-                "the Riva surface needs a server that drives engine core itself; this server \
-                 was given another Llm"
-            );
-        }
-        let names = lease.served_model_names();
-        names.first().cloned().context("the server serves no model name")?
+    let Some(lease) = handle.lease() else {
+        // The server shut down before the Riva surface started.
+        return Ok(());
     };
+    if lease.engine_core_client().is_none() {
+        bail!(
+            "the Riva surface needs a server that drives engine core itself; this server \
+             was given another Llm"
+        );
+    }
+    let names = lease.served_model_names();
+    let served_model = names.first().cloned().context("the server serves no model name")?;
+    let grace = config.shutdown_timeout.saturating_sub(DRAIN_MARGIN);
+    // The server aborts this task once no lease is left. A session returns its
+    // lease before its last reply has reached the client, so the listener's
+    // drain needs one of its own. Without a grace there is no drain to protect.
+    let _lease = (!grace.is_zero()).then_some(lease);
     // The server also shuts itself down, when its engine dies or one of its
     // listeners fails; the Riva surface drains on either signal.
     let stop = CancellationToken::new();
@@ -301,7 +305,6 @@ async fn serve(
     realtime.set(adapter.realtime);
     slot.set(Arc::clone(&frontend));
     info!("the Riva surface is ready");
-    let grace = config.shutdown_timeout.saturating_sub(DRAIN_MARGIN);
     let serving = grpc::serve(Arc::clone(&frontend), listener, stop, grace);
     tokio::pin!(serving);
     let served = tokio::select! {

@@ -5352,6 +5352,7 @@ dependencies = [
  "async-trait",
  "expect-test",
  "futures",
+ "libc",
  "llm-multimodal",
  "rmp-serde",
  "rmpv",
