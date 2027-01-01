@@ -442,7 +442,7 @@ def classify_core_exception(exc: BaseException) -> FrontendError:
         fields = (parameter,) if isinstance(parameter, str) else ()
         return FrontendError("invalid_config_field", message, fields=fields)
     if _is_core_error(exc, "vllm.exceptions", "RetryableRequestError"):
-        # Core did not run the request and marks it safe to repeat.
+        # Core marks the request safe to send again.
         return FrontendError("service_unavailable", str(exc))
     if _is_core_error(exc, "vllm.v1.engine.exceptions", "EngineDeadError"):
         return FrontendError("service_unavailable", "the engine is dead")

@@ -190,7 +190,7 @@ an exception raised from the call. For `Recognize` the two are projected separat
 | `ValueError` from the decoder reporting an exceeded duration or decode-size limit | `request_too_large` | `RESOURCE_EXHAUSTED` |
 | `ValueError` from the decoder for an invalid or unsupported file | `invalid_audio` | `INVALID_ARGUMENT` |
 | `ValueError` from the model's `get_generation_prompt` (unsupported field, language) | `invalid_config_field` | `INVALID_ARGUMENT` |
-| `RetryableRequestError` (core did not run the request and the client may send it again: the engine is paused or, in a core with vllm-project/vllm#75328, shutting down) | `service_unavailable` | `UNAVAILABLE` |
+| `RetryableRequestError` (core marks the request safe to send again: among its causes are a paused engine, a multimodal cache miss and, in a core with vllm-project/vllm#75328, an engine that is shutting down) | `service_unavailable` | `UNAVAILABLE` |
 | engine-dead errors | `service_unavailable` | `UNAVAILABLE` |
 | `ValueError` that matches none of the cases above | `invalid_config_field` | `INVALID_ARGUMENT` |
 | any other exception | `internal` | `INTERNAL` |
@@ -320,7 +320,7 @@ failure or a cleanup bound that expires; none emits a final.
 | Raised exceptions | Classified separately from returned `ErrorResponse` | One mapping by status | Core raises expected failures as exceptions, which have no HTTP status to map |
 | Per-operation bound expiry | `service_unavailable` | `idle_timeout` | The server did not answer in time; the client may retry |
 | `engine_paused` | `service_unavailable` | `busy` | The engine is paused, not full; retrying against it will fail until it resumes |
-| `engine_shutting_down`, `RetryableRequestError` | `service_unavailable` | `internal` | The request produced no result and core marks it safe to repeat, so the client can send it again to another replica; `UNAVAILABLE` and 503 say so, and many clients do not retry `INTERNAL` or 500 |
+| `engine_shutting_down`, `RetryableRequestError` | `service_unavailable` | `internal` | Core marks the request safe to send again, so the client can send it to another replica; `UNAVAILABLE` and 503 say so, and many clients do not retry `INTERNAL` or 500 |
 | `retirement_failed` | `service_unavailable`, as `engine_paused` | `busy`; `internal` | The factory admits no stream until the server restarts, which its retained fault requests; the client's right move is to retry elsewhere or later, as for a paused engine, and the cause is neither load nor a client error |
 | `output_capacity` | `buffer_overflow` naming the layer | `request_too_large` | The transcript limit is a session resource limit like the input limit; the client did not send a too-large request. `request_too_large` stays for sizes of what the client sent |
 | Core's errors through `Recognize` | Mapped by HTTP status, field named by `param` | New catalog codes for core's cases | The frontend cannot tell core's causes apart beyond status and `param` without parsing messages; an exact mapping can be added when core exposes typed errors |
