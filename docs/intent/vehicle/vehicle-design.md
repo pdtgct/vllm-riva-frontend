@@ -809,10 +809,10 @@ progress:
    stream's cleanup, and the wait for a cancelled call that does not end.
 
 Core stops its engine itself at the end of a shutdown, and `errored` is then true as well. After a
-`drain` call the watch has ended. At a zero drain budget core calls no `drain`, so the plugin does
-not read `errored` while core drains without it. Once `stop` has begun it reads it again, without
-recording a fault: `stop` has to settle the owners, and a file's call that still waits for the
-stopped engine ends only when it is cancelled.
+`drain` call the watch has ended. At a zero drain budget core calls no `drain`: it sets
+`state.draining` and stops the engine. The plugin then records no fault, but it ends the calls left
+waiting as after a death. It cannot leave them to `stop`, because the HTTP server waits for its
+requests to end before core calls `stop`.
 
 Core learns of the death when the engine's process exits. While a failed engine process is still
 shutting down, neither core nor the frontend can tell it from a busy one.

@@ -566,6 +566,42 @@ async def test_an_engine_that_core_stopped_is_not_a_fault(
 
 
 # @spec ING-EP-120, ING-EP-093
+@pytest.mark.parametrize("surface", ["route", "recognize", "stream"])
+async def test_a_call_on_an_engine_that_core_stopped_ends_before_stop(
+    surface, started, test_app, fake_transcription, fake_factory, clock, helpers
+) -> None:
+    """Zero drain budget: the HTTP server waits for its requests first.
+
+    Core calls ``stop`` only after that wait, so the call must end without it.
+    """
+    plugin, state = started
+    block = Block()
+    if surface == "stream":
+        fake_factory.script("open", block)
+        run = helpers.stream(plugin, plugin.clock, config_request())
+    else:
+        fake_transcription.script(block)
+        call = asyncio.ensure_future(
+            _file_call(test_app, plugin, surface, helpers)
+        )
+    await helpers.settle_until(clock, block.entered.is_set)
+    state.draining = True
+    plugin.engine_client.die()
+    for _ in range(4):
+        await clock.advance(1.0)
+    if surface == "stream":
+        await helpers.settle_until(clock, lambda: run.done)
+        run.assert_status(grpc.StatusCode.UNAVAILABLE, "service_unavailable")
+    else:
+        status, details = await asyncio.wait_for(call, 5.0)
+        assert status in (503, grpc.StatusCode.UNAVAILABLE)
+        assert "service_unavailable: the engine is dead" in details
+    await helpers.settle_until(clock, lambda: not plugin.registry.records)
+    assert plugin.file_gate.in_flight == 0
+    assert plugin.fault is None
+
+
+# @spec ING-EP-120, ING-EP-093
 async def test_stop_ends_what_an_engine_that_core_stopped_left_waiting(
     started, fake_transcription, clock, helpers
 ) -> None:
@@ -620,6 +656,60 @@ async def test_a_file_that_waits_for_its_place_is_refused_at_the_death(
     assert (await asyncio.wait_for(first, 5.0))[0] == 503
     assert plugin.file_gate.in_flight == 1, "held until the call has ended"
     block.release()
+    await clock.advance(1.0)
+    await helpers.settle_until(clock, lambda: not plugin.registry.records)
+    assert plugin.file_gate.in_flight == 0
+
+
+# @spec ING-EP-120, ING-FILE-053
+@pytest.mark.parametrize(
+    "frontend_options", [{"max_concurrent_files": 1}], indirect=True
+)
+async def test_a_place_freed_before_the_death_is_seen_starts_no_call(
+    started, test_app, fake_transcription, clock, helpers
+) -> None:
+    """The engine dies and the first call ends before the timer asks."""
+    plugin, _ = started
+    block = Block()
+    fake_transcription.script(block)
+    first = asyncio.ensure_future(
+        _file_call(test_app, plugin, "recognize", helpers)
+    )
+    await helpers.settle_until(clock, block.entered.is_set)
+    second = asyncio.ensure_future(
+        _file_call(test_app, plugin, "route", helpers)
+    )
+    await helpers.settle_until(clock, lambda: plugin.file_gate.waiting == 1)
+    plugin.engine_client.die()
+    block.release()
+    await asyncio.wait_for(first, 5.0)
+    status, details = await asyncio.wait_for(second, 5.0)
+    assert status == 503
+    assert "service_unavailable: the engine is dead" in details
+    assert len(fake_transcription.calls) == 1
+    assert plugin.file_gate.in_flight == 0
+
+
+# @spec ING-EP-120, ING-FILE-078
+async def test_an_answer_already_decided_does_not_wait_for_a_dead_engine(
+    started, test_app, fake_transcription, clock, helpers
+) -> None:
+    """The call times out, the engine dies, and the call resists its end."""
+    plugin, _ = started
+    block = Block(delay_cancel=True)
+    fake_transcription.script(block)
+    call = asyncio.ensure_future(_file_call(test_app, plugin, "route", helpers))
+    await helpers.settle_until(clock, block.entered.is_set)
+    await clock.advance(plugin.config.file_execution_timeout)
+    plugin.engine_client.die()
+    try:
+        for _ in range(3):
+            await clock.advance(1.0)
+        await clock.settle()
+        assert call.done() and call.result()[0] == 504
+        assert plugin.file_gate.in_flight == 1, "held until the call has ended"
+    finally:
+        block.release()
     await clock.advance(1.0)
     await helpers.settle_until(clock, lambda: not plugin.registry.records)
     assert plugin.file_gate.in_flight == 0

@@ -314,8 +314,9 @@ released. Once the engine is dead no abort can end the call, so the owner cancel
 outstanding pull instead, again every 250 ms until they have ended, and sends no further abort; a
 request whose call the dead engine left waiting is answered without waiting for its cleanup (vehicle
 leaf, Faults and escalation). A thread in which core still decodes the file of a cancelled call keeps
-that file's memory after the permit is released; once the engine is dead, admission stays closed and
-the gate has refused its queued waiters, so no other file takes the permit. The owner then cancels the disconnect
+that file's memory after the permit is released; once the engine is dead, admission stays closed,
+the gate refuses its queued waiters and a file that receives the permit is refused before its call
+starts, so no other file uses the permit. The owner then cancels the disconnect
 watcher and, for a returned event generator, closes it with `aclose`. Aborting an ID the engine does not know is harmless. The cleanup deadline starts when the
 cause is selected and covers the abort retries, the final abort, the generator's close and the
 children's settlement: `session_cleanup_timeout`, or, for a cause selected during a drain's

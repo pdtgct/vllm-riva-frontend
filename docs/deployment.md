@@ -117,9 +117,10 @@ the grace period can then still cut them short.
 - The serve mode that runs core's Rust frontend is unsupported: it starts a Rust frontend process
   instead of Python API-server processes, so no endpoint plugin loads and the frontend's startup
   checks never run.
-- When the engine process exits, the frontend answers new files and streams at once, and those
-  already waiting for the engine in about two seconds, with 503 (`UNAVAILABLE` on gRPC). `/ready`
-  answers 503 from then on. Core then shuts the server down, unless
+- When the engine process exits, the frontend answers new files and streams at once, files already
+  waiting for the engine in about two seconds, and such streams within a few seconds, with 503
+  (`UNAVAILABLE` on gRPC). `/ready` answers 503 from then on; gRPC health stays `SERVING` until the
+  server drains. Core then shuts the server down, unless
   `VLLM_KEEP_ALIVE_ON_ENGINE_DEATH` is set. A live stream or a long file that core fails for this
   reason makes the frontend request the shutdown in either case. A file's event stream that has
   started keeps its status 200 and ends with an error event, whose code is 503 or, when core writes

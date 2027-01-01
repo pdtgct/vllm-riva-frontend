@@ -1210,19 +1210,7 @@ class RivaFrontendPlugin:
 
     # @spec ING-EP-120
     def _engine_errored(self) -> bool:
-        """Whether core's engine died, rather than being stopped by core.
-
-        Core's ``errored`` is also true once core has stopped the engine. It
-        does that after ``drain``, which ends the watch, or without a ``drain``
-        call at a zero drain budget. That is no fault, so the answer stays no
-        until ``stop`` begins, which has to settle the calls left waiting.
-        """
-        if (
-            getattr(self.state, "draining", False)
-            and not self.draining
-            and not self.torn_down
-        ):
-            return False
+        """Whether core's engine is gone: it died, or core has stopped it."""
         return getattr(self.engine_client, "errored", False) is True
 
     # @spec ING-EP-120
@@ -1230,10 +1218,16 @@ class RivaFrontendPlugin:
         """Record the fault and close admission.
 
         Core's own watchdog ends the server, unless the operator has core keep
-        it alive, so this requests no shutdown. Once ``stop`` has begun, core
-        has stopped the engine itself and there is no fault to record.
+        it alive, so this requests no shutdown. There is no fault to record
+        when core has stopped the engine itself. It does that after ``drain``,
+        which ends the watch, or, at a zero drain budget, while it drains
+        without a ``drain`` call. The HTTP server then waits for its requests
+        before ``stop`` begins, so the calls left waiting must end here.
         """
-        if not self.torn_down:
+        stopped_by_core = self.torn_down or (
+            getattr(self.state, "draining", False) and not self.draining
+        )
+        if not stopped_by_core:
             if self.fault is None:
                 self.fault = engine_dead()
             logger.error("%s: the engine is dead; admission closes", PLUGIN_KEY)

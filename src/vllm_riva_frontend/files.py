@@ -953,7 +953,7 @@ class FileRequestOwner:
                 permit = await self._take_permit()
                 if permit is not None:
                     self._accounting.permit = permit
-                    if not self._boundary():
+                    if not self._boundary() and not self._engine_gone():
                         await self._execute(audio, request, raw_request)
             return await self._conclude()
         except BaseException:
@@ -1328,14 +1328,15 @@ class FileRequestOwner:
     ) -> bool:
         """Wait for ``target`` up to ``bound``; ``True`` if it finished.
 
-        Returns ``False`` at the bound and when the plugin cancels the
+        Returns ``False`` at the bound, when the dead engine leaves
+        ``target`` waiting (ING-EP-120) and when the plugin cancels the
         owner, which then answers at once (ING-FILE-082).
         """
         while True:
-            outcome = await self._wait(target, bound, watch=watch)
+            outcome = await self._wait(target, bound, watch=watch, engine=True)
             if outcome == _DONE:
                 return True
-            if outcome == _TIMEOUT:
+            if outcome in (_TIMEOUT, _ENGINE_GONE):
                 return False
             if outcome == _CANCELLED and self._plugin_cancelled:
                 return False
@@ -1363,6 +1364,13 @@ class FileRequestOwner:
                 ),
             )
         )
+
+    # @spec ING-EP-120, ING-FILE-053
+    def _engine_gone(self) -> bool:
+        """Refuse a file whose permit came from a call that the death ended."""
+        if not EngineExit(self._registry, self._clock).dead:
+            return False
+        return self._select(FileCause("failure", engine_dead()))
 
     async def _take_permit(self) -> Permit | None:
         gate = self._gate

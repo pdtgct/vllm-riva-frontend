@@ -505,6 +505,8 @@ async def test_a_call_that_ends_by_cancellation_at_the_death_is_no_shutdown(
     helpers.assert_row(
         outcome, "service_unavailable", "UNAVAILABLE", event, close
     )
+    if surface == "grpc":
+        assert "the engine is dead" in outcome.details
     block.release()
 
 
