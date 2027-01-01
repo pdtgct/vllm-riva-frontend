@@ -714,8 +714,9 @@ failure.
 1. Partial transcripts after an engine error: core's serving returns text for an `error` or `abort`
    ending of an ordinary request today, for every model (a file core serves as one input-driven
    stream raises on an `error` finish). A core change will make those failures; until it lands, a file
-   whose request ends that way can return a partial transcript as success. The frontend does not
-   inspect finish reasons.
+   whose request ends that way can return a partial transcript as success, or an empty one when the
+   engine refused the request because it was shutting down (vllm-project/vllm#75328 makes that
+   refusal an error). The frontend does not inspect finish reasons.
 2. Exact-locale transport on the route for clients that cannot name a locale in `vllm_xargs`: they
    rely on the model's language mapping, including `language_locales`.
 3. `endpointing_config` on `Recognize` stays refused on both paths. Trigger: a client that needs

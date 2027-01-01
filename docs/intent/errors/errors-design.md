@@ -190,7 +190,7 @@ an exception raised from the call. For `Recognize` the two are projected separat
 | `ValueError` from the decoder reporting an exceeded duration or decode-size limit | `request_too_large` | `RESOURCE_EXHAUSTED` |
 | `ValueError` from the decoder for an invalid or unsupported file | `invalid_audio` | `INVALID_ARGUMENT` |
 | `ValueError` from the model's `get_generation_prompt` (unsupported field, language) | `invalid_config_field` | `INVALID_ARGUMENT` |
-| `RetryableRequestError` (core refused the request, for example while it shuts down) | `service_unavailable` | `UNAVAILABLE` |
+| `RetryableRequestError` (core did not run the request and the client may send it again: the engine is paused or, in a core with vllm-project/vllm#75328, shutting down) | `service_unavailable` | `UNAVAILABLE` |
 | engine-dead errors | `service_unavailable` | `UNAVAILABLE` |
 | `ValueError` that matches none of the cases above | `invalid_config_field` | `INVALID_ARGUMENT` |
 | any other exception | `internal` | `INTERNAL` |
@@ -198,7 +198,10 @@ an exception raised from the call. For `Recognize` the two are projected separat
 The frontend sees only the exception type and message. It identifies core's size-limit and
 decoder cases by core's own published types and message texts, each pinned by a frontend test that
 runs against core's code. The model refuses no file for its length (files leaf, Model length), so
-no row projects a length refusal. An
+no row projects a length refusal. A core without
+vllm-project/vllm#75328 raises nothing when its engine refuses a request at shutdown: it ends the
+request with finish reason `abort` and no text, and its service returns that as a success, so
+`Recognize` and the file route answer an empty transcript (files leaf, Deferred 1). An
 unmatched `ValueError` is `invalid_config_field` (core's own `ValueError` handler returns 400), not
 `internal`. A returned `ErrorResponse` is projected by its HTTP status
 as in the file-route section. On the route, the owner re-raises them from the route handler, so
@@ -292,6 +295,10 @@ status: 400 or 422 to `INVALID_ARGUMENT` with code `invalid_config_field` naming
 501 to `UNIMPLEMENTED` with `unsupported_capability`, 503 to `UNAVAILABLE` with
 `service_unavailable`, other 5xx to `INTERNAL` with `internal`. A raised exception is classified by the table above.
 
+A route request with `stream=true` has sent its 200 and headers before core's engine sees it, so a
+refusal by the engine ends its event stream and cannot answer 503. Core's own admission check runs
+before the headers; vllm-project/vllm#78534 proposes that it also refuses at shutdown.
+
 ## Cleanup and primary cause
 
 An unexpected failure with no more specific primary catalog error projects `internal`. A cleanup
@@ -313,7 +320,7 @@ failure or a cleanup bound that expires; none emits a final.
 | Raised exceptions | Classified separately from returned `ErrorResponse` | One mapping by status | Core raises expected failures as exceptions, which have no HTTP status to map |
 | Per-operation bound expiry | `service_unavailable` | `idle_timeout` | The server did not answer in time; the client may retry |
 | `engine_paused` | `service_unavailable` | `busy` | The engine is paused, not full; retrying against it will fail until it resumes |
-| `engine_shutting_down`, `RetryableRequestError` | `service_unavailable` | `internal` | No work has started on the refused request, so the client can send it again to another replica; `UNAVAILABLE` and 503 say so, and many clients do not retry `INTERNAL` or 500 |
+| `engine_shutting_down`, `RetryableRequestError` | `service_unavailable` | `internal` | The request produced no result and core marks it safe to repeat, so the client can send it again to another replica; `UNAVAILABLE` and 503 say so, and many clients do not retry `INTERNAL` or 500 |
 | `retirement_failed` | `service_unavailable`, as `engine_paused` | `busy`; `internal` | The factory admits no stream until the server restarts, which its retained fault requests; the client's right move is to retry elsewhere or later, as for a paused engine, and the cause is neither load nor a client error |
 | `output_capacity` | `buffer_overflow` naming the layer | `request_too_large` | The transcript limit is a session resource limit like the input limit; the client did not send a too-large request. `request_too_large` stays for sizes of what the client sent |
 | Core's errors through `Recognize` | Mapped by HTTP status, field named by `param` | New catalog codes for core's cases | The frontend cannot tell core's causes apart beyond status and `param` without parsing messages; an exact mapping can be added when core exposes typed errors |
