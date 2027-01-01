@@ -428,8 +428,10 @@ class _ReflectionServicer(reflection.aio.ReflectionServicer):  # type: ignore[mi
 class _RpcEnds(grpc.aio.ServerInterceptor):  # type: ignore[misc]
     """Tells the owner registry when each RPC of the Riva service ends.
 
-    gRPC calls an RPC's done callbacks once it has sent the RPC's status or
-    the RPC was cancelled, which is later than the handler's return.
+    gRPC calls an RPC's done callbacks once it has sent the RPC's status,
+    which is later than the handler's return, or once nothing more will be
+    sent: the RPC was cancelled, or its handler abandoned a send its client
+    did not take in time.
     """
 
     def __init__(self, plugin: Any) -> None:
@@ -449,8 +451,8 @@ class _RpcEnds(grpc.aio.ServerInterceptor):  # type: ignore[misc]
         async def counted(request: Any, context: Any) -> Any:
             registry = self.plugin.registry
             if registry is not None:
-                registry.rpc_began()
-                context.add_done_callback(lambda _: registry.rpc_ended())
+                registry.rpc_began(context)
+                context.add_done_callback(lambda _: registry.rpc_ended(context))
             return await serve(request, context)
 
         return handler._replace(**{kind: counted})

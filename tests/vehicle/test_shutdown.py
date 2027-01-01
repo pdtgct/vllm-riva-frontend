@@ -468,7 +468,7 @@ async def test_the_listener_stops_only_once_owner_replies_are_sent(
         await helpers.until(lambda: not plugin.registry.records)
         await clock.settle()
         await asyncio.sleep(0.05)
-        assert not events, "the replies are still being sent: no stop yet"
+        assert "listener.stop" not in labels(events), "replies still unsent"
         assert not watch.done(), "the Watch stays until the stop"
         flowing.set()
         outcomes = await asyncio.wait_for(
@@ -522,6 +522,186 @@ async def test_drain_cancelled_during_the_listener_stop_still_settles(
     assert "collector.end" in labels(events)
     helpers.factory_settlement(fake_factory)
     assert not plugin.registry.records
+
+
+# @spec ING-EP-074, ING-EP-076, ING-EP-093
+async def test_a_drain_cancelled_as_the_grace_expires_still_settles(
+    started, fake_factory, clock, helpers, monkeypatch
+) -> None:
+    """The plugin never cancels gRPC's stop, whose grace may have expired.
+
+    gRPC's stop then awaits, unshielded, the future that every stop shares;
+    the fake below is that part of it. Its cancellation would cancel the
+    future and fail the settlement's stop.
+    """
+    plugin, state = started
+    real_stop = plugin.server.stop
+    shut_down = asyncio.get_running_loop().create_future()
+    graces: list[float | None] = []
+
+    async def stop(grace: float | None) -> None:
+        graces.append(grace)
+        if grace is None:
+            await real_stop(None)
+            if not shut_down.cancelled():
+                shut_down.set_result(None)
+        await shut_down
+
+    monkeypatch.setattr(plugin.server, "stop", stop)
+    task = helpers.begin_drain(plugin, state, 60)
+    await helpers.until(lambda: bool(graces))
+    for _ in range(3):
+        task.cancel()
+        await asyncio.sleep(0)
+    with pytest.raises(asyncio.CancelledError):
+        await helpers.drive(clock, task)
+    assert not shut_down.cancelled(), "gRPC's stop was cancelled"
+    assert len(graces) == 2 and graces[1] is None, graces
+    assert plugin.fault_collector.done()
+    assert plugin.registry.sends_closed
+    helpers.factory_settlement(fake_factory)
+
+
+# @spec ING-EP-074, ING-EP-076, ING-EP-093
+async def test_a_failing_graceful_stop_is_followed_by_the_settlements_stop(
+    started, fake_factory, clock, helpers, monkeypatch
+) -> None:
+    plugin, state = started
+    real_stop = plugin.server.stop
+    graces: list[float | None] = []
+
+    async def stop(grace: float | None) -> None:
+        graces.append(grace)
+        if grace is not None:
+            raise RuntimeError("listener stop failed")
+        await real_stop(grace)
+
+    monkeypatch.setattr(plugin.server, "stop", stop)
+    task = helpers.begin_drain(plugin, state, 60)
+    with pytest.raises(RuntimeError, match="listener stop failed"):
+        await helpers.drive(clock, task)
+    assert len(graces) == 2 and graces[1] is None, graces
+    helpers.factory_settlement(fake_factory)
+
+
+# @spec ING-EP-074, ING-EP-093
+@pytest.mark.parametrize("remaining", ["owner", "answer"])
+async def test_d_before_the_last_answer_goes_straight_to_the_settlement(
+    started, fake_factory, clock, helpers, monkeypatch, remaining
+) -> None:
+    """No further graceful step begins once ``D`` has passed."""
+    plugin, state = started
+    events: list[Any] = []
+    real_request_stop = plugin._collector.request_stop
+
+    def request_stop() -> None:
+        events.append(("collector.request_stop",))
+        real_request_stop()
+
+    monkeypatch.setattr(plugin._collector, "request_stop", request_stop)
+    spy_listener_stop(plugin, monkeypatch, events, clock)
+    spy_factory(fake_factory, monkeypatch, events, clock)
+    release_owner = asyncio.Event()
+    if remaining == "owner":
+        helpers.register_dummy(plugin, stubborn=release_owner)
+    else:
+        plugin.registry.rpc_began(object())
+    deadline = clock.monotonic() + 54
+    task = helpers.begin_drain(plugin, state, 60)
+    await clock.advance(53)
+    assert set(labels(events)) <= {"factory.drain"}, "nothing ends before D"
+    await clock.advance(1)
+    await helpers.until(lambda: "listener.stop" in labels(events))
+    release_owner.set()
+    await helpers.drive(clock, task)
+    assert [e for e in events if e[0] == "listener.stop"] == [
+        ("listener.stop", None, deadline)
+    ], "only the settlement's stop"
+    # Before the stop there are only the fault collector's own calls.
+    stop_at = first(events, "listener.stop")
+    assert set(labels(events[:stop_at])) <= {"factory.drain"}, events
+    after = events[stop_at + 1 :]
+    assert labels(after) == [
+        "collector.request_stop",
+        "factory.drain",
+        "factory.teardown_all",
+        "factory.drain",
+    ], "the settlement alone"
+    assert after[1][1] == math.inf
+
+
+# @spec ING-EP-074
+async def test_calls_that_arrive_after_the_owners_do_not_hold_the_stop(
+    started, clock, helpers, monkeypatch
+) -> None:
+    """Overlapping refused calls would otherwise hold the stop to ``D``."""
+    plugin, state = started
+    events: list[Any] = []
+    spy_listener_stop(plugin, monkeypatch, events, clock)
+    answering, late = object(), object()
+    plugin.registry.rpc_began(answering)
+    task = helpers.begin_drain(plugin, state, 60)
+    await clock.settle()
+    plugin.registry.rpc_began(late)
+    await clock.settle()
+    assert events == [], "an answer is still being sent"
+    plugin.registry.rpc_ended(answering)
+    await helpers.drive(clock, task)
+    assert late in plugin.registry.open_rpcs
+    [(_, grace, _)] = events
+    assert grace == pytest.approx(54), "stopped at once, not at D"
+
+
+# @spec ING-EP-074
+@pytest.mark.parametrize("method", ["Recognize", "StreamingRecognize"])
+@pytest.mark.parametrize(
+    "ending",
+    ["returns", "aborts", "raises", "abandons", "cancelled", "deadline"],
+)
+async def test_the_registry_holds_an_rpc_until_it_ends(
+    initialized, helpers, monkeypatch, method, ending
+) -> None:
+    from riva.client.proto import riva_asr_pb2 as rasr
+    from riva.client.proto import riva_asr_pb2_grpc
+    from support.grpc_harness import aio_channel
+
+    from vllm_riva_frontend.grpc import RivaServicer
+
+    plugin, state = initialized
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def serve(self, request, context):
+        entered.set()
+        await release.wait()
+        if ending == "aborts":
+            await context.abort(grpc.StatusCode.UNAVAILABLE, "refused")
+        if ending == "raises":
+            raise RuntimeError("handler failed")
+        if ending == "abandons":
+            raise asyncio.CancelledError
+        if method == "Recognize":
+            return rasr.RecognizeResponse()
+        await context.write(rasr.StreamingRecognizeResponse())
+        return None
+
+    monkeypatch.setattr(RivaServicer, method, serve)
+    await plugin.start(state)
+    async with aio_channel(plugin.config.grpc_bind) as channel:
+        stub = riva_asr_pb2_grpc.RivaSpeechRecognitionStub(channel)
+        timeout = 0.5 if ending == "deadline" else None
+        if method == "Recognize":
+            call = stub.Recognize(rasr.RecognizeRequest(), timeout=timeout)
+        else:
+            call = stub.StreamingRecognize(timeout=timeout)
+            await call.write(rasr.StreamingRecognizeRequest())
+        await asyncio.wait_for(entered.wait(), 2.0)
+        assert len(plugin.registry.open_rpcs) == 1
+        if ending == "cancelled":
+            call.cancel()
+        elif ending != "deadline":
+            release.set()
+        await helpers.until(lambda: not plugin.registry.open_rpcs)
+        call.cancel()
 
 
 # @spec ING-EP-074

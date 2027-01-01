@@ -216,7 +216,7 @@ class OwnerRegistry:
         self._records: dict[int, OwnerRecord] = {}
         self._waiters: set[asyncio.Future[None]] = set()
         self._unowned: set[asyncio.Future[Any]] = set()
-        self._open_rpcs = 0
+        self._open_rpcs: set[Any] = set()
         self._sends_closed = False
         self.torn_down = False
         self.drain_deadline: float | None = None
@@ -246,15 +246,20 @@ class OwnerRegistry:
             self._notify()
 
     # @spec ING-EP-074
-    def rpc_began(self) -> None:
-        """Count an RPC of the Riva service, until ``rpc_ended``."""
-        self._open_rpcs += 1
+    def rpc_began(self, rpc: Any) -> None:
+        """Hold ``rpc``, an RPC of the Riva service, until ``rpc_ended``."""
+        self._open_rpcs.add(rpc)
 
     # @spec ING-EP-074
-    def rpc_ended(self) -> None:
-        """An RPC of the Riva service has ended: gRPC has sent its status."""
-        self._open_rpcs -= 1
+    def rpc_ended(self, rpc: Any) -> None:
+        """``rpc`` has ended: gRPC has nothing more to send for it."""
+        self._open_rpcs.discard(rpc)
         self._notify()
+
+    @property
+    def open_rpcs(self) -> frozenset[Any]:
+        """The RPCs of the Riva service that have not ended."""
+        return frozenset(self._open_rpcs)
 
     def attach_continuation(
         self, record: OwnerRecord, task: asyncio.Task[Any]
@@ -420,15 +425,6 @@ class OwnerRegistry:
             ):
                 return False
         return True
-
-    # @spec ING-EP-074
-    def answered(self) -> bool:
-        """Whether no owner remains and every Riva RPC has sent its status.
-
-        An owner leaves the registry as its handler returns, before gRPC has
-        sent the handler's answer.
-        """
-        return self._open_rpcs == 0 and self.settled()
 
     def changed(self) -> asyncio.Future[None]:
         """Return a future resolved at the registry's next change."""
@@ -744,6 +740,7 @@ class RivaFrontendPlugin:
         self._serving = False
         self._listener_closing = False
         self._listener_stopped = False
+        self._listener_stop: asyncio.Future[None] | None = None
         self._shutdown_requested = False
         # Serializes every factory.drain call of the plugin (ING-EP-067).
         self._factory_lock = asyncio.Lock()
@@ -1538,7 +1535,8 @@ class RivaFrontendPlugin:
             await self._wait_for_triggers(registry, deadline)
         # The settle-point steps are complete: stream owners finalize and
         # send their answers, then the listener stops (ING-EP-074).
-        await self._stop_listener_for_owners(deadline)
+        if not await self._stop_listener_for_owners(deadline):
+            return
         # Every wait is bounded by ``D``: on expiry the settlement begins
         # and awaits what is still running (ING-EP-066, ING-EP-093).
         if not await self._end_collector(deadline):
@@ -1667,32 +1665,48 @@ class RivaFrontendPlugin:
         return work.exception()
 
     # @spec ING-EP-074, ING-EP-109
-    async def _stop_listener_for_owners(self, deadline: float) -> None:
+    async def _stop_listener_for_owners(self, deadline: float) -> bool:
         """Stop the listener once every owner's answer is sent.
 
-        If ``D`` comes first the listener keeps serving here: the settlement
-        that follows aborts the owners and then stops it without grace.
+        Returns whether it stopped the listener. If ``D`` comes first the
+        listener keeps serving here: the settlement that must follow at once
+        aborts the owners and then stops it without grace.
 
-        The stop begins only after the last owner's RPC has ended. gRPC's
+        An owner leaves the registry as its handler returns, before gRPC has
+        sent the handler's answer, so the stop begins only after the last
+        owner's RPC has ended too. gRPC's
         graceful stop closes a connection as soon as its last RPC has ended
         and the client has acknowledged a ping. With no RPC open, that ping
         follows every answer on the connection, so the client has received
         them. A stop begun while an answer is still being sent can get its
         acknowledgement first, and then loses the rest of the answer.
 
+        Only the RPCs open when no owner remained are waited for. A later
+        one is never an owner's, and waiting for it would let clients that
+        keep calling a draining server hold the stop.
+
         The RPCs that own nothing (a health ``Watch``, a reflection stream)
         are ended first, so they do not hold the stop. gRPC reads a
         single-message request before invoking its handler, so a call whose
         request has not arrived is not seen here; it may hold the stop to
-        ``D``, never past it.
+        ``D``, never past it. So may a call whose handler abandoned a
+        send its client did not take in time: it ends without a status.
         """
         registry = self.registry
-        if registry is not None and not await self._wait_until(
-            registry.answered, deadline
-        ):
-            return
+        if registry is not None:
+            if not await self._wait_until(registry.settled, deadline):
+                return False
+            answering = registry.open_rpcs
+            if not await self._wait_until(
+                lambda: answering.isdisjoint(registry.open_rpcs), deadline
+            ):
+                return False
+        grace = deadline - self.clock.monotonic()
+        if grace <= 0:
+            return False
         self._end_non_owner_calls()
-        await self._stop_listener(max(0.0, deadline - self.clock.monotonic()))
+        await self._stop_listener(grace)
+        return True
 
     def _end_non_owner_calls(self) -> None:
         """End the listener's RPCs that own nothing (ING-EP-074)."""
@@ -1700,11 +1714,26 @@ class RivaFrontendPlugin:
             self.non_owner_calls.end()
 
     async def _stop_listener(self, grace: float | None) -> None:
-        """Stop the gRPC server once; its exit is then not a fault."""
+        """Stop the gRPC server once; its exit is then not a fault.
+
+        gRPC's stop must not be cancelled: once its grace has expired it
+        awaits the future every other stop awaits, and its cancellation
+        would cancel that future. So it runs in a task of its own. A caller
+        cancelled meanwhile leaves it running, and the settlement's stop
+        without grace ends it and takes its outcome.
+        """
         if self.server is None or self._listener_stopped:
             return
         self._listener_closing = True
-        await self.server.stop(grace)
+        earlier = self._listener_stop
+        self._listener_stop = asyncio.ensure_future(self.server.stop(grace))
+        try:
+            await asyncio.shield(self._listener_stop)
+        finally:
+            if earlier is not None:
+                await asyncio.wait({earlier})
+                if not earlier.cancelled():
+                    earlier.exception()
         self._listener_stopped = True
 
     async def _end_collector(self, deadline: float = math.inf) -> bool:
