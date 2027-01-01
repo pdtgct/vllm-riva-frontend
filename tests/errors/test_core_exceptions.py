@@ -190,6 +190,82 @@ def test_retryable_request_error_is_service_unavailable() -> None:
     assert error.detail == message
 
 
+# @spec ING-ERR-040, ING-FILE-066
+async def test_the_shutdown_refusal_is_cores_own() -> None:
+    """The refusal is matched as core's own engine and client raise it.
+
+    The engine rejects a call, its client raises the answer, and ``generate``
+    raises that as the cause of its own error.
+    """
+    import queue
+    from concurrent.futures import Future
+    from types import SimpleNamespace
+
+    from vllm.v1.engine import core, core_client
+    from vllm.v1.engine.async_llm import AsyncLLM
+
+    from vllm_riva_frontend.errors import shutdown_refusal
+
+    outputs: queue.Queue = queue.Queue()
+    engine = SimpleNamespace(
+        shutdown_state=core.EngineShutdownState.SHUTTING_DOWN,
+        output_queue=outputs,
+    )
+    core.EngineCoreProc._reject_utility_in_shutdown(engine, 0, 7, "a_call")
+    _, sent = outputs.get_nowait()
+    reply: Future = Future()
+    core_client._process_utility_output(sent.utility_output, {7: reply})
+
+    async def add_request(*args, **kwargs):
+        raise reply.exception()
+
+    client = SimpleNamespace(add_request=add_request, log_requests=False)
+    with pytest.raises(Exception) as raised:
+        async for _ in AsyncLLM.generate(client, None, None, "a-request"):
+            pass
+    error = shutdown_refusal(raised.value)
+    assert error is not None and error.code == "service_unavailable"
+
+
+class _Unprintable(Exception):
+    def __str__(self) -> str:
+        raise ValueError("this exception has no text")
+
+
+# @spec ING-ERR-040
+@pytest.mark.parametrize(
+    "cause",
+    [
+        None,
+        _Unprintable("Server shutting down"),
+        RuntimeError("Server shutting down"),
+        Exception("Server shutting down", "and more"),
+        Exception("Server shutting down."),
+        Exception(7),
+    ],
+    ids=["none", "unprintable", "type", "arguments", "text", "no-text"],
+)
+def test_only_cores_shutdown_answer_is_a_refusal(cause) -> None:
+    from vllm.v1.engine.exceptions import EngineGenerateError
+
+    from vllm_riva_frontend.errors import shutdown_refusal
+
+    error = EngineGenerateError()
+    error.__cause__ = cause
+    assert shutdown_refusal(error) is None
+
+
+# @spec ING-ERR-040
+@pytest.mark.parametrize(
+    "error", [Exception("Server shutting down"), ValueError("bad")]
+)
+def test_another_error_is_no_refusal_whatever_caused_it(error) -> None:
+    from vllm_riva_frontend.errors import shutdown_refusal
+
+    error.__cause__ = Exception("Server shutting down")
+    assert shutdown_refusal(error) is None
+
+
 # @spec ING-ERR-040
 @pytest.mark.parametrize(
     "exc", [RuntimeError("boom"), KeyError("x"), TypeError("y")]

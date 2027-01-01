@@ -58,6 +58,7 @@ from vllm_riva_frontend.errors import (
     project_error_response,
     project_seam_error,
     seam_error,
+    shutdown_refusal,
 )
 from vllm_riva_frontend.errors import catalog as default_catalog
 from vllm_riva_frontend.long_files import DecoderStalled, LongFile
@@ -680,7 +681,8 @@ class FileCause:
         status: The HTTP status of the route's own error when it is not the
             catalog's (504 for the execution deadline).
         exception: Core's raised exception (``failure``), which the route
-            re-raises for core's handlers and ``Recognize`` classifies.
+            re-raises for core's handlers and ``Recognize`` classifies
+            (``_core_failure``).
         deadline: The absolute deadline of a ``deadline`` cause.
     """
 
@@ -689,6 +691,19 @@ class FileCause:
     status: int | None = None
     exception: BaseException | None = None
     deadline: float | None = None
+
+
+# @spec ING-FILE-066
+def _core_failure(exception: BaseException) -> FileCause:
+    """The cause for an exception that core's service raises for a call.
+
+    Core's own handlers would answer its refusal during a shutdown with 500,
+    so the frontend decides that answer. Core raises the refusal before it
+    returns a response or an event generator.
+    """
+    if (error := shutdown_refusal(exception)) is not None:
+        return FileCause("failure", error)
+    return FileCause("failure", exception=exception)
 
 
 _DONE = "done"
@@ -777,7 +792,7 @@ class FileRequestOwner:
     client left) and core's result for ``Recognize`` (``send`` is
     ``None``), whose caller projects ``cause``. On the route a raised core
     exception that decides the response is re-raised for core's exception
-    handlers.
+    handlers, except core's refusal at shutdown (``_core_failure``).
 
     With ``session`` the owner calls the factory's ``transcribe_file``
     instead (``SessionFileCall``): the call has no engine request ID, its
@@ -1413,7 +1428,7 @@ class FileRequestOwner:
                         FileCause("failure", self._session_error(error))
                     )
                 else:
-                    self._select(FileCause("failure", exception=error))
+                    self._select(_core_failure(error))
         elif outcome == _TIMEOUT:
             if rpc is not None and rpc < execution:
                 self._select(self._rpc_timeout(rpc))

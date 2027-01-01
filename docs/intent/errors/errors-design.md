@@ -191,6 +191,7 @@ an exception raised from the call. For `Recognize` the two are projected separat
 | `ValueError` from the decoder for an invalid or unsupported file | `invalid_audio` | `INVALID_ARGUMENT` |
 | `ValueError` from the model's `get_generation_prompt` (unsupported field, language) | `invalid_config_field` | `INVALID_ARGUMENT` |
 | `RetryableRequestError` (core marks the request safe to send again: among its causes are a paused engine, a multimodal cache miss and, in a core with vllm-project/vllm#75328, an engine that is shutting down) | `service_unavailable` | `UNAVAILABLE` |
+| `EngineGenerateError` caused by the engine's answer `Server shutting down` | `service_unavailable` | `UNAVAILABLE` |
 | engine-dead errors | `service_unavailable` | `UNAVAILABLE` |
 | `ValueError` that matches none of the cases above | `invalid_config_field` | `INVALID_ARGUMENT` |
 | any other exception | `internal` | `INTERNAL` |
@@ -199,13 +200,17 @@ The frontend sees only the exception type and message. It identifies core's size
 decoder cases by core's own published types and message texts, each pinned by a frontend test that
 runs against core's code. The model refuses no file for its length (files leaf, Model length), so
 no row projects a length refusal. A core without
-vllm-project/vllm#75328 raises nothing when its engine refuses a request at shutdown: it ends the
+vllm-project/vllm#75328 refuses a file at shutdown in one of two ways. For a model that takes a file
+as a stream of inputs, core opens that stream with a call to its engine, the engine rejects the
+call, and core raises the exception of the table. For any other model it raises nothing: it ends the
 request with finish reason `abort` and no text, and its service returns that as a success, so
 `Recognize` and the file route answer an empty transcript (files leaf, Deferred 1). An
 unmatched `ValueError` is `invalid_config_field` (core's own `ValueError` handler returns 400), not
 `internal`. A returned `ErrorResponse` is projected by its HTTP status
-as in the file-route section. On the route, the owner re-raises them from the route handler, so
-they go to core's own application exception handlers and keep core's shape.
+as in the file-route section. On the route, the owner re-raises core's exceptions from the route
+handler, so they go to core's own application exception handlers and keep core's shape. The refusal
+at shutdown is the exception to this: core's handler would answer 500, so the route answers its own
+503 `service_unavailable`.
 
 ## Code meanings
 
@@ -296,7 +301,9 @@ status: 400 or 422 to `INVALID_ARGUMENT` with code `invalid_config_field` naming
 `service_unavailable`, other 5xx to `INTERNAL` with `internal`. A raised exception is classified by the table above.
 
 A route request with `stream=true` has sent its 200 and headers before core's engine sees it, so a
-refusal by the engine ends its event stream and cannot answer 503. Core's own admission check runs
+refusal by the engine ends its event stream and cannot answer 503. A model that takes a file as a
+stream of inputs differs: core opens that stream before the headers, so its refusal at shutdown
+answers 503 here too. Core's own admission check runs
 before the headers; vllm-project/vllm#78534 proposes that it also refuses at shutdown.
 
 ## Cleanup and primary cause
@@ -321,6 +328,7 @@ failure or a cleanup bound that expires; none emits a final.
 | Per-operation bound expiry | `service_unavailable` | `idle_timeout` | The server did not answer in time; the client may retry |
 | `engine_paused` | `service_unavailable` | `busy` | The engine is paused, not full; retrying against it will fail until it resumes |
 | `engine_shutting_down`, `RetryableRequestError` | `service_unavailable` | `internal` | Core marks the request safe to send again, so the client can send it to another replica; `UNAVAILABLE` and 503 say so, and many clients do not retry `INTERNAL` or 500 |
+| Core's refusal of a file at shutdown | `service_unavailable` on both file entries, matched by the exception's type, its cause's type and that cause's only argument | Leave it to core's handler (500) and to `internal`; match any `EngineGenerateError` | The file has not started, so the client can send it to another replica. Core's release build gives this refusal no type of its own; a test runs core's own rejection to pin what is matched. A later core raises `RetryableRequestError`, which is already mapped |
 | `retirement_failed` | `service_unavailable`, as `engine_paused` | `busy`; `internal` | The factory admits no stream until the server restarts, which its retained fault requests; the client's right move is to retry elsewhere or later, as for a paused engine, and the cause is neither load nor a client error |
 | `output_capacity` | `buffer_overflow` naming the layer | `request_too_large` | The transcript limit is a session resource limit like the input limit; the client did not send a too-large request. `request_too_large` stays for sizes of what the client sent |
 | Core's errors through `Recognize` | Mapped by HTTP status, field named by `param` | New catalog codes for core's cases | The frontend cannot tell core's causes apart beyond status and `param` without parsing messages; an exact mapping can be added when core exposes typed errors |

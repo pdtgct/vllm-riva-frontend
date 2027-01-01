@@ -431,6 +431,34 @@ def _is_core_error(exc: BaseException, module: str, name: str) -> bool:
     return isinstance(exc, cls)
 
 
+# What core's engine answers each call with while it shuts down.
+_SHUTDOWN_MESSAGE = "Server shutting down"
+
+
+# @spec ING-ERR-040, ING-FILE-066
+def shutdown_refusal(exc: BaseException) -> FrontendError | None:
+    """The error of a file that core refused because it is shutting down.
+
+    For a model that takes a file as a stream of inputs, core opens that
+    stream with a call to its engine. An engine that is shutting down answers
+    every call with an error, which core's client raises as a plain
+    ``Exception`` with one argument, that message, and ``generate`` as an
+    ``EngineGenerateError`` caused by it. The file has not started, so the
+    client can send it again.
+    """
+    if not _is_core_error(
+        exc, "vllm.v1.engine.exceptions", "EngineGenerateError"
+    ):
+        return None
+    cause = exc.__cause__
+    if type(cause) is not Exception or len(cause.args) != 1:
+        return None
+    message = cause.args[0]
+    if type(message) is not str or message != _SHUTDOWN_MESSAGE:
+        return None
+    return FrontendError("service_unavailable", "the server is shutting down")
+
+
 # @spec ING-ERR-052, ING-ERR-053, ING-ERR-039, ING-ERR-040, ING-FILE-081
 def classify_core_exception(exc: BaseException) -> FrontendError:
     """Map an exception raised by core's transcription service to a code."""

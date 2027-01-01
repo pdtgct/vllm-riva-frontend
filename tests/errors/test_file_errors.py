@@ -31,6 +31,15 @@ async def _recognize(plugin, request):
     return outcome
 
 
+def _generate_error(cause: BaseException) -> Exception:
+    """What core's ``generate`` raises for a failed call to its engine."""
+    from vllm.v1.engine.exceptions import EngineGenerateError
+
+    error = EngineGenerateError()
+    error.__cause__ = cause
+    return error
+
+
 # ------------------------------------------------------------- Recognize
 
 
@@ -42,6 +51,7 @@ async def _recognize(plugin, request):
         ("value", "INVALID_ARGUMENT", "invalid_config_field"),
         ("dead", "UNAVAILABLE", "service_unavailable"),
         ("retryable", "UNAVAILABLE", "service_unavailable"),
+        ("shutdown", "UNAVAILABLE", "service_unavailable"),
         ("other", "INTERNAL", "internal"),
     ],
 )
@@ -51,6 +61,7 @@ async def test_recognize_projects_cores_raised_exceptions(
     from vllm.exceptions import RetryableRequestError, VLLMValidationError
     from vllm.v1.engine.exceptions import EngineDeadError
 
+    shutdown = _generate_error(Exception("Server shutting down"))
     exc = {
         "size": VLLMValidationError(
             "Maximum file size exceeded", parameter="audio_filesize_mb"
@@ -58,6 +69,7 @@ async def test_recognize_projects_cores_raised_exceptions(
         "value": ValueError("something core did not like"),
         "dead": EngineDeadError(),
         "retryable": RetryableRequestError("Server is shutting down."),
+        "shutdown": shutdown,
         "other": RuntimeError("boom"),
     }[raised]
     fake_transcription.script(Raise(exc))
@@ -228,6 +240,28 @@ async def test_route_passes_cores_raised_validation_error_through(
     # core's own handler shaped it: no frontend catalog prefix
     assert not error["message"].startswith("invalid_config_field: ")
     assert "bad value" in error["message"]
+
+
+# @spec ING-FILE-066
+@pytest.mark.parametrize("stream", ["false", "true"])
+async def test_route_answers_cores_shutdown_refusal_with_503(
+    stream, started, test_app, fake_transcription
+) -> None:
+    """Core's own handler would answer it with 500."""
+    fake_transcription.script(
+        Raise(_generate_error(Exception("Server shutting down")))
+    )
+    form = _form()
+    form["data"]["stream"] = stream
+    async with _client(test_app) as client:
+        response = await client.post(ROUTE, **form)
+    assert response.status_code == 503
+    assert response.json()["error"] == {
+        "message": "service_unavailable: the server is shutting down",
+        "type": "ServiceUnavailableError",
+        "param": None,
+        "code": 503,
+    }
 
 
 # @spec ING-ERR-055, ING-ERR-046
