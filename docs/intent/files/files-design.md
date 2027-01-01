@@ -387,6 +387,10 @@ keeps the record, permit, file-owner slot and load count until the frontend's ch
 core-call child have settled. A returned `ErrorResponse` stays a response the frontend delivers
 under `response_send_timeout`.
 
+One exception of core's is not re-raised: its refusal of a file because its engine is shutting down.
+Core's handler would answer 500, and the file has not started, so the route answers its own 503
+`service_unavailable`, which a client can retry (errors leaf, Decisions).
+
 ## `Recognize`
 
 `Recognize` is wire-unary. After request validation it:

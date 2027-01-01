@@ -253,7 +253,17 @@ def test_only_cores_shutdown_answer_is_a_refusal(cause) -> None:
     error = EngineGenerateError()
     error.__cause__ = cause
     assert shutdown_refusal(error) is None
-    assert shutdown_refusal(Exception("Server shutting down")) is None
+
+
+# @spec ING-ERR-040
+@pytest.mark.parametrize(
+    "error", [Exception("Server shutting down"), ValueError("bad")]
+)
+def test_another_error_is_no_refusal_whatever_caused_it(error) -> None:
+    from vllm_riva_frontend.errors import shutdown_refusal
+
+    error.__cause__ = Exception("Server shutting down")
+    assert shutdown_refusal(error) is None
 
 
 # @spec ING-ERR-040

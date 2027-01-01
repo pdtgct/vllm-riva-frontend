@@ -191,6 +191,7 @@ an exception raised from the call. For `Recognize` the two are projected separat
 | `ValueError` from the decoder for an invalid or unsupported file | `invalid_audio` | `INVALID_ARGUMENT` |
 | `ValueError` from the model's `get_generation_prompt` (unsupported field, language) | `invalid_config_field` | `INVALID_ARGUMENT` |
 | `RetryableRequestError` (core marks the request safe to send again: among its causes are a paused engine, a multimodal cache miss and, in a core with vllm-project/vllm#75328, an engine that is shutting down) | `service_unavailable` | `UNAVAILABLE` |
+| `EngineGenerateError` caused by the engine's answer `Server shutting down` | `service_unavailable` | `UNAVAILABLE` |
 | engine-dead errors | `service_unavailable` | `UNAVAILABLE` |
 | `ValueError` that matches none of the cases above | `invalid_config_field` | `INVALID_ARGUMENT` |
 | any other exception | `internal` | `INTERNAL` |
@@ -199,13 +200,17 @@ The frontend sees only the exception type and message. It identifies core's size
 decoder cases by core's own published types and message texts, each pinned by a frontend test that
 runs against core's code. The model refuses no file for its length (files leaf, Model length), so
 no row projects a length refusal. A core without
-vllm-project/vllm#75328 raises nothing when its engine refuses a request at shutdown: it ends the
+vllm-project/vllm#75328 refuses a file at shutdown in one of two ways. For a model that takes a file
+as a stream of inputs, core opens that stream with a call to its engine, the engine rejects the
+call, and core raises the exception of the table. For any other model it raises nothing: it ends the
 request with finish reason `abort` and no text, and its service returns that as a success, so
 `Recognize` and the file route answer an empty transcript (files leaf, Deferred 1). An
 unmatched `ValueError` is `invalid_config_field` (core's own `ValueError` handler returns 400), not
 `internal`. A returned `ErrorResponse` is projected by its HTTP status
-as in the file-route section. On the route, the owner re-raises them from the route handler, so
-they go to core's own application exception handlers and keep core's shape.
+as in the file-route section. On the route, the owner re-raises core's exceptions from the route
+handler, so they go to core's own application exception handlers and keep core's shape. The refusal
+at shutdown is the exception to this: core's handler would answer 500, so the route answers its own
+503 `service_unavailable`.
 
 ## Code meanings
 
@@ -296,7 +301,9 @@ status: 400 or 422 to `INVALID_ARGUMENT` with code `invalid_config_field` naming
 `service_unavailable`, other 5xx to `INTERNAL` with `internal`. A raised exception is classified by the table above.
 
 A route request with `stream=true` has sent its 200 and headers before core's engine sees it, so a
-refusal by the engine ends its event stream and cannot answer 503. Core's own admission check runs
+refusal by the engine ends its event stream and cannot answer 503. A model that takes a file as a
+stream of inputs differs: core opens that stream before the headers, so its refusal at shutdown
+answers 503 here too. Core's own admission check runs
 before the headers; vllm-project/vllm#78534 proposes that it also refuses at shutdown.
 
 ## Cleanup and primary cause

@@ -695,10 +695,11 @@ class FileCause:
 
 # @spec ING-FILE-066
 def _core_failure(exception: BaseException) -> FileCause:
-    """The cause for an exception of core's service.
+    """The cause for an exception that core's service raises for a call.
 
     Core's own handlers would answer its refusal during a shutdown with 500,
-    so the frontend decides that answer.
+    so the frontend decides that answer. Core raises the refusal before it
+    returns a response or an event generator.
     """
     if (error := shutdown_refusal(exception)) is not None:
         return FileCause("failure", error)
@@ -791,7 +792,7 @@ class FileRequestOwner:
     client left) and core's result for ``Recognize`` (``send`` is
     ``None``), whose caller projects ``cause``. On the route a raised core
     exception that decides the response is re-raised for core's exception
-    handlers.
+    handlers, except core's refusal at shutdown (``_core_failure``).
 
     With ``session`` the owner calls the factory's ``transcribe_file``
     instead (``SessionFileCall``): the call has no engine request ID, its
@@ -1609,7 +1610,7 @@ class FileRequestOwner:
                 return
             error = pull.exception()
             if error is not None:
-                self._select(_core_failure(error))
+                self._select(FileCause("failure", exception=error))
                 return
             event = pull.result()
             if event is _EXHAUSTED:

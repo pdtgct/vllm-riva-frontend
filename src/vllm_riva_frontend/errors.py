@@ -439,11 +439,12 @@ _SHUTDOWN_MESSAGE = "Server shutting down"
 def shutdown_refusal(exc: BaseException) -> FrontendError | None:
     """The error of a file that core refused because it is shutting down.
 
-    Core opens the stream of a file with a call to its engine. An engine that
-    is shutting down answers every call with an error, which core's client
-    raises as a plain ``Exception`` with one argument, that message, and
-    ``generate`` as an ``EngineGenerateError`` caused by it. The file has not
-    started, so the client can send it again.
+    For a model that takes a file as a stream of inputs, core opens that
+    stream with a call to its engine. An engine that is shutting down answers
+    every call with an error, which core's client raises as a plain
+    ``Exception`` with one argument, that message, and ``generate`` as an
+    ``EngineGenerateError`` caused by it. The file has not started, so the
+    client can send it again.
     """
     if not _is_core_error(
         exc, "vllm.v1.engine.exceptions", "EngineGenerateError"
