@@ -691,22 +691,27 @@ async def test_a_place_freed_before_the_death_is_seen_starts_no_call(
 
 
 # @spec ING-EP-120, ING-FILE-078
+@pytest.mark.parametrize(
+    ("surface", "status"),
+    [("route", 504), ("recognize", grpc.StatusCode.DEADLINE_EXCEEDED)],
+)
 async def test_an_answer_already_decided_does_not_wait_for_a_dead_engine(
-    started, test_app, fake_transcription, clock, helpers
+    surface, status, started, test_app, fake_transcription, clock, helpers
 ) -> None:
     """The call times out, the engine dies, and the call resists its end."""
     plugin, _ = started
     block = Block(delay_cancel=True)
     fake_transcription.script(block)
-    call = asyncio.ensure_future(_file_call(test_app, plugin, "route", helpers))
+    call = asyncio.ensure_future(_file_call(test_app, plugin, surface, helpers))
     await helpers.settle_until(clock, block.entered.is_set)
     await clock.advance(plugin.config.file_execution_timeout)
     plugin.engine_client.die()
     try:
-        for _ in range(3):
-            await clock.advance(1.0)
+        await clock.advance(1.0)
+        assert plugin.registry.engine_watch.dead() and not call.done()
+        await clock.advance(1.0)
         await clock.settle()
-        assert call.done() and call.result()[0] == 504
+        assert call.done() and call.result()[0] == status
         assert plugin.file_gate.in_flight == 1, "held until the call has ended"
     finally:
         block.release()

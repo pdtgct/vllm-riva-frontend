@@ -1753,11 +1753,15 @@ class FileRequestOwner:
                 or (cause is not None and cause.kind == "shutdown")
             )
 
+        settled = True
         if self._cause is not None and not at_once():
-            await self._wait_until_done(self._settled, limit(), watch=True)
+            settled = await self._wait_until_done(
+                self._settled, limit(), watch=True
+            )
         await self._respond()
         _resolve(self._delivered)
-        if not at_once():
+        # A wait that reached its bound is not followed by a second one.
+        if settled and not at_once():
             await self._wait_until_done(continuation, limit(), watch=False)
         return self._outcome()
 
