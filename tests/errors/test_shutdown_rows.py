@@ -212,8 +212,7 @@ async def test_listener_stop_termination_before_the_status_send_completes(
     assert isinstance(attempt, RpcAbort), attempt
     assert attempt.code.name == "UNAVAILABLE"
     assert attempt.details.startswith("service_unavailable: ")
-    # the listener stop has begun (the settle-point steps are done); its
-    # termination of the RPC arrives before the send completes
+    # the termination of the RPC arrives before the send completes
     await clock.settle(20)
     drv.call.cancel()
     await _finish_drain(drain, clock)
@@ -260,12 +259,13 @@ async def test_listener_stop_termination_is_the_first_cause_of_a_stream(
 
     The trigger finds the stream in shutdown finalization (provisional
     shutdown mode, no cause selected) with its ``flush`` still running.
-    The plugin then begins its graceful listener stop, which terminates the
-    RPC: the first cause the owner meets. It counts as the plugin's
-    cancellation of the owner, so the owner takes the shutdown abort row and
-    not a client disconnect. As ING-LIFE-064 directs, the test asserts the
-    selected cause and the cleanup (on the fake context), not the status a
-    client would receive.
+    A listener stop then terminates the RPC: the first cause the owner
+    meets. The drain's own stops come after the owner has ended or was
+    aborted, so the test begins the stop itself. The termination counts as
+    the plugin's cancellation of the owner, so the owner takes the shutdown
+    abort row and not a client disconnect. As ING-LIFE-064 directs, the test
+    asserts the selected cause and the cleanup (on the fake context), not
+    the status a client would receive.
     """
     drv = stream("grpc", started)
     await drv.configure()
@@ -292,11 +292,12 @@ async def test_listener_stop_termination_is_the_first_cause_of_a_stream(
         drain = await _drain(app_state, started)
         await clock.advance(SETTLE + 0.5)  # the settle point: the trigger
         await helpers.until(lambda: "flush" in lease.names(), what="flush")
-        await helpers.until(lambda: hook.stops, what="the listener stop")
+        assert hook.stops == [], "the drain's stop waits for the owner"
+        await started._stop_listener(None)
         # No cause was selected before the termination: a shutdown cause
         # chosen early (at the trigger or the listener stop's start) would
         # satisfy the assertions below without the termination counting.
-        assert causes_at_stop == [None], causes_at_stop
+        assert causes_at_stop[0] is None, causes_at_stop
         assert drv.context.cancelled(), "the listener stop ended the RPC"
         await helpers.until(lambda: drv.call.done, what="the handler's end")
         assert owner.cause is not None

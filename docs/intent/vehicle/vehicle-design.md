@@ -522,19 +522,24 @@ running keeps the value it had when its cleanup began.
    settlement is bounded by `min(session_cleanup_timeout, time to D)`, and children still unsettled
    stay under their cleanup continuation, with its permit and accounting, which the settlement
    awaits.
-4. Stop the gRPC server once, gracefully, with the time remaining to `D` as the grace period.
-   gRPC's graceful stop returns as soon as every RPC still open has ended and sent its response and
-   status. An owner that ends within the grace has until `D` for its response and status to reach
-   its client; the grace's expiry at `D` can still end an RPC whose answer is unfinished. The grace
-   serves owners only. A health `Watch` and a server reflection stream own nothing but stay open
-   for as long as their client keeps them, and would hold the stop to `D`; so once no owner
-   remains, at the stop or later during its grace, the plugin ends each of them with `UNAVAILABLE`
-   from the server side, and ends one that arrives afterwards at once. The stop then returns as
-   soon as the owners' RPCs have flushed their answers; gRPC refuses every RPC that arrives once the
-   stop has begun. The plugin never ends an owner's RPC before `D`: an owner's record leaves the
-   registry when its handler ends, before gRPC has sent the handler's response, so the registry
-   alone cannot tell when an answer is on the wire. One kind of RPC escapes both rules. gRPC reads
-   the request message of an RPC whose request is one message (`Recognize`,
+4. Wait until no owner remains and gRPC has sent every answer, then stop the gRPC server once,
+   gracefully, with the time remaining to `D` as the grace period. When `D` comes first, there is
+   no graceful stop: the settlement aborts the owners and stops the server without grace. The order matters
+   because a stop begun while an answer is still being sent can lose the rest of it. In a graceful
+   stop, gRPC announces the end of each connection, sends a ping, and closes the connection once
+   the client has acknowledged the ping and no RPC is open. When no RPC is open as the stop
+   begins, the ping follows every answer, so its acknowledgement shows that the client has received
+   them. When an answer is still being sent, the acknowledgement can arrive first; gRPC then closes
+   the connection as soon as it has handed the answer to the kernel. If client frames are unread
+   at that moment, the kernel resets the connection and drops what the client has not received.
+   An owner's record leaves the registry when its handler ends, before gRPC has sent the handler's
+   response, so the registry also counts the RPCs of the Riva service from their start until gRPC
+   reports their end. While the plugin waits, the listener still serves: health answers
+   `NOT_SERVING` and new owners are refused. A health `Watch` and a server reflection stream own
+   nothing but stay open for as long as their client keeps them, and would hold the stop to `D`;
+   so the plugin ends each of them with `UNAVAILABLE` just before the stop, and ends one that
+   arrives afterwards at once. The plugin never ends an owner's RPC before `D`. One kind of RPC escapes these
+   rules. gRPC reads the request message of an RPC whose request is one message (`Recognize`,
    `GetRivaSpeechRecognitionConfig`, health `Check` and `Watch`) before it invokes the plugin's
    handler, so a client that has opened such an RPC but not yet sent its request holds a call the
    plugin cannot see: it is no owner, and the plugin cannot end it. Such a call may hold the stop to
@@ -973,7 +978,7 @@ The guide also sets:
 | Startup order | Factory built last; any later failure runs the factory settlement; admission opens last in `start`; a failed or cancelled `start` tears the factory down and awaits what it cancels before re-raising | Build it first; re-raise without awaiting | A factory owns engine-facing tasks, so a failed startup must not leave any, and core calls `stop` only for a plugin whose `start` completed; admitting before `start` completes would admit owners into a failing plugin |
 | Live streams at drain | The frontend finalizes them at the settle point (tail, `flush`, final, then gRPC `OK` or WebSocket 1001); failures abort with `UNAVAILABLE` or 1012 | Cancel everything at the settle point; wait for clients | Clients that sent audio get a complete transcript; an aborted stream is told to retry elsewhere |
 | Drain with no owner left | Step 2 ends when the last owner ends, and at once when none is open | Hold `NOT_SERVING` on a serving listener until the settle point, owners or not | Holding keeps an idle server in its drain for most of its budget (40 s of the documented 50 s drain budget) and delays engine shutdown and exit by as much; health and core's `/ready` already report `NOT_SERVING` and 503 from the start of the drain, and a client that reaches a closed listener retries elsewhere just as it does on `NOT_SERVING` |
-| Non-owner RPCs at the listener stop | One graceful stop; once no owner remains, the plugin ends each health `Watch` and reflection stream with `UNAVAILABLE` and refuses new ones the same way | A second stop without grace once the registry holds no owner | An owner's record leaves the registry before gRPC has sent its handler's response, so a stop without grace at that moment cuts a reply already being sent (a large `Recognize` response most of all); gRPC's graceful stop already waits for exactly the RPCs still sending, and only the RPCs that own nothing need ending |
+| Start of the listener stop | One graceful stop, begun once no owner remains and gRPC has sent every answer; when `D` comes first, only the settlement's stop without grace; just before the graceful stop the plugin ends each health `Watch` and reflection stream with `UNAVAILABLE`, and it refuses new ones the same way | Begin the stop at the settle point, with owners finishing under its grace; begin it once the registry holds no owner; a fixed delay before the connection closes | gRPC's graceful stop can close a connection before the client has the whole answer when the stop begins while the answer is being sent, and an owner's record leaves the registry before gRPC has sent its handler's response. A stop begun after the answers is acknowledged by each client after it has received them, so it needs no fixed delay, which would be too short for a slow client and needless for a fast one |
 | Drain deadline | A graceful-work target `D = deadline - max(5 s, 10% of timeout)`; settlement may run past it | The full core deadline | The target aims to leave core time to shut the engine down after plugins drain; core's engine allocation, the rest of `--shutdown-timeout` after `--endpoint-plugin-drain-timeout`, is nominal because a late settlement consumes it, so the target is not a guarantee, and settlement takes precedence |
 | Shutdown settlement | Graceful work within `D`, then abort and await every owner, continuation, unsettled send and the fault collector, then the factory settlement, before `drain` returns, raises or re-raises a cancellation | Return at the deadline with work still cancelling; leave the remainder to `stop` | RFC 2 requires owned work to be settled so that it cannot submit engine requests after the hook returns; core shuts the engine down once `drain` returns |
 | Factory settlement | Owners, continuations and unsettled sends settle and the fault collector ends; then `factory.drain(math.inf)`, then `teardown_all()`, await every task it returns, then `factory.drain(now)` once more, and report the faults both `drain` calls return plus last-resort cancellations | `teardown_all()` first and await what it returns; `factory.drain` with a large finite deadline, then `teardown_all()`; the lease's `teardown()` on bound expiry | `teardown_all` cancels unconditionally, so calling it while a generation task is still completing the engine client's abort (after `abort` or a cancelled `open`) interrupts that abort. `factory.drain(math.inf)` lets every handed-over generation task finish its cancellation, so the later `teardown_all` cancels only ended tasks. A finite bound reintroduces a deadline after which `teardown_all` would cancel a task still awaiting the abort. `teardown()` also cancels again and starts no factory task that the settlement could await |

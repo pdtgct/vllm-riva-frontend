@@ -424,6 +424,38 @@ class _ReflectionServicer(reflection.aio.ReflectionServicer):  # type: ignore[mi
             await replies.aclose()
 
 
+# @spec ING-EP-074
+class _RpcEnds(grpc.aio.ServerInterceptor):  # type: ignore[misc]
+    """Tells the owner registry when each RPC of the Riva service ends.
+
+    gRPC calls an RPC's done callbacks once it has sent the RPC's status or
+    the RPC was cancelled, which is later than the handler's return.
+    """
+
+    def __init__(self, plugin: Any) -> None:
+        self.plugin = plugin
+
+    async def intercept_service(  # noqa: D102
+        self, continuation: Any, details: Any
+    ) -> Any:
+        handler = await continuation(details)
+        if handler is None or not details.method.startswith(
+            f"/{RIVA_SERVICE_NAME}/"
+        ):
+            return handler
+        kind = "stream_stream" if handler.request_streaming else "unary_unary"
+        serve = getattr(handler, kind)
+
+        async def counted(request: Any, context: Any) -> Any:
+            registry = self.plugin.registry
+            if registry is not None:
+                registry.rpc_began()
+                context.add_done_callback(lambda _: registry.rpc_ended())
+            return await serve(request, context)
+
+        return handler._replace(**{kind: counted})
+
+
 # @spec ING-GRPC-001, ING-EP-074
 def register_aio_services(
     server: grpc.aio.Server, servicer: RivaServicer
@@ -466,7 +498,9 @@ def build_server(
     keepalive = getattr(config, "grpc_keepalive_seconds", None)
     if keepalive is not None:
         options.append(("grpc.keepalive_time_ms", int(keepalive * 1000)))
-    server = grpc.aio.server(options=options)
+    server = grpc.aio.server(
+        options=options, interceptors=[_RpcEnds(servicer._plugin)]
+    )
     health_servicer, calls = register_aio_services(server, servicer)
     return server, health_servicer, calls
 

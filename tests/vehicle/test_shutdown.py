@@ -314,7 +314,7 @@ async def test_an_open_health_watch_does_not_hold_an_idle_drain(
 
 
 # @spec ING-EP-074
-async def test_listener_grace_ends_when_the_last_owner_ends_during_it(
+async def test_the_listener_stops_when_the_last_owner_ends_after_settle(
     started, clock, helpers, monkeypatch
 ) -> None:
     import time
@@ -326,18 +326,61 @@ async def test_listener_grace_ends_when_the_last_owner_ends_during_it(
     spy_listener_stop(plugin, monkeypatch, events, clock)
     async with _health_watch(plugin) as watch:
         task = helpers.begin_drain(plugin, state, 60)  # S t0 + 49, D t0 + 54
-        await advance_until(clock, lambda: bool(events))
-        grace = events[0][1]
-        assert grace > 1, "an owner remains: the stop keeps its grace"
+        await advance_until(
+            clock, lambda: plugin.registry.shutdown_trigger is not None
+        )
         await asyncio.sleep(0.2)
-        assert not task.done() and not watch.done(), "grace while it remains"
+        assert events == [], "an owner remains: no stop before D"
+        assert not task.done() and not watch.done()
         real0 = time.monotonic()
         release_owner.set()
         await helpers.drive(clock, task)
         assert dummy.done()
-        assert time.monotonic() - real0 < 3, "the grace ends with the owner"
+        assert time.monotonic() - real0 < 3, "the drain goes on at once"
         assert await _watch_end(watch) is grpc.StatusCode.UNAVAILABLE
-    assert [grace for _, grace, _ in events] == [grace], "one stop only"
+    [(_, grace, _)] = events
+    assert grace > 1, "one stop, with the time left to D as its grace"
+
+
+@contextlib.asynccontextmanager
+async def _slow_link(bind: str) -> Any:
+    """A TCP relay to ``bind`` that holds the server's bytes on demand.
+
+    Yields its address and an ``asyncio.Event``: while it is clear, the
+    relay reads nothing more from the server.
+    """
+    flowing = asyncio.Event()
+    flowing.set()
+    pumps: set[asyncio.Task[None]] = set()
+
+    async def pump(reader: Any, writer: Any, gate: Any = None) -> None:
+        with contextlib.suppress(ConnectionError):
+            while True:
+                if gate is not None:
+                    await gate.wait()
+                data = await reader.read(65536)
+                if not data:
+                    break
+                writer.write(data)
+                await writer.drain()
+        writer.close()
+
+    async def relay(client_in: Any, client_out: Any) -> None:
+        server_in, server_out = await asyncio.open_connection(
+            *bind.rsplit(":", 1)
+        )
+        pumps.add(asyncio.create_task(pump(client_in, server_out)))
+        pumps.add(asyncio.create_task(pump(server_in, client_out, flowing)))
+
+    server = await asyncio.start_server(relay, "127.0.0.1", 0)
+    host, port = server.sockets[0].getsockname()
+    try:
+        yield f"{host}:{port}", flowing
+    finally:
+        server.close()
+        for task in pumps:
+            task.cancel()
+        await asyncio.gather(*pumps, return_exceptions=True)
 
 
 #: A reply of several MiB, large enough to take many transport writes.
@@ -347,17 +390,20 @@ _LARGE_REPLY_CALLS = 8
 
 
 # @spec ING-EP-074
-@pytest.mark.parametrize("repeat", range(4))
-@pytest.mark.parametrize("released", ["before_the_stop", "during_its_grace"])
-async def test_owner_replies_flush_whole_while_the_listener_stops(
-    initialized, clock, helpers, monkeypatch, released, repeat
+@pytest.mark.parametrize("released", ["before_settle", "after_settle"])
+async def test_the_listener_stops_only_once_owner_replies_are_sent(
+    initialized, clock, helpers, monkeypatch, released
 ) -> None:
-    """Large unary replies from owners ending around the stop all arrive.
+    """Large unary replies from owners ending during the drain all arrive.
+
+    The listener stop begins only once gRPC has sent every reply: a stop
+    begun earlier can close the connection before the client has its whole
+    reply. A relay holds the replies back after their handlers returned.
 
     Each RPC registers as an owner and leaves the registry as its handler
     returns, before gRPC has sent its reply, as every owner of the
     frontend does; it is registered as a stream owner so that it lasts past
-    the settle point to the stop. A health ``Watch`` stays open throughout
+    the settle point. A health ``Watch`` stays open throughout
     and ends with ``UNAVAILABLE`` once no owner remains.
     """
     import time
@@ -370,12 +416,12 @@ async def test_owner_replies_flush_whole_while_the_listener_stops(
     from vllm_riva_frontend.admission import OwnerKind
     from vllm_riva_frontend.grpc import RivaServicer
 
-    del repeat
     plugin, state = initialized
     release = asyncio.Event()
     transcript = "x" * _LARGE_REPLY_BYTES
 
     async def large_recognize(self, request, context):
+        context.add_done_callback(lambda _: events.append(("rpc.end",)))
         registry = plugin.registry
         record = registry.register(OwnerKind.stream, asyncio.current_task())
         try:
@@ -397,41 +443,49 @@ async def test_owner_replies_flush_whole_while_the_listener_stops(
     events: list[Any] = []
     spy_listener_stop(plugin, monkeypatch, events, clock)
     options = [("grpc.max_receive_message_length", 2 * _LARGE_REPLY_BYTES)]
-    channel = grpc.aio.insecure_channel(plugin.config.grpc_bind, options)
-    try:
-        async with _health_watch(plugin) as watch:
-            stub = riva_asr_pb2_grpc.RivaSpeechRecognitionStub(channel)
-            calls = [
-                stub.Recognize(recognize_request(b"\0\0" * 160))
-                for _ in range(_LARGE_REPLY_CALLS)
-            ]
-            await helpers.until(
-                lambda: len(plugin.registry.records) == _LARGE_REPLY_CALLS
+    async with (
+        _slow_link(plugin.config.grpc_bind) as (address, flowing),
+        grpc.aio.insecure_channel(address, options) as channel,
+        _health_watch(plugin) as watch,
+    ):
+        stub = riva_asr_pb2_grpc.RivaSpeechRecognitionStub(channel)
+        calls = [
+            stub.Recognize(recognize_request(b"\0\0" * 160))
+            for _ in range(_LARGE_REPLY_CALLS)
+        ]
+        await helpers.until(
+            lambda: len(plugin.registry.records) == _LARGE_REPLY_CALLS
+        )
+        task = helpers.begin_drain(plugin, state, 60)  # S 49, D 54
+        if released == "after_settle":
+            await advance_until(
+                clock, lambda: plugin.registry.shutdown_trigger is not None
             )
-            task = helpers.begin_drain(plugin, state, 60)  # S 49, D 54
-            if released == "during_its_grace":
-                await advance_until(clock, lambda: bool(events))
-                await asyncio.sleep(0.05)
-                assert not watch.done(), "owners remain: the Watch stays"
-            else:
-                await clock.settle()
-                assert not events, "owners remain: no stop yet"
-            real0 = time.monotonic()
-            release.set()
-            outcomes = await asyncio.wait_for(
-                asyncio.gather(*calls, return_exceptions=True), 5.0
-            )
-            await helpers.drive(clock, task)
-            assert time.monotonic() - real0 < 3, "the grace ends with them"
-            assert await _watch_end(watch) is grpc.StatusCode.UNAVAILABLE
-    finally:
-        await channel.close()
+        await clock.settle()
+        assert not events, "owners remain: no stop yet"
+        flowing.clear()
+        release.set()
+        await helpers.until(lambda: not plugin.registry.records)
+        await clock.settle()
+        await asyncio.sleep(0.05)
+        assert not events, "the replies are still being sent: no stop yet"
+        assert not watch.done(), "the Watch stays until the stop"
+        flowing.set()
+        outcomes = await asyncio.wait_for(
+            asyncio.gather(*calls, return_exceptions=True), 5.0
+        )
+        real0 = time.monotonic()
+        await helpers.drive(clock, task)
+        assert time.monotonic() - real0 < 3, "the drain ends with them"
+        assert await _watch_end(watch) is grpc.StatusCode.UNAVAILABLE
     for outcome in outcomes:
         assert isinstance(outcome, rasr.RecognizeResponse), outcome
         assert len(outcome.results[0].alternatives[0].transcript) == len(
             transcript
         )
-    assert len(events) == 1, "one graceful stop, no stop without grace"
+    assert labels(events) == ["rpc.end"] * _LARGE_REPLY_CALLS + [
+        "listener.stop"
+    ], "one graceful stop, after every reply"
 
 
 # @spec ING-EP-074, ING-EP-076, ING-EP-093
@@ -443,150 +497,31 @@ async def test_drain_cancelled_during_the_listener_stop_still_settles(
     gRPC shares one shutdown future among concurrent stops; the cancelled
     graceful stop must not cancel the settlement's stop without grace.
     """
+    from support.grpc_harness import aio_channel
+
     plugin, state = started
-    release_owner = asyncio.Event()
-    dummy, _ = helpers.register_dummy(plugin, stubborn=release_owner)
     events: list[Any] = []
     spy_listener_stop(plugin, monkeypatch, events, clock)
     watch_collector(plugin, events, clock)
-    async with _health_watch(plugin) as watch:
+    async with aio_channel(plugin.config.grpc_bind) as channel:
+        # A call whose request never arrives: only it can hold the stop.
+        stalled = channel.stream_stream("/grpc.health.v1.Health/Watch")()
+        await asyncio.wait_for(stalled.wait_for_connection(), 2.0)
+        await asyncio.sleep(0.1)
         task = helpers.begin_drain(plugin, state, 60)  # S t0 + 49, D t0 + 54
-        await advance_until(clock, lambda: bool(events))
+        await helpers.until(lambda: bool(events))
         await asyncio.sleep(0.05)
-        assert not task.done(), "the owner holds the graceful stop"
+        assert not task.done(), "the stalled call holds the graceful stop"
         task.cancel()
-        await clock.settle()
-        assert not task.done(), "the settlement awaits the owner"
-        release_owner.set()
         with pytest.raises(asyncio.CancelledError):
             await helpers.drive(clock, task)
-        assert await _watch_end(watch) is not grpc.StatusCode.OK
-    assert dummy.cancelled(), "the settlement aborted the owner"
+        code = await asyncio.wait_for(stalled.code(), 2.0)
+        assert code is not grpc.StatusCode.OK
     assert labels(events)[:2] == ["listener.stop", "listener.stop"]
     assert events[1][1] is None, "the settlement stops without grace"
     assert "collector.end" in labels(events)
     helpers.factory_settlement(fake_factory)
-    left = [
-        running
-        for running in asyncio.all_tasks()
-        if "non_owner" in getattr(running.get_coro(), "__qualname__", "")
-    ]
-    assert left == [], "no task of the listener stop outlives the drain"
     assert not plugin.registry.records
-
-
-# @spec ING-EP-074, ING-EP-106
-@pytest.mark.parametrize("companion", ["cancelled", "raises"])
-async def test_listener_stop_joins_its_companion_through_cancellations(
-    started, monkeypatch, caplog, companion
-) -> None:
-    """The task ending the non-owner calls is awaited before the stop exits.
-
-    The caller is cancelled repeatedly while the companion is still ending;
-    the stop exits only after it, re-raising the cancellation, and a
-    companion's own failure is logged.
-    """
-    plugin, _ = started
-    stop_entered = asyncio.Event()
-    companion_entered = asyncio.Event()
-    release = asyncio.Event()
-    ended: list[str] = []
-
-    async def blocked_stop(grace: float | None) -> None:
-        stop_entered.set()
-        await asyncio.Event().wait()
-
-    async def stubborn_companion() -> None:
-        companion_entered.set()
-        try:
-            await asyncio.Event().wait()
-        except asyncio.CancelledError:
-            await release.wait()
-            if companion == "raises":
-                raise RuntimeError("companion failed") from None
-            raise
-        finally:
-            ended.append("companion")
-
-    monkeypatch.setattr(plugin, "_stop_listener", blocked_stop)
-    monkeypatch.setattr(
-        plugin, "_end_non_owner_calls_when_idle", stubborn_companion
-    )
-    stop = asyncio.ensure_future(
-        plugin._stop_listener_for_owners(plugin.clock.monotonic() + 1)
-    )
-    await asyncio.wait_for(stop_entered.wait(), 1.0)
-    await asyncio.wait_for(companion_entered.wait(), 1.0)
-    for _ in range(3):
-        stop.cancel()
-        for _ in range(5):
-            await asyncio.sleep(0)
-    assert not stop.done(), "the companion is still ending"
-    with caplog.at_level(logging.ERROR):
-        release.set()
-        with pytest.raises(asyncio.CancelledError):
-            await stop
-    assert ended == ["companion"], "joined before the stop exits"
-    logged = "a lifecycle helper task failed" in caplog.text
-    assert logged is (companion == "raises")
-
-
-# @spec ING-EP-074, ING-EP-106
-@pytest.mark.parametrize("cancelled_during_join", [False, True])
-async def test_a_failing_listener_stop_joins_its_companion_first(
-    started, monkeypatch, cancelled_during_join
-) -> None:
-    """A stop that raises still joins the companion before it exits.
-
-    Its failure propagates; a cancellation of the caller while the
-    companion is ending is re-raised instead, chained to the failure.
-    """
-    plugin, _ = started
-    companion_entered = asyncio.Event()
-    companion_cleaning = asyncio.Event()
-    release = asyncio.Event()
-    ended: list[str] = []
-    failure = RuntimeError("listener stop failed")
-
-    async def failing_stop(grace: float | None) -> None:
-        await companion_entered.wait()
-        raise failure
-
-    async def stubborn_companion() -> None:
-        companion_entered.set()
-        try:
-            await asyncio.Event().wait()
-        except asyncio.CancelledError:
-            companion_cleaning.set()
-            await release.wait()
-            raise
-        finally:
-            ended.append("companion")
-
-    monkeypatch.setattr(plugin, "_stop_listener", failing_stop)
-    monkeypatch.setattr(
-        plugin, "_end_non_owner_calls_when_idle", stubborn_companion
-    )
-    stop = asyncio.ensure_future(
-        plugin._stop_listener_for_owners(plugin.clock.monotonic() + 1)
-    )
-    await asyncio.wait_for(companion_cleaning.wait(), 1.0)
-    if cancelled_during_join:
-        for _ in range(3):
-            stop.cancel()
-            for _ in range(5):
-                await asyncio.sleep(0)
-    assert not stop.done(), "the companion is still ending"
-    release.set()
-    if cancelled_during_join:
-        with pytest.raises(asyncio.CancelledError) as cancelled:
-            await stop
-        assert cancelled.value.__cause__ is failure
-    else:
-        with pytest.raises(RuntimeError) as raised:
-            await stop
-        assert raised.value is failure
-    assert ended == ["companion"], "joined before the stop exits"
 
 
 # @spec ING-EP-074
@@ -1256,25 +1191,17 @@ async def test_cancelled_or_failing_drain_completes_settlement_then_reraises(
     release_owner = asyncio.Event()
     dummy, _ = helpers.register_dummy(plugin, stubborn=release_owner)
     if ending == "step_raises":
-        real_stop = plugin.server.stop
-        calls = {"n": 0}
 
-        async def failing_stop(grace):
-            calls["n"] += 1
-            if calls["n"] == 1:
-                raise RuntimeError("listener stop failed")
-            return await real_stop(grace)
+        async def failing_health(status: int) -> None:
+            raise RuntimeError("health update failed")
 
-        monkeypatch.setattr(plugin.server, "stop", failing_stop)
+        monkeypatch.setattr(plugin, "_set_health", failing_health)
     task = helpers.begin_drain(plugin, state, 20)  # D t0 + 15, S t0 + 11.25
     if ending == "cancelled":
         await clock.advance(5)
         for _ in range(3):
             task.cancel()
             await clock.settle()
-    else:
-        # Past D: the graceful listener stop raises, the settlement begins.
-        await clock.advance(16)
     await clock.settle()
     assert not task.done(), "the settlement awaits the owner's cleanup"
     assert dummy.cancelling() or dummy.cancelled(), "the owner is aborted"
