@@ -60,7 +60,7 @@ impl RivaSpeechRecognition for RivaService {
         // the client has not taken the last one.
         let (responses, receiver) = mpsc::channel(1);
         let frontend = Arc::clone(&self.frontend);
-        self.frontend.streams.spawn(async move {
+        tokio::spawn(async move {
             frontend.serve_stream(request.into_inner(), responses, deadline).await;
             drop(admission);
         });
@@ -72,8 +72,9 @@ impl RivaSpeechRecognition for RivaService {
         request: Request<RecognizeRequest>,
     ) -> Result<Response<RecognizeResponse>, Status> {
         let deadline = stream::rpc_deadline(request.metadata());
-        let served = self.frontend.recognize(request.into_inner(), deadline);
-        (self.frontend.streams.track_future(served).await)
+        self.frontend
+            .recognize(request.into_inner(), deadline)
+            .await
             .map(Response::new)
             .map_err(|error| error.to_status())
     }
@@ -217,6 +218,8 @@ pub async fn serve(
     // A session told to stop ends with its status; one that cannot send it,
     // to a client that has stopped reading, is left behind.
     let _ = tokio::time::timeout(STATUS_FLUSH, frontend.streams.wait()).await;
+    // Nothing is left to serve; a connection left behind stops waiting too.
     grace_timer.abort();
+    grace_ended.cancel();
     result
 }

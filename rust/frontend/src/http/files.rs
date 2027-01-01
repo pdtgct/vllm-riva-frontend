@@ -125,8 +125,7 @@ async fn transcriptions(State(slot): State<FrontendSlot>, request: Request) -> R
         Ok(admission) => admission,
         Err(refusal) => return error_response(&refusal, None),
     };
-    let serving = serve(frontend, request);
-    match frontend.streams.track_future(serving).await {
+    match serve(frontend, request).await {
         Ok(response) => response,
         Err((error, status)) => error_response(&error, status),
     }

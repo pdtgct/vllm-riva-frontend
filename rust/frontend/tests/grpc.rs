@@ -633,7 +633,7 @@ async fn idle_connections_hold_the_drain_for_five_seconds_at_most() {
 #[tokio::test]
 async fn a_file_keeps_its_connection_for_the_whole_grace() {
     let stalled = Scripted {
-        stall: true,
+        stall_finish: true,
         ..Scripted::new()
     };
     let grace = Duration::from_secs(6);
@@ -645,7 +645,7 @@ async fn a_file_keeps_its_connection_for_the_whole_grace() {
         ..Default::default()
     };
     let call = tokio::spawn(async move { client.recognize(request).await });
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    served.fed(16_000).await;
     let start = Instant::now();
     served.shutdown.cancel();
     let status = call.await.unwrap().unwrap_err();

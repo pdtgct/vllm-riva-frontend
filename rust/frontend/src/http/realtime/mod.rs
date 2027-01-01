@@ -126,10 +126,7 @@ async fn admit(slot: FrontendSlot, config: FrontendConfig, mut socket: WebSocket
     };
     match frontend.admit() {
         Err(refusal) => refuse(&mut socket, &config, &refusal).await,
-        Ok(_admission) => {
-            let serving = serve(frontend, socket);
-            frontend.streams.track_future(serving).await;
-        }
+        Ok(_admission) => serve(frontend, socket).await,
     }
 }
 

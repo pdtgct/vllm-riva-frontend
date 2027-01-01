@@ -21,6 +21,7 @@ use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
+use tokio_util::task::task_tracker::TaskTrackerToken;
 
 pub use crate::config::FrontendConfig;
 use crate::error::{Code, FrontendError};
@@ -46,8 +47,15 @@ pub struct Frontend {
     /// Cancelled when a session call finds the engine dead: the frontend is
     /// not ready and admits nothing from then on.
     fault: CancellationToken,
-    /// Every admitted stream and file, so the drain can await them all.
+    /// Every admitted stream and file ([`Admission`]), so the drain can await
+    /// them all.
     streams: TaskTracker,
+}
+
+/// The place of one admitted stream or file, held until it has ended.
+struct Admission {
+    _permit: OwnedSemaphorePermit,
+    _stream: TaskTrackerToken,
 }
 
 impl Frontend {
@@ -106,16 +114,23 @@ impl Frontend {
     }
 
     /// Admit one stream or complete file, or refuse it at once.
-    fn admit(&self) -> Result<OwnedSemaphorePermit, FrontendError> {
+    fn admit(&self) -> Result<Admission, FrontendError> {
         if self.fault.is_cancelled() {
             return Err(engine_dead());
         }
-        self.ingress.clone().try_acquire_owned().map_err(|error| match error {
+        // Counted before it is admitted: once the drain has closed the
+        // admission, it sees everything that was admitted.
+        let stream = self.streams.token();
+        let permit = self.ingress.clone().try_acquire_owned().map_err(|error| match error {
             TryAcquireError::Closed => shutting_down(),
             TryAcquireError::NoPermits => FrontendError::load_shed(format!(
                 "{} streams and files are being served",
                 self.config.load_shed_max_sessions
             )),
+        })?;
+        Ok(Admission {
+            _permit: permit,
+            _stream: stream,
         })
     }
 
