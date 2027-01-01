@@ -210,11 +210,11 @@ owners from the moment core sets it, before or without a `drain` call.
   settle point, or until none remains, whichever comes first; then each remaining stream's owner
   finalizes it (the client gets its final after release) or, if that cannot finish, cleans it up as
   the session design prescribes (abort an open lease, never a flushed one, then release), all
-  within the deadline; stop the gRPC server once with the remaining grace, in which owners' answers
-  may flush until the deadline (an empty registry never ends an RPC early, but the grace's expiry
-  at the deadline can end an unfinished one), while long-lived RPCs that own nothing (health `Watch`, reflection) are ended once
-  no owner remains (a call whose request message has not yet arrived is invisible to the plugin
-  and can hold the stop to the deadline, never past it); then `factory.drain(...)`, logging the
+  within the deadline; once no owner remains and gRPC has sent every owner's answer, end the long-lived RPCs
+  that own nothing (health `Watch`, reflection) and stop the gRPC server once with the remaining
+  grace (a stop begun while an answer is still being sent can lose it; when the deadline comes
+  first, the settlement follows at once and stops the server without grace instead; a call whose request message has not yet arrived is
+  invisible to the plugin and can hold the stop to the deadline, never past it); then `factory.drain(...)`, logging the
   faults it returns. The settle point is a target for graceful work that leaves core time to shut
   the engine down; core's engine allocation, the rest of `--shutdown-timeout` after
   `--endpoint-plugin-drain-timeout`, is nominal, since a late settlement consumes it, and
