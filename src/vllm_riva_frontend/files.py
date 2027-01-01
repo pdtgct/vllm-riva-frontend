@@ -58,6 +58,7 @@ from vllm_riva_frontend.errors import (
     project_error_response,
     project_seam_error,
     seam_error,
+    shutdown_refusal,
 )
 from vllm_riva_frontend.errors import catalog as default_catalog
 from vllm_riva_frontend.long_files import DecoderStalled, LongFile
@@ -680,7 +681,8 @@ class FileCause:
         status: The HTTP status of the route's own error when it is not the
             catalog's (504 for the execution deadline).
         exception: Core's raised exception (``failure``), which the route
-            re-raises for core's handlers and ``Recognize`` classifies.
+            re-raises for core's handlers and ``Recognize`` classifies
+            (``_core_failure``).
         deadline: The absolute deadline of a ``deadline`` cause.
     """
 
@@ -689,6 +691,18 @@ class FileCause:
     status: int | None = None
     exception: BaseException | None = None
     deadline: float | None = None
+
+
+# @spec ING-FILE-066
+def _core_failure(exception: BaseException) -> FileCause:
+    """The cause for an exception of core's service.
+
+    Core's own handlers would answer its refusal during a shutdown with 500,
+    so the frontend decides that answer.
+    """
+    if (error := shutdown_refusal(exception)) is not None:
+        return FileCause("failure", error)
+    return FileCause("failure", exception=exception)
 
 
 _DONE = "done"
@@ -1413,7 +1427,7 @@ class FileRequestOwner:
                         FileCause("failure", self._session_error(error))
                     )
                 else:
-                    self._select(FileCause("failure", exception=error))
+                    self._select(_core_failure(error))
         elif outcome == _TIMEOUT:
             if rpc is not None and rpc < execution:
                 self._select(self._rpc_timeout(rpc))
@@ -1595,7 +1609,7 @@ class FileRequestOwner:
                 return
             error = pull.exception()
             if error is not None:
-                self._select(FileCause("failure", exception=error))
+                self._select(_core_failure(error))
                 return
             event = pull.result()
             if event is _EXHAUSTED:
