@@ -46,8 +46,7 @@ pub struct Frontend {
     /// Cancelled when a session call finds the engine dead: the frontend is
     /// not ready and admits nothing from then on.
     fault: CancellationToken,
-    /// The task of every admitted stream, so the listener's end can await
-    /// them all.
+    /// Every admitted stream and file, so the drain can await them all.
     streams: TaskTracker,
 }
 

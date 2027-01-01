@@ -6,7 +6,7 @@ use std::fs::File;
 use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use rmpv::Value;
@@ -115,6 +115,16 @@ async fn held_link(server: SocketAddr) -> SocketAddr {
     address
 }
 
+/// The process, killed when the test ends before it does.
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// The process waits for the Riva listener to drain when no session is left,
 /// as when the last reply is still on its way, and ends before its shutdown
 /// timeout although the client never closes its side.
@@ -153,7 +163,7 @@ async fn the_process_ends_after_the_riva_drain_and_within_its_shutdown_timeout()
     });
     let log = directory.path().join("server.log");
     let output_file = File::create(&log).unwrap();
-    let mut server = Command::new(env!("CARGO_BIN_EXE_vllm-riva-rs"))
+    let server = Command::new(env!("CARGO_BIN_EXE_vllm-riva-rs"))
         .args(["frontend", "--listen-fd", &fds[0]])
         .args(["--input-listener-fd", &fds[1]])
         .args(["--output-listener-fd", &fds[2]])
@@ -165,6 +175,7 @@ async fn the_process_ends_after_the_riva_drain_and_within_its_shutdown_timeout()
         .stderr(Stdio::from(output_file))
         .spawn()
         .unwrap();
+    let Running(server) = &mut Running(server);
     drop(listeners);
     let engine = tokio::spawn(idle_engine(
         format!("tcp://{input}"),
@@ -182,7 +193,9 @@ async fn the_process_ends_after_the_riva_drain_and_within_its_shutdown_timeout()
     let mut client =
         RivaSpeechRecognitionClient::connect(format!("http://{address}")).await.unwrap();
     let request = RivaSpeechRecognitionConfigRequest::default();
-    client.get_riva_speech_recognition_config(request).await.unwrap();
+    // The port accepts connections before the surface serves.
+    let answered = client.get_riva_speech_recognition_config(request);
+    tokio::time::timeout(Duration::from_secs(60), answered).await.unwrap().unwrap();
 
     let stopped = Instant::now();
     // SAFETY: the process is this test's child and has not been waited for.

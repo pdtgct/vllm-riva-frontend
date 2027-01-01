@@ -72,9 +72,8 @@ impl RivaSpeechRecognition for RivaService {
         request: Request<RecognizeRequest>,
     ) -> Result<Response<RecognizeResponse>, Status> {
         let deadline = stream::rpc_deadline(request.metadata());
-        self.frontend
-            .recognize(request.into_inner(), deadline)
-            .await
+        let served = self.frontend.recognize(request.into_inner(), deadline);
+        (self.frontend.streams.track_future(served).await)
             .map(Response::new)
             .map_err(|error| error.to_status())
     }
@@ -117,8 +116,11 @@ impl RivaSpeechRecognition for RivaService {
 /// `NOT_SERVING` and every open stream finalizes as if its client had
 /// half-closed. Whatever is still running `grace` later ends with
 /// `UNAVAILABLE`. During the drain a closing connection discards what its
-/// client still sends, so that no reply is lost to a connection reset. It does
-/// so for at most five seconds, and never after the grace has ended.
+/// client still sends, so that no reply is lost to a connection reset.
+///
+/// Once no stream or file is left, the drain waits at most five seconds more
+/// for the connections, and never past the grace. Connections that are still
+/// open then, such as one with a health `Watch`, are left behind.
 /// The session factory must stay usable until this returns.
 pub async fn serve(
     frontend: Arc<Frontend>,
@@ -175,6 +177,18 @@ pub async fn serve(
         .serve_with_incoming_shutdown(connections, drain);
     tokio::pin!(serve);
 
+    // Connections without a stream or file to serve hold the drain only briefly.
+    let idle = {
+        let (frontend, shutdown) = (Arc::clone(&frontend), shutdown.clone());
+        async move {
+            shutdown.cancelled().await;
+            // Nothing is admitted from here on.
+            frontend.begin_drain();
+            frontend.streams.close();
+            frontend.streams.wait().await;
+            tokio::time::sleep(linger::LINGER).await;
+        }
+    };
     // The grace bounds every stream and file, not only the gRPC calls: the
     // listener can finish while an HTTP session still runs.
     let grace_timer = tokio::spawn({
@@ -187,12 +201,11 @@ pub async fn serve(
     });
     let result = tokio::select! {
         result = &mut serve => result,
+        () = idle => Ok(()),
         () = grace_ended.cancelled() => {
             frontend.stopping.cancel();
             // Each remaining stream ends with its status; then the listener
-            // is dropped with whatever is left, such as a health `Watch`.
-            // TODO: end health `Watch` calls and reflection streams when the
-            // drain begins, so they do not hold the listener to the grace.
+            // is dropped with whatever is left.
             tokio::time::timeout(STATUS_FLUSH, &mut serve).await.unwrap_or(Ok(()))
         }
     };

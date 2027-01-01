@@ -17,9 +17,10 @@ use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::server::{Connected, TcpConnectInfo};
 
-/// The longest a closing connection waits for its client to close too. The
-/// drain's limit can end the wait sooner.
-const LINGER: Duration = Duration::from_secs(5);
+/// The longest a drain waits for the clients of streams that have ended: a
+/// closing connection for its client to close too, and the listener for every
+/// connection to end. The drain's grace can end the wait sooner.
+pub(super) const LINGER: Duration = Duration::from_secs(5);
 
 /// The drain of the listener, as its connections see it.
 #[derive(Clone)]

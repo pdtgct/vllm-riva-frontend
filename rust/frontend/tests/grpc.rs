@@ -14,6 +14,8 @@ use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Code;
+use tonic_health::pb::HealthCheckRequest;
+use tonic_health::pb::health_client::HealthClient;
 use vllm_riva_frontend::FrontendConfig;
 use vllm_riva_frontend::session::Capabilities;
 use vllm_riva_proto::AudioEncoding;
@@ -607,6 +609,55 @@ async fn drain_with_a_held_connection(grace: Duration) -> Duration {
     drained
 }
 
+/// A connection without a stream that the client keeps open: one that has sent
+/// nothing, and one with a health `Watch`.
+#[tokio::test]
+async fn idle_connections_hold_the_drain_for_five_seconds_at_most() {
+    let grace = Duration::from_secs(20);
+    let served = Served::start_with_grace(FrontendConfig::default(), Scripted::new(), grace).await;
+    let silent = TcpStream::connect(served.address).await.unwrap();
+    let mut health = HealthClient::new(served.channel().await);
+    let mut watch = health.watch(HealthCheckRequest::default()).await.unwrap().into_inner();
+    watch.message().await.unwrap().unwrap();
+
+    let start = Instant::now();
+    served.shutdown.cancel();
+    served.listener.await.unwrap().unwrap();
+    let drained = start.elapsed();
+    assert!((5.0..10.0).contains(&drained.as_secs_f64()), "{drained:?}");
+    drop((silent, watch));
+}
+
+/// A file that runs for longer than idle connections may stay keeps its
+/// connection until it has been answered.
+#[tokio::test]
+async fn a_file_keeps_its_connection_for_the_whole_grace() {
+    let stalled = Scripted {
+        stall: true,
+        ..Scripted::new()
+    };
+    let grace = Duration::from_secs(6);
+    let served = Served::start_with_grace(FrontendConfig::default(), stalled, grace).await;
+    let mut client = served.client().await;
+    let request = RecognizeRequest {
+        config: Some(pcm16(AudioEncoding::LinearPcm, 16_000)),
+        audio: vec![0; 32_000],
+        ..Default::default()
+    };
+    let call = tokio::spawn(async move { client.recognize(request).await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let start = Instant::now();
+    served.shutdown.cancel();
+    let status = call.await.unwrap().unwrap_err();
+    assert_eq!(status.code(), Code::Unavailable);
+    assert_eq!(
+        status.message(),
+        "service_unavailable: the server is shutting down"
+    );
+    assert!(start.elapsed() >= grace, "{:?}", start.elapsed());
+    served.listener.await.unwrap().unwrap();
+}
+
 /// Outside a drain a connection closes at once, as without the wrapper.
 #[tokio::test]
 async fn a_connection_that_fails_before_a_drain_does_not_wait_for_its_client() {
@@ -751,7 +802,7 @@ async fn the_listener_describes_itself() {
         ]
     );
 
-    let mut health = tonic_health::pb::health_client::HealthClient::new(served.channel().await);
+    let mut health = HealthClient::new(served.channel().await);
     let status = health
         .check(tonic_health::pb::HealthCheckRequest {
             service: vllm_riva_proto::ASR_SERVICE_NAME.to_owned(),
