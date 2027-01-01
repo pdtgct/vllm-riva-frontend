@@ -4,10 +4,10 @@
 
 mod support;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use expect_test::expect;
-use support::{End, Scripted, Served, slow_link, wav};
+use support::{End, Scripted, Served, held_link, slow_link, wav};
 use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
@@ -576,6 +576,39 @@ async fn shutdown_loses_no_reply_while_the_client_still_sends() {
     let clients = (0..8).map(|_| last_reply_arrives_while_sending());
     let arrived = futures::future::join_all(clients).await;
     assert_eq!(arrived, [true; 8]);
+}
+
+/// How long a drain with `grace` takes when a client whose stream has ended
+/// never closes its side of the connection.
+async fn drain_with_a_held_connection(grace: Duration) -> Duration {
+    let served = Served::start_with_grace(FrontendConfig::default(), Scripted::new(), grace).await;
+    let (address, held) = held_link(served.address).await;
+    let mut client =
+        RivaSpeechRecognitionClient::connect(format!("http://{address}")).await.unwrap();
+    let config = configure(pcm16(AudioEncoding::LinearPcm, 16_000), false);
+    let requests = tokio_stream::iter(vec![config, audio(vec![0; 32_000])]);
+    let mut responses = client.streaming_recognize(requests).await.unwrap().into_inner();
+    while responses.message().await.unwrap().is_some() {}
+
+    let start = Instant::now();
+    served.shutdown.cancel();
+    served.listener.await.unwrap().unwrap();
+    let drained = start.elapsed();
+    let closed = tokio::time::timeout(Duration::from_millis(500), held).await;
+    closed.expect("the connection is closed with the listener").unwrap();
+    drained
+}
+
+#[tokio::test]
+async fn a_client_that_never_closes_holds_the_drain_for_five_seconds_at_most() {
+    let drained = drain_with_a_held_connection(Duration::from_secs(20)).await;
+    assert!((5.0..6.0).contains(&drained.as_secs_f64()), "{drained:?}");
+}
+
+#[tokio::test]
+async fn a_client_that_never_closes_does_not_hold_the_drain_past_its_grace() {
+    let drained = drain_with_a_held_connection(Duration::from_secs(1)).await;
+    assert!((1.0..1.5).contains(&drained.as_secs_f64()), "{drained:?}");
 }
 
 #[tokio::test]

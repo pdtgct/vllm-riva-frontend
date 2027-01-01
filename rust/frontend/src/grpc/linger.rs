@@ -13,23 +13,27 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::time::{Sleep, sleep};
+use tokio_util::sync::CancellationToken;
 use tonic::transport::server::{Connected, TcpConnectInfo};
 
-/// The longest a closing connection waits for its client to close too.
+/// The longest a closing connection waits for its client to close too. The
+/// drain's limit can end the wait sooner.
 const LINGER: Duration = Duration::from_secs(5);
 
 /// A `TcpStream` whose shutdown ends once the client has closed its side.
 pub(super) struct Lingering {
     stream: TcpStream,
-    /// When to stop waiting; set once the write side is shut down.
-    until: Option<Pin<Box<Sleep>>>,
+    /// Cancelled when the drain's grace ends: no connection waits past it.
+    limit: CancellationToken,
+    /// Completes when the wait must end; set once the write side is shut down.
+    until: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
 }
 
 impl Lingering {
-    pub(super) fn new(stream: TcpStream) -> Self {
+    pub(super) fn new(stream: TcpStream, limit: CancellationToken) -> Self {
         Self {
             stream,
+            limit,
             until: None,
         }
     }
@@ -80,11 +84,20 @@ impl AsyncWrite for Lingering {
 
     /// Shut the write side down, then discard input until the client closes.
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let Self { stream, until } = &mut *self;
+        let Self {
+            stream,
+            limit,
+            until,
+        } = &mut *self;
         if until.is_none() {
             ready!(Pin::new(&mut *stream).poll_shutdown(cx))?;
         }
-        let until = until.get_or_insert_with(|| Box::pin(sleep(LINGER)));
+        let until = until.get_or_insert_with(|| {
+            let limit = limit.clone().cancelled_owned();
+            Box::pin(async move {
+                let _ = tokio::time::timeout(LINGER, limit).await;
+            })
+        });
         let mut discarded = [0; 8192];
         // Tokio's cooperative budget makes one of the two polls pend when a
         // client sends without pause.

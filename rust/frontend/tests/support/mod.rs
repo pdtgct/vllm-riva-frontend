@@ -278,6 +278,28 @@ pub async fn slow_link(server: SocketAddr) -> SocketAddr {
     address
 }
 
+/// A relay to `server` that never closes its side of the server's connection.
+/// The task it returns ends once the server has closed that connection fully.
+pub async fn held_link(server: SocketAddr) -> (SocketAddr, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let held = tokio::spawn(async move {
+        let (client, _) = listener.accept().await.unwrap();
+        let server = TcpStream::connect(server).await.unwrap();
+        let (mut from_client, mut to_client) = client.into_split();
+        let (mut from_server, mut to_server) = server.into_split();
+        let replies =
+            tokio::spawn(async move { tokio::io::copy(&mut from_server, &mut to_client).await });
+        let _ = tokio::io::copy(&mut from_client, &mut to_server).await;
+        let _ = replies.await;
+        // A connection that the server has closed refuses further bytes.
+        while to_server.write_all(&[0]).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    (address, held)
+}
+
 /// A RIFF/WAVE file of one channel.
 pub fn wav(format: u16, rate: u32, bits: u16, data: &[u8]) -> Vec<u8> {
     let mut bytes = Vec::new();

@@ -117,7 +117,8 @@ impl RivaSpeechRecognition for RivaService {
 /// `NOT_SERVING` and every open stream finalizes as if its client had
 /// half-closed. Whatever is still running `grace` later ends with
 /// `UNAVAILABLE`. A closing connection discards what its client still sends,
-/// for at most five seconds, so that no reply is lost to a connection reset.
+/// so that no reply is lost to a connection reset. It does so for at most five
+/// seconds, and never after the grace has ended.
 /// The session factory must stay usable until this returns.
 pub async fn serve(
     frontend: Arc<Frontend>,
@@ -156,8 +157,12 @@ pub async fn serve(
                 .await;
         }
     };
+    let grace_ended = CancellationToken::new();
     // A client may still be sending as its connection closes.
-    let connections = TcpListenerStream::new(listener).map(|stream| stream.map(Lingering::new));
+    let connections = TcpListenerStream::new(listener).map({
+        let grace_ended = grace_ended.clone();
+        move |stream| stream.map(|stream| Lingering::new(stream, grace_ended.clone()))
+    });
     let serve = Server::builder()
         .http2_keepalive_interval(config.grpc_keepalive_seconds.map(seconds))
         .add_service(service)
@@ -169,7 +174,6 @@ pub async fn serve(
 
     // The grace bounds every stream and file, not only the gRPC calls: the
     // listener can finish while an HTTP session still runs.
-    let grace_ended = CancellationToken::new();
     let grace_timer = tokio::spawn({
         let grace_ended = grace_ended.clone();
         async move {
