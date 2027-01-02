@@ -209,8 +209,8 @@ unmatched `ValueError` is `invalid_config_field` (core's own `ValueError` handle
 `internal`. A returned `ErrorResponse` is projected by its HTTP status
 as in the file-route section. On the route, the owner re-raises core's exceptions from the route
 handler, so they go to core's own application exception handlers and keep core's shape. The refusal
-at shutdown is the exception to this: core's handler would answer 500, so the route answers its own
-503 `service_unavailable`.
+at shutdown and `EngineDeadError` are the exceptions to this: core's handlers would answer 500, so
+the route answers its own 503 `service_unavailable`.
 
 ## Code meanings
 

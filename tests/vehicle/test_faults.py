@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from types import SimpleNamespace
 
 import grpc
 import pytest
@@ -454,6 +455,530 @@ async def test_engine_death_on_the_file_path_is_not_escalated(
         )
     assert plugin.fault is None
     assert state.request_shutdown.calls == 0
+
+
+# ----------------------------------------------------- death of the engine
+
+
+async def _file_call(app, plugin, surface, helpers):
+    """Send one file; return its HTTP or gRPC status and its details."""
+    from support.asgi import asgi_http
+    from support.audio import pcm16_bytes, pcm16_sine
+
+    if surface == "route":
+        body, headers = helpers.file_request_body()
+        response = await asgi_http(
+            app, "POST", helpers.file_route(), headers=headers, body=body
+        )
+        return response.status, response.body.decode()
+    outcome = await recognize(
+        plugin.servicer, recognize_request(pcm16_bytes(pcm16_sine(0.5)))
+    )
+    return outcome.status, outcome.details
+
+
+# @spec ING-EP-120
+async def test_the_engine_watch_reports_a_death_once(clock) -> None:
+    from vllm_riva_frontend.engine_exit import EngineExit, EngineWatch
+
+    errored, deaths = False, []
+    watch = EngineWatch(lambda: errored, lambda: deaths.append(1), clock)
+    registry = SimpleNamespace(engine_watch=watch)
+    watch.start()
+    call = EngineExit(registry, clock)
+    assert call.pending == {watch.gone} and call.clip(None) is None
+    await clock.advance(1.0)
+    assert not watch.gone.done()
+    errored = True
+    await clock.advance(1.0)
+    assert watch.gone.done() and deaths == [1]
+    assert call.pending == set() and not call.expired
+    assert call.clip(None) == call.deadline == clock.monotonic() + 1.0
+    assert call.clip(clock.monotonic() + 0.5) == clock.monotonic() + 0.5
+    await clock.advance(1.0)
+    assert call.expired and watch.dead() and deaths == [1]
+    assert EngineExit(SimpleNamespace(), clock).pending == set()
+
+
+# @spec ING-EP-120
+async def test_an_ended_engine_watch_asks_no_more(clock) -> None:
+    from vllm_riva_frontend.engine_exit import EngineWatch
+
+    asked: list[int] = []
+    watch = EngineWatch(lambda: bool(asked.append(1)), list, clock)
+    watch.start()
+    watch.stop()
+    await clock.advance(5.0)
+    assert asked == [1] and not watch.dead() and asked == [1]
+
+
+# @spec ING-EP-120, ING-EP-065, ING-EP-045
+async def test_engine_death_closes_admission_and_requests_no_shutdown(
+    started, clock
+) -> None:
+    """No request has to arrive: the watch's timer finds the death."""
+    plugin, state = started
+    plugin.engine_client.die()
+    await clock.advance(1.0)
+    assert plugin.admission_open is False
+    assert plugin.fault is not None
+    assert plugin.ready(state) is False
+    assert state.request_shutdown.calls == 0, "core's watchdog ends the server"
+
+
+# @spec ING-EP-120, ING-ADM-018
+@pytest.mark.parametrize("surface", ["route", "recognize", "stream"])
+async def test_an_arrival_is_refused_as_soon_as_the_engine_is_dead(
+    surface,
+    started,
+    test_app,
+    fake_factory,
+    fake_transcription,
+    clock,
+    helpers,
+) -> None:
+    """The clock does not move: no timer has run."""
+    plugin, _ = started
+    plugin.engine_client.die()
+    if surface == "stream":
+        run = helpers.stream(plugin, plugin.clock, config_request())
+        await helpers.settle_until(clock, lambda: run.done)
+        run.assert_status(grpc.StatusCode.UNAVAILABLE, "service_unavailable")
+    else:
+        status, details = await _file_call(test_app, plugin, surface, helpers)
+        assert status in (503, grpc.StatusCode.UNAVAILABLE)
+        assert "service_unavailable: " in details
+    assert fake_transcription.calls == [] and fake_factory.leases == []
+    assert plugin.fault is not None
+
+
+# @spec ING-EP-120
+async def test_an_engine_that_core_stopped_is_not_a_fault(
+    started, clock
+) -> None:
+    """At a zero drain budget core stops the engine and calls no drain."""
+    plugin, state = started
+    state.draining = True
+    plugin.engine_client.die()
+    await clock.advance(1.0)
+    await clock.advance(1.0)
+    assert plugin.fault is None
+
+
+# @spec ING-EP-120, ING-EP-093
+@pytest.mark.parametrize("surface", ["route", "recognize", "stream"])
+async def test_a_call_on_an_engine_that_core_stopped_ends_before_stop(
+    surface, started, test_app, fake_transcription, fake_factory, clock, helpers
+) -> None:
+    """Zero drain budget: the HTTP server waits for its requests first.
+
+    Core calls ``stop`` only after that wait, so the call must end without it.
+    """
+    plugin, state = started
+    block = Block()
+    if surface == "stream":
+        fake_factory.script("open", block)
+        run = helpers.stream(plugin, plugin.clock, config_request())
+    else:
+        fake_transcription.script(block)
+        call = asyncio.ensure_future(
+            _file_call(test_app, plugin, surface, helpers)
+        )
+    await helpers.settle_until(clock, block.entered.is_set)
+    state.draining = True
+    plugin.engine_client.die()
+    for _ in range(4):
+        await clock.advance(1.0)
+    if surface == "stream":
+        await helpers.settle_until(clock, lambda: run.done)
+        run.assert_status(grpc.StatusCode.UNAVAILABLE, "service_unavailable")
+    else:
+        status, details = await asyncio.wait_for(call, 5.0)
+        assert status in (503, grpc.StatusCode.UNAVAILABLE)
+        assert "service_unavailable: the engine is dead" in details
+    await helpers.settle_until(clock, lambda: not plugin.registry.records)
+    assert plugin.file_gate.in_flight == 0
+    assert plugin.fault is None
+
+
+# @spec ING-EP-120, ING-EP-093
+async def test_stop_ends_what_an_engine_that_core_stopped_left_waiting(
+    started, fake_transcription, clock, helpers
+) -> None:
+    """Zero drain budget: no abort can end the call, so ``stop`` cancels it."""
+    from support.audio import pcm16_bytes, pcm16_sine
+
+    plugin, state = started
+    block = Block()
+    fake_transcription.script(block)
+    call = asyncio.ensure_future(
+        recognize(
+            plugin.servicer, recognize_request(pcm16_bytes(pcm16_sine(0.5)))
+        )
+    )
+    await helpers.settle_until(clock, block.entered.is_set)
+    state.draining = True
+    plugin.engine_client.die()
+    await helpers.drive(clock, plugin.stop(state))
+    context = (await asyncio.gather(call, return_exceptions=True))[0]
+    assert context is not None
+    assert not plugin.registry.records and plugin.ingress.count == 0
+    assert plugin.file_gate.in_flight == 0
+    assert plugin.fault is None
+
+
+# @spec ING-EP-120, ING-FILE-053
+@pytest.mark.parametrize(
+    "frontend_options", [{"max_concurrent_files": 1}], indirect=True
+)
+async def test_a_file_that_waits_for_its_place_is_refused_at_the_death(
+    started, test_app, fake_transcription, clock, helpers
+) -> None:
+    """The place it waits for is held by a call the dead engine left."""
+    plugin, _ = started
+    block = Block(delay_cancel=True)
+    fake_transcription.script(block)
+    first = asyncio.ensure_future(
+        _file_call(test_app, plugin, "route", helpers)
+    )
+    await helpers.settle_until(clock, block.entered.is_set)
+    second = asyncio.ensure_future(
+        _file_call(test_app, plugin, "recognize", helpers)
+    )
+    await helpers.settle_until(clock, lambda: plugin.file_gate.waiting == 1)
+    plugin.engine_client.die()
+    await clock.advance(1.0)
+    status, details = await asyncio.wait_for(second, 5.0)
+    assert status is grpc.StatusCode.UNAVAILABLE
+    assert "service_unavailable: the engine is dead" in details
+    assert len(fake_transcription.calls) == 1
+    await clock.advance(1.0)
+    assert (await asyncio.wait_for(first, 5.0))[0] == 503
+    assert plugin.file_gate.in_flight == 1, "held until the call has ended"
+    block.release()
+    await clock.advance(1.0)
+    await helpers.settle_until(clock, lambda: not plugin.registry.records)
+    assert plugin.file_gate.in_flight == 0
+
+
+# @spec ING-EP-120, ING-FILE-053
+@pytest.mark.parametrize(
+    "frontend_options", [{"max_concurrent_files": 1}], indirect=True
+)
+async def test_a_place_freed_before_the_death_is_seen_starts_no_call(
+    started, test_app, fake_transcription, clock, helpers
+) -> None:
+    """The engine dies and the first call ends before the timer asks."""
+    plugin, _ = started
+    block = Block()
+    fake_transcription.script(block)
+    first = asyncio.ensure_future(
+        _file_call(test_app, plugin, "recognize", helpers)
+    )
+    await helpers.settle_until(clock, block.entered.is_set)
+    second = asyncio.ensure_future(
+        _file_call(test_app, plugin, "route", helpers)
+    )
+    await helpers.settle_until(clock, lambda: plugin.file_gate.waiting == 1)
+    plugin.engine_client.die()
+    block.release()
+    await asyncio.wait_for(first, 5.0)
+    status, details = await asyncio.wait_for(second, 5.0)
+    assert status == 503
+    assert "service_unavailable: the engine is dead" in details
+    assert len(fake_transcription.calls) == 1
+    assert plugin.file_gate.in_flight == 0
+
+
+# @spec ING-EP-120, ING-FILE-078
+@pytest.mark.parametrize(
+    ("surface", "status"),
+    [("route", 504), ("recognize", grpc.StatusCode.DEADLINE_EXCEEDED)],
+)
+async def test_an_answer_already_decided_does_not_wait_for_a_dead_engine(
+    surface, status, started, test_app, fake_transcription, clock, helpers
+) -> None:
+    """The call times out, the engine dies, and the call resists its end."""
+    plugin, _ = started
+    block = Block(delay_cancel=True)
+    fake_transcription.script(block)
+    call = asyncio.ensure_future(_file_call(test_app, plugin, surface, helpers))
+    await helpers.settle_until(clock, block.entered.is_set)
+    await clock.advance(plugin.config.file_execution_timeout)
+    plugin.engine_client.die()
+    try:
+        await clock.advance(1.0)
+        assert plugin.registry.engine_watch.dead() and not call.done()
+        await clock.advance(1.0)
+        await clock.settle()
+        assert call.done() and call.result()[0] == status
+        assert plugin.file_gate.in_flight == 1, "held until the call has ended"
+    finally:
+        block.release()
+    await clock.advance(1.0)
+    await helpers.settle_until(clock, lambda: not plugin.registry.records)
+    assert plugin.file_gate.in_flight == 0
+
+
+# @spec ING-EP-120, ING-FILE-068
+async def test_an_abort_that_the_death_leaves_waiting_holds_no_permit(
+    started, fake_transcription, monkeypatch, clock, helpers
+) -> None:
+    from support.audio import pcm16_bytes, pcm16_sine
+
+    plugin, _ = started
+    block, aborting = Block(), asyncio.Event()
+    fake_transcription.script(block)
+
+    async def abort(request_id: str) -> None:
+        aborting.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(plugin.engine_client, "abort", abort)
+    call = asyncio.ensure_future(
+        recognize(
+            plugin.servicer, recognize_request(pcm16_bytes(pcm16_sine(0.5)))
+        )
+    )
+    await helpers.settle_until(clock, block.entered.is_set)
+    call.cancel()
+    await helpers.settle_until(clock, aborting.is_set)
+    plugin.engine_client.die()
+    await clock.advance(1.0)
+    await clock.advance(1.0)
+    await helpers.settle_until(clock, lambda: not plugin.registry.records)
+    assert plugin.file_gate.in_flight == 0
+    await asyncio.wait({call})
+
+
+# @spec ING-EP-120, ING-EP-067
+async def test_a_collection_in_progress_does_not_hide_the_death(
+    started, fake_factory, monkeypatch, clock
+) -> None:
+    plugin, _ = started
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def drain(deadline: float) -> list[BaseException]:
+        entered.set()
+        await release.wait()
+        return []
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fake_factory, "drain", drain)
+        await clock.advance(1.0)
+        assert entered.is_set()
+        plugin.engine_client.die()
+        await clock.advance(1.0)
+        assert plugin.fault is not None and not plugin.admission_open
+        release.set()
+        await clock.settle()
+
+
+# @spec ING-EP-120, ING-FILE-077
+@pytest.mark.parametrize("delay_cancel", [False, True])
+@pytest.mark.parametrize("surface", ["route", "recognize"])
+async def test_a_file_call_the_dead_engine_will_not_end_is_answered_503(
+    surface,
+    delay_cancel,
+    started,
+    test_app,
+    fake_transcription,
+    clock,
+    helpers,
+) -> None:
+    plugin, state = started
+    # Core never ends the call; with ``delay_cancel`` its cancellation is slow.
+    block = Block(delay_cancel=delay_cancel)
+    fake_transcription.script(block)
+    call = asyncio.ensure_future(_file_call(test_app, plugin, surface, helpers))
+    await helpers.settle_until(clock, block.entered.is_set)
+    plugin.engine_client.die()
+    await clock.advance(1.0)
+    assert not call.done(), "core gets a period to deliver what it received"
+    await clock.advance(1.0)
+    status, details = await asyncio.wait_for(call, 5.0)
+    assert status in (503, grpc.StatusCode.UNAVAILABLE)
+    assert "service_unavailable: the engine is dead" in details
+    if delay_cancel:
+        assert plugin.ingress.count == 1, "held until the call has ended"
+        block.release()
+        await clock.advance(1.0)
+    await helpers.settle_until(clock, lambda: not plugin.registry.records)
+    assert plugin.ingress.count == 0
+    assert plugin.engine_client.aborted == [], "no engine is left to abort at"
+    assert state.request_shutdown.calls == 0
+
+
+# @spec ING-EP-120, ING-FILE-077
+async def test_an_event_pull_the_dead_engine_will_not_end_is_ended(
+    started, test_app, fake_transcription, clock, helpers
+) -> None:
+    """Core submits an event stream's request at the first pull."""
+    from support.asgi import asgi_http
+    from support.fake_transcription import EventStream
+
+    plugin, _ = started
+    block = Block()
+    events = EventStream(["data: never\n\n"], blocks={0: block})
+    fake_transcription.script(Return(events))
+    body, headers = helpers.file_request_body(stream="true")
+    call = asyncio.ensure_future(
+        asgi_http(
+            test_app, "POST", helpers.file_route(), headers=headers, body=body
+        )
+    )
+    await helpers.settle_until(clock, block.entered.is_set)
+    plugin.engine_client.die()
+    await clock.advance(1.0)
+    await clock.advance(1.0)
+    response = await asyncio.wait_for(call, 5.0)
+    assert response.status == 200, "the headers had left"
+    text = response.body.decode()
+    assert "service_unavailable: the engine is dead" in text
+    assert text.endswith("data: [DONE]\n\n")
+    await helpers.settle_until(clock, lambda: not plugin.registry.records)
+
+
+# @spec ING-EP-120
+async def test_a_file_result_received_before_the_death_is_delivered(
+    started, test_app, fake_transcription, clock, helpers
+) -> None:
+    """Core can hold the rest of a result: pulls after the death count."""
+    from support.asgi import asgi_http
+    from support.fake_transcription import EventStream
+
+    plugin, _ = started
+    block = Block()
+    sent = ["data: one\n\n", "data: two\n\n", "data: [DONE]\n\n"]
+    fake_transcription.script(Return(EventStream(sent, blocks={0: block})))
+    body, headers = helpers.file_request_body(stream="true")
+    call = asyncio.ensure_future(
+        asgi_http(
+            test_app, "POST", helpers.file_route(), headers=headers, body=body
+        )
+    )
+    await helpers.settle_until(clock, block.entered.is_set)
+    plugin.engine_client.die()
+    await clock.advance(1.0)
+    assert plugin.fault is not None
+    block.release()
+    response = await asyncio.wait_for(call, 5.0)
+    assert response.body.decode() == "".join(sent)
+
+
+# @spec ING-EP-120, ING-FILE-035
+async def test_an_event_pull_that_raises_engine_dead_ends_with_503(
+    started, test_app, fake_transcription, helpers
+) -> None:
+    from support.asgi import asgi_http
+    from support.fake_transcription import EventStream
+    from vllm.v1.engine.exceptions import EngineDeadError
+
+    block = Block(then=Raise(EngineDeadError()))
+    fake_transcription.script(
+        Return(EventStream(["data: never\n\n"], blocks={0: block}))
+    )
+    block.release()
+    body, headers = helpers.file_request_body(stream="true")
+    response = await asgi_http(
+        test_app, "POST", helpers.file_route(), headers=headers, body=body
+    )
+    text = response.body.decode()
+    assert "service_unavailable: the engine is dead" in text
+    assert '"code": 503' in text and text.count("[DONE]") == 1
+
+
+# @spec ING-EP-120
+@pytest.mark.parametrize("surface", ["route", "recognize"])
+async def test_a_file_call_that_core_cancels_at_the_death_is_answered_503(
+    surface, started, test_app, fake_transcription, helpers
+) -> None:
+    """Closing core's sockets cancels what waits on them."""
+    plugin, _ = started
+    block = Block(then=Raise(asyncio.CancelledError()))
+    fake_transcription.script(block)
+    call = asyncio.ensure_future(_file_call(test_app, plugin, surface, helpers))
+    await helpers.until(block.entered.is_set)
+    plugin.engine_client.die()
+    block.release()
+    status, details = await asyncio.wait_for(call, 5.0)
+    assert status in (503, grpc.StatusCode.UNAVAILABLE)
+    assert "service_unavailable: the engine is dead" in details
+
+
+# @spec ING-EP-120, ING-FILE-077
+async def test_cleanup_of_an_aborted_file_ends_when_the_engine_is_gone(
+    started, fake_transcription, clock, helpers
+) -> None:
+    """The client left first, so the cleanup already retries its abort."""
+    from support.audio import pcm16_bytes, pcm16_sine
+
+    plugin, _ = started
+    block = Block()
+    fake_transcription.script(block)
+    call = asyncio.ensure_future(
+        recognize(
+            plugin.servicer, recognize_request(pcm16_bytes(pcm16_sine(0.5)))
+        )
+    )
+    await helpers.settle_until(clock, block.entered.is_set)
+    call.cancel()
+    await helpers.settle_until(clock, lambda: plugin.engine_client.aborted)
+    assert plugin.registry.records
+    plugin.engine_client.die()
+    await clock.advance(1.0)
+    await clock.advance(1.0)
+    await helpers.settle_until(clock, lambda: not plugin.registry.records)
+    assert plugin.ingress.count == 0
+    await asyncio.wait({call})
+
+
+# @spec ING-EP-120
+@pytest.mark.parametrize("call", ["open", "feed"])
+async def test_a_stream_call_the_dead_engine_will_not_end_is_unavailable(
+    call, started, fake_factory, clock, helpers
+) -> None:
+    plugin, state = started
+    block = Block()
+    if call == "open":
+        fake_factory.script("open", block)
+        run = helpers.stream(
+            plugin, plugin.clock, config_request(), helpers.audio_message()
+        )
+    else:
+        run, lease = await helpers.stream_with_lease(
+            plugin, fake_factory, clock
+        )
+        lease.script("feed", block)
+        run.requests.push(helpers.audio_message())
+    await helpers.settle_until(clock, block.entered.is_set)
+    plugin.engine_client.die()
+    await clock.advance(1.0)
+    assert not run.done
+    await clock.advance(1.0)
+    await helpers.settle_until(clock, lambda: run.done)
+    run.assert_status(grpc.StatusCode.UNAVAILABLE, "service_unavailable")
+    assert state.request_shutdown.calls == 0
+
+
+# @spec ING-EP-120
+@pytest.mark.parametrize("name", ["abort", "release"])
+async def test_a_stream_cleanup_call_does_not_wait_for_the_dead_engine(
+    name, started, fake_factory, clock, helpers
+) -> None:
+    plugin, _ = started
+    run, lease = await helpers.stream_with_lease(plugin, fake_factory, clock)
+    block = Block()
+    lease.script(name, block)
+    run.requests.close()  # a client that half-closes finalizes, then releases
+    if name == "abort":
+        lease.script("flush", Raise(failed("engine_dead")))
+    await helpers.settle_until(clock, block.entered.is_set)
+    plugin.engine_client.die()
+    await clock.advance(1.0)
+    await clock.advance(1.0)
+    await helpers.settle_until(clock, lambda: run.done)
+    run.assert_status(grpc.StatusCode.UNAVAILABLE, "service_unavailable")
 
 
 # @spec ING-EP-111

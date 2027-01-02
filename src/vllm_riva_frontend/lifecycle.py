@@ -52,7 +52,8 @@ from vllm_riva_frontend.config import (
     parse_config,
     read_capacity,
 )
-from vllm_riva_frontend.errors import ErrorCatalog, catalog
+from vllm_riva_frontend.engine_exit import EngineWatch
+from vllm_riva_frontend.errors import ErrorCatalog, catalog, engine_dead
 from vllm_riva_frontend.operational import operational_endpoints
 
 __all__ = [
@@ -207,7 +208,8 @@ class OwnerRegistry:
     ``torn_down`` (``stop`` began), ``drain_deadline`` (``D``, only while a
     ``drain`` call runs its graceful work), ``send_bounds_passed`` (every
     send bound counts as passed, ING-EP-110), ``shutdown_trigger`` once
-    raised, and ``escalate`` for a failure that escalates.
+    raised, ``engine_watch`` from ``start`` on (ING-EP-120), and ``escalate``
+    for a failure that escalates.
     """
 
     # @spec ING-EP-106
@@ -223,6 +225,7 @@ class OwnerRegistry:
         self.send_bounds_passed = False
         self.shutdown_trigger: ShutdownTrigger | None = None
         self.on_fault: Callable[[BaseException], None] | None = None
+        self.engine_watch: EngineWatch | None = None
 
     @property
     def records(self) -> Mapping[int, OwnerRecord]:
@@ -1196,8 +1199,41 @@ class RivaFrontendPlugin:
         self.catalog = catalog()
 
     def _core_serving(self) -> bool:
-        """Whether core has not set ``state.draining``."""
-        return not getattr(self.state, "draining", False)
+        """Whether core has not set ``state.draining`` and its engine lives."""
+        return not getattr(self.state, "draining", False) and not (
+            self._engine_is_dead()
+        )
+
+    def _engine_is_dead(self) -> bool:
+        watch = None if self.registry is None else self.registry.engine_watch
+        return watch is not None and watch.dead()
+
+    # @spec ING-EP-120
+    def _engine_errored(self) -> bool:
+        """Whether core's engine is gone: it died, or core has stopped it."""
+        return getattr(self.engine_client, "errored", False) is True
+
+    # @spec ING-EP-120
+    def _on_engine_death(self) -> None:
+        """Record the fault and close admission.
+
+        Core's own watchdog ends the server, unless the operator has core keep
+        it alive, so this requests no shutdown. There is no fault to record
+        when core has stopped the engine itself. It does that after ``drain``,
+        which ends the watch, or, at a zero drain budget, while it drains
+        without a ``drain`` call. The HTTP server then waits for its requests
+        before ``stop`` begins, so the calls left waiting must end here.
+        """
+        stopped_by_core = self.torn_down or (
+            getattr(self.state, "draining", False) and not self.draining
+        )
+        if not stopped_by_core:
+            if self.fault is None:
+                self.fault = engine_dead()
+            logger.error("%s: the engine is dead; admission closes", PLUGIN_KEY)
+        self._close_admission()
+        if self.file_gate is not None:
+            self.file_gate.refuse_waiters(engine_dead)
 
     # @spec ING-EP-069, ING-EP-064, ING-EP-076
     async def _discover_factory(
@@ -1326,6 +1362,11 @@ class RivaFrontendPlugin:
             self.listener_monitor = asyncio.ensure_future(monitor.run())
             self.ingress.open()
             self._serving = True
+            watch = EngineWatch(
+                self._engine_errored, self._on_engine_death, self.clock
+            )
+            self.registry.engine_watch = watch
+            watch.start()
             if not getattr(state, "draining", False):
                 await self._set_health(_SERVING)
         except BaseException as failure:
@@ -1339,6 +1380,7 @@ class RivaFrontendPlugin:
         """Undo a failed ``start``: no listener exit here is a fault."""
         self._serving = False
         self._listener_closing = True
+        self._end_watch()
         if self.ingress is not None:
             self.ingress.close()
         supervisors = [
@@ -1751,12 +1793,18 @@ class RivaFrontendPlugin:
         self._listener_stopped = stopped
         return stopped
 
+    def _end_watch(self) -> None:
+        if self.registry is not None and self.registry.engine_watch is not None:
+            self.registry.engine_watch.stop()
+
     async def _end_collector(self, deadline: float = math.inf) -> bool:
         """Signal the fault collector to end and await it, uncancelled.
 
         The wait ends at ``deadline`` at the latest (the graceful work's
-        ``D``); returns whether the collector has ended.
+        ``D``); returns whether the collector has ended. No owner is left
+        then, so the watch of the engine ends with it.
         """
+        self._end_watch()
         task = self.fault_collector
         if task is None or task.done():
             return True

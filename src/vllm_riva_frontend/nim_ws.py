@@ -317,9 +317,7 @@ def _ending(
     cause = owner.cause if owner is not None else None
     phase = None if cause is None else cause.phase
     shutdown = phase in _SHUTDOWN_PHASES or (
-        owner is not None
-        and owner.shutdown_observed
-        and owner.finalization != "client"
+        owner is not None and owner.shutdown_mode
     )
     if code == "service_unavailable":
         if shutdown:

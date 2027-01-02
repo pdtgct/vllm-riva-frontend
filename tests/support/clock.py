@@ -231,8 +231,13 @@ async def until(
     """Yield to the loop until ``condition()`` holds (bounded real time)."""
 
     async def poll() -> None:
-        while not condition():
+        for _ in range(1000):
+            if condition():
+                return
             await asyncio.sleep(0)
+        # What is left may wait for a thread: a busy loop would starve it.
+        while not condition():
+            await asyncio.sleep(0.001)
 
     try:
         await asyncio.wait_for(poll(), timeout)

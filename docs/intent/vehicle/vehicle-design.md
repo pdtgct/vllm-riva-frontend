@@ -787,10 +787,35 @@ waiting, the session is handed to the factory's own cleanup, and any resulting r
 reaches the collector like any other (session leaf).
 
 Engine death on core's file path is covered by core's own engine watchdog and error handling, not
-by the frontend's escalation: such a file request ends in core's serving, which core already
-reports as an error and which starts core's own shutdown. A file on the session path (files leaf)
-runs on the factory's file call, outside core's serving, so its engine death escalates as a
-stream's does. The frontend's other triggers concern the stream path and its own listener.
+by the frontend's escalation: core's watchdog starts core's own shutdown. A file on the session
+path (files leaf) runs on the factory's file call, outside core's serving, so its engine death
+escalates as a stream's does. The frontend's other triggers concern the stream path and its own listener.
+
+When the engine dies, core raises `EngineDeadError` from the requests it has registered and from
+every later call. It does not end a call that still waits for the engine's answer, such as the
+admission of a stream or a file: the caller would wait for its own time limit. The plugin
+therefore reads core's `engine_client.errored` whenever it decides whether to admit an owner, and
+every second on a timer of its clock, which needs no task and does not wait for a collection in
+progress:
+
+1. The first time it is true, the plugin records a fault and closes admission for good, so new
+   owners are refused at once, and so are the files that wait for a place in the file gate. It does
+   not ask core to shut down: core's watchdog does, and an
+   operator can have core keep the server alive.
+2. A call that is still in flight one second later, or one second after it began, ends with
+   `service_unavailable`. In that second core can deliver what the engine sent before it died, so a
+   result that has arrived, or the events of a stream that core still holds, reach the client. The
+   owner cancels the call, since no engine is left to abort at. The same bound covers the calls of a
+   stream's cleanup, and the wait for a cancelled call that does not end.
+
+Core stops its engine itself at the end of a shutdown, and `errored` is then true as well. After a
+`drain` call the watch has ended. At a zero drain budget core calls no `drain`: it sets
+`state.draining` and stops the engine. The plugin then records no fault, but it ends the calls left
+waiting as after a death. It cannot leave them to `stop`, because the HTTP server waits for its
+requests to end before core calls `stop`.
+
+Core learns of the death when the engine's process exits. While a failed engine process is still
+shutting down, neither core nor the frontend can tell it from a busy one.
 
 ## Configuration
 
@@ -1005,7 +1030,7 @@ The guide also sets:
 | Memory bound | `max_file_owners` times the body bound plus per-stream bounds, default file sub-cap modest | Unbounded waiters | The bound is stated so operators can size memory; the defaults keep it near half a gigabyte |
 | Data parallel | Refused when above 1 | Support per-rank ports | The model requires parallel sizes of 1; slots and active limit are per engine |
 | Tiny deployments | Files disabled with a warning when no cap is configured and capacity is below 2; the route stays registered and refuses with 501; an explicit failing cap fails startup | Always fail; remove the route | A one-slot server is valid for streams only; an operator who configured files expects them |
-| File-path engine death | Core's watchdog on core's file path; frontend escalation on the session path | Frontend escalation on both | A file request on core's path lives in core's serving, which already reports it; the session path's file call does not |
+| File-path engine death | Core's watchdog on core's file path, with the calls in flight ended by the frontend; frontend escalation on the session path | Frontend escalation on both | A file request on core's path lives in core's serving, which already reports it; the session path's file call does not |
 | `pin` provenance | May be a commit SHA | Refuse all bare hex | The rule exists to keep registry identities out; a commit SHA is the deployment's own identifier |
 | Interpreter range | The range vLLM declares, with a fail-closed gate | A range chosen by the frontend | The plugin runs in vLLM's interpreter; a narrower range excludes supported hosts |
 | Served identity | `model_name()` once, primary identity only on Riva and Realtime | Accept every alias | Riva clients read one name from the listing; the registry is the sole authority for it |

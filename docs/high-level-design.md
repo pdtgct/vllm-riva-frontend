@@ -273,7 +273,9 @@ owners from the moment core sets it, before or without a `drain` call.
   have been sent, and the collector escalates it to shutdown like any retained fault; `engine_dead`
   remains a direct escalation trigger. An `engine_dead` failure from any call, a collected fault, or
   an unexpected listener exit withdraws readiness and calls `state.request_shutdown()` (an orderly
-  restart, not a latch). `drain` and `stop` signal the collector to end (it is never cancelled, so a
+  restart, not a latch). The frontend also watches whether core's engine is dead; when it is, it
+  refuses new work and ends the calls that still wait for the engine with `service_unavailable`.
+  `drain` and `stop` signal the collector to end (it is never cancelled, so a
   call in progress is not lost), and `stop` cancels and awaits the listener monitor. `ready` reads
   attributes only, including `state.draining`, so it reports not ready from the moment core begins
   draining.

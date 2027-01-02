@@ -49,7 +49,13 @@ from typing import Any, Protocol, TypeVar, runtime_checkable
 import numpy as np
 import numpy.typing as npt
 
-from .errors import FrontendError, project_seam_error, seam_error
+from .engine_exit import EngineExit
+from .errors import (
+    FrontendError,
+    engine_dead,
+    project_seam_error,
+    seam_error,
+)
 
 T = TypeVar("T")
 
@@ -600,6 +606,12 @@ def _close(awaitable: object) -> None:
 # -------------------------------------------------------------------- owner
 
 
+def _engine_dead(phase: str) -> Cause:
+    """The cause of a call that the dead engine left waiting."""
+    error = engine_dead()
+    return Cause(error.code, phase, error=error)
+
+
 # @spec ING-LIFE-063, ING-LIFE-056, ING-CORE-009, ING-CORE-032, ING-CORE-018
 class StreamOwner:
     """The one serialized owner of one live stream.
@@ -733,6 +745,11 @@ class StreamOwner:
     def shutdown_observed(self) -> bool:
         """Whether the shutdown trigger reached this owner."""
         return self._trigger is not None
+
+    @property
+    def shutdown_mode(self) -> bool:
+        """Whether the trigger came before any cause and finalization."""
+        return self._shutdown
 
     @property
     def trigger_taken(self) -> asyncio.Future[None] | None:
@@ -921,7 +938,7 @@ class StreamOwner:
             "open", "open", lambda: self._opener(locale=locale, **options)
         )
         if self._cause is None and task.cancelled():
-            self._select(Cause("service_unavailable", "shutdown"))
+            self._select(self._cancelled_inside("factory"))
         elif self._cause is None and task.exception() is not None:
             error = task.exception()
             assert error is not None
@@ -1231,10 +1248,13 @@ class StreamOwner:
 
         The first deadline to expire selects its cause and the cleanup task
         cancels the call; a cause selected elsewhere does the same. The
-        shutdown trigger only clips the wait to ``D``. Once a cause stands,
-        the call's settlement is awaited only until the cleanup answers the
-        stream, so the caller may return with the call still running.
+        shutdown trigger only clips the wait to ``D``. A call that the dead
+        engine left waiting selects its cause in the same way (ING-EP-120).
+        Once a cause stands, the call's settlement is awaited only until the
+        cleanup answers the stream, so the caller may return with the call
+        still running.
         """
+        engine = EngineExit(self._registry, self._clock)
         while not task.done():
             if self._cause is not None:
                 answer = self._start_cleanup()
@@ -1243,7 +1263,10 @@ class StreamOwner:
                 await self._until({task, answer}, None)
                 continue
             due = self._due(kind)
-            await self._until({task}, None if due is None else due[0])
+            await self._until(
+                {task, *engine.pending},
+                engine.clip(None if due is None else due[0]),
+            )
             if task.done():
                 return
             if (
@@ -1252,6 +1275,9 @@ class StreamOwner:
                 and self._clock.monotonic() >= due[0]
             ):
                 self._select(self._expired(due))
+            elif engine.expired:
+                phase = "factory" if kind == "open" else "engine"
+                self._select(_engine_dead(phase))
 
     def _outcome(
         self, name: str, result: Any, error: BaseException | None
@@ -1289,8 +1315,7 @@ class StreamOwner:
         """Turn a failed call, or a cause selected meanwhile, into the end."""
         if self._cause is None:
             if task.cancelled():
-                # Only the server cancels a call the owner did not.
-                self._select(Cause("service_unavailable", "shutdown"))
+                self._select(self._cancelled_inside("engine"))
             elif task.exception() is not None:
                 self._select(self._failure(task.exception(), "engine"))
         if self._cause is not None:
@@ -1446,16 +1471,22 @@ class StreamOwner:
     async def _settled_within_bound(self, task: asyncio.Future[Any]) -> bool:
         """Whether a cancelled call settles before the cleanup deadline.
 
+        The death of the engine shortens the wait (ING-EP-120).
         An expired deadline still gives the call one turn of the loop to
         act on its cancellation, so a call that settles at once is never
         reported unsettled.
         """
+        engine = EngineExit(self._registry, self._clock)
         while not task.done():
             deadline = self._cleanup_deadline()
-            await self._shielded(self._until({task}, deadline))
+            await self._shielded(
+                self._until({task, *engine.pending}, engine.clip(deadline))
+            )
             if task.done():
                 break
-            if deadline is not None and self._clock.monotonic() >= deadline:
+            if engine.expired or (
+                deadline is not None and self._clock.monotonic() >= deadline
+            ):
                 return False
         return True
 
@@ -1502,12 +1533,17 @@ class StreamOwner:
         # Let the call start and run to its first suspension, whatever the
         # budget left: a spent budget must still hand the session over.
         await self._shielded(asyncio.sleep(0))
-        while not task.done():
+        engine = EngineExit(self._registry, self._clock)
+        while not task.done() and not engine.expired:
             deadline = self._cleanup_deadline()
             if deadline is not None and self._clock.monotonic() >= deadline:
                 break
-            await self._shielded(self._until({task}, deadline))
+            await self._shielded(
+                self._until({task, *engine.pending}, engine.clip(deadline))
+            )
         if not task.done():
+            if engine.expired:
+                self._select(_engine_dead("engine"))
             # The expiry is the cause as it is observed, so a later cleanup
             # failure never replaces it; an already selected cause stands.
             self._select(Cause("internal", "cleanup"))
@@ -1521,6 +1557,8 @@ class StreamOwner:
             # replaces it; an already selected cause stands.
             projected = project_seam_error(error, call=name)
             self._select(Cause(projected.code, "engine", error=projected))
+        elif task.cancelled() and engine.dead:
+            self._select(_engine_dead("engine"))  # core cancelled the call
         elif name == "abort" and task.cancelled():
             # An abort cancelled from outside the owner did not end the
             # session (one the cleanup bound cut short selected above).
@@ -1580,6 +1618,16 @@ class StreamOwner:
             return Cause("internal", phase)
         projected = project_seam_error(error)
         return Cause(projected.code, phase, error=projected)
+
+    def _cancelled_inside(self, phase: str) -> Cause:
+        """The cause of a call that was cancelled, but not by its owner.
+
+        Core cancels what waits on its sockets when its engine dies;
+        otherwise only the server does it, as it shuts down.
+        """
+        if EngineExit(self._registry, self._clock).dead:
+            return _engine_dead(phase)
+        return Cause("service_unavailable", "shutdown")
 
     def _expired(self, due: tuple[float, str]) -> Cause:
         deadline, phase = due

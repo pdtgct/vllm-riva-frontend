@@ -242,22 +242,30 @@ async def test_route_passes_cores_raised_validation_error_through(
     assert "bad value" in error["message"]
 
 
-# @spec ING-FILE-066
+# @spec ING-FILE-066, ING-ERR-009
 @pytest.mark.parametrize("stream", ["false", "true"])
-async def test_route_answers_cores_shutdown_refusal_with_503(
-    stream, started, test_app, fake_transcription
+@pytest.mark.parametrize("failure", ["shutdown", "dead"])
+async def test_route_answers_a_failure_another_server_can_take_with_503(
+    failure, stream, started, test_app, fake_transcription
 ) -> None:
-    """Core's own handler would answer it with 500."""
-    fake_transcription.script(
-        Raise(_generate_error(Exception("Server shutting down")))
-    )
+    """Core's own handlers would answer both with 500."""
+    from vllm.v1.engine.exceptions import EngineDeadError
+
+    raised, detail = {
+        "shutdown": (
+            _generate_error(Exception("Server shutting down")),
+            "the server is shutting down",
+        ),
+        "dead": (EngineDeadError(), "the engine is dead"),
+    }[failure]
+    fake_transcription.script(Raise(raised))
     form = _form()
     form["data"]["stream"] = stream
     async with _client(test_app) as client:
         response = await client.post(ROUTE, **form)
     assert response.status_code == 503
     assert response.json()["error"] == {
-        "message": "service_unavailable: the server is shutting down",
+        "message": f"service_unavailable: {detail}",
         "type": "ServiceUnavailableError",
         "param": None,
         "code": 503,

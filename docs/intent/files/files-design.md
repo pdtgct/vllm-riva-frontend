@@ -271,7 +271,7 @@ no disconnect, so the minimal scope is sufficient.
 
 The frontend does not rely on core's cancellation handling or on closing generators to stop
 inference. Core aborts the engine request when its awaited call is cancelled, but the owner never
-cancels that call: core decodes audio on an executor thread, so a cancelled await would release the
+cancels that call while the engine lives: core decodes audio on an executor thread, so a cancelled await would release the
 frontend's accounting while the thread still holds the audio; a request can still be submitted to
 the engine after a cancelled await; and for `stream=true` the call has already returned an event
 generator, whose remaining work no cancellation of the call reaches. So on client disconnect,
@@ -283,8 +283,8 @@ the outer generator, is never treated as ending the engine request.
 **Structured ownership.** The route does not rely on core's `with_cancellation` either: it spawns
 a handler task and a disconnect-listener task and cancels the pending one without awaiting it. The
 route's owner task owns the core call (a child task) and the disconnect watcher (a second child).
-Nothing in the frontend cancels the core call or an outstanding pull of its event generator: each
-ends through the engine aborts below, in `drain` and `stop` alike. After a cause is selected no new
+While the engine lives, nothing in the frontend cancels the core call or an outstanding pull of its
+event generator: each ends through the engine aborts below, in `drain` and `stop` alike. After a cause is selected no new
 pull begins; a continuation that takes over inherits an outstanding call or pull, awaits it while
 it repeats the abort, and then sends the final abort and closes the generator.
 
@@ -310,8 +310,14 @@ ends it). Core submits the request to the engine lazily, on the generator's firs
 sent before submission finds nothing and a pull can submit the request between two retries.
 Therefore, once the call has returned and any outstanding pull has finished, the owner sends one
 final awaited abort for the ID, before it closes the generator and before any accounting is
-released. It then cancels the disconnect watcher and, for a returned event generator, closes it with
-`aclose`. Aborting an ID the engine does not know is harmless. The cleanup deadline starts when the
+released. Once the engine is dead no abort can end the call, so the owner cancels the call and any
+outstanding pull instead, again every 250 ms until they have ended, and sends no further abort; a
+request whose call the dead engine left waiting is answered without waiting for its cleanup (vehicle
+leaf, Faults and escalation). A thread in which core still decodes the file of a cancelled call keeps
+that file's memory after the permit is released; once the engine is dead, admission stays closed,
+the gate refuses its queued waiters and a file that receives the permit is refused before its call
+starts, so no other file uses the permit. The owner then cancels the disconnect
+watcher and, for a returned event generator, closes it with `aclose`. Aborting an ID the engine does not know is harmless. The cleanup deadline starts when the
 cause is selected and covers the abort retries, the final abort, the generator's close and the
 children's settlement: `session_cleanup_timeout`, or, for a cause selected during a drain's
 graceful work, the smaller of that and the time left to the drain deadline. The deadline is fixed
@@ -387,9 +393,10 @@ keeps the record, permit, file-owner slot and load count until the frontend's ch
 core-call child have settled. A returned `ErrorResponse` stays a response the frontend delivers
 under `response_send_timeout`.
 
-One exception of core's is not re-raised: its refusal of a file because its engine is shutting down.
-Core's handler would answer 500, and the file has not started, so the route answers its own 503
-`service_unavailable`, which a client can retry (errors leaf, Decisions).
+Two exceptions of core's are not re-raised: its refusal of a file because its engine is shutting
+down, and `EngineDeadError`. Core's handlers would answer 500, and the client has received nothing,
+so the route answers its own 503 `service_unavailable`, which a client can retry (errors leaf,
+Decisions).
 
 ## `Recognize`
 
@@ -425,9 +432,11 @@ applies to `Recognize` from servicer entry, through validation, the gate wait an
 it and `file_execution_timeout` both apply, the earliest wins under the errors leaf's precedence
 rule. Expiry of the bound is
 `request_timeout`; cancellation or deadline expiry aborts the engine request and settles under the
-rules above, the permit being released after settlement, and emits no response. Engine death while a file runs on core's path is core's to
-handle through its own engine watchdog; the frontend does not escalate for it (vehicle leaf). On
-the session path it escalates as a stream's does (The session path).
+rules above, the permit being released after settlement, and emits no response. When the engine
+dies while a file runs on core's path, the file ends with `service_unavailable`: core raises
+`EngineDeadError`, or the plugin ends a call or an event pull that core leaves waiting (vehicle
+leaf, Faults and escalation). Core's own engine watchdog ends the server, so the frontend does not
+escalate. On the session path it escalates as a stream's does (The session path).
 
 **Server-load accounting.** `Recognize` has no HTTP request, so it is outside the server-load
 counter, which reports HTTP load; only the route is counted.
@@ -685,12 +694,12 @@ failure.
 | Request time | `http_body_read_timeout` for the read, `file_execution_timeout` (derived, generous) for core, `response_send_timeout` for each send | Only a read timeout; one total timeout | Every wait of an owner is bounded, so the owner stops waiting to deliver its response within those bounds even when an engine call or reader stalls; the bound ends the waiting, it does not guarantee that the client receives the response; separate bounds keep each generous for its own phase. The bounds limit response waiting, not resource retention: when the handler answers before its children settle, the cleanup continuation keeps the permit, file-owner slot and load count until cooperative settlement ends them, which a stuck engine call can delay without limit (vehicle leaf, `stop(state)`) |
 | Gate wait expiry | `busy` with `authority: load_shed` | `admission_wait_timeout` | The error catalog reserves that code for a bounded wait on an admission queue; the gate is local load control and clients retry it as `busy` |
 | Gate size | Below both the slot count and the active-request limit; files disabled (route stays registered, refuses with 501) when capacity is below 2 and no cap is configured | Equal to the limit | A full gate must leave slots for streams |
-| Ownership of the core call | The route's owner task owns the call and the disconnect watcher; it never cancels the call, aborts the engine ID repeatedly until the call returns, and holds accounting until then | Core's `with_cancellation`; cancelling the call child | The decorator does not await the cancelled child, and cancelling the await leaves core's executor-thread decode holding audio outside the frontend's accounting |
+| Ownership of the core call | The route's owner task owns the call and the disconnect watcher; it cancels the call only once the engine is dead, until then aborts the engine ID repeatedly until the call returns, and holds accounting until the call has ended | Core's `with_cancellation`; cancelling the call child | The decorator does not await the cancelled child, and cancelling the await leaves core's executor-thread decode holding audio outside the frontend's accounting |
 | Stream deadline | Absolute through generator exhaustion | A timeout around `create_transcription` | For `stream=true` the call returns before the work is done |
 | End of the execution deadline | The core call's return, or generator exhaustion for `stream=true`; each send bounded separately | The end of the response | A complete response whose inference finished in time should not become a timeout because a send was slow; the send bound covers its delivery. For `stream=true`, pulls wait on sends, so the deadline includes delivery pacing and a slow reader consumes it |
 | File terminal cause | One cause at operation boundaries; a disconnect observed before any cause wins; otherwise the first of shutdown, deadline or failure; a later disconnect suppresses the response and keeps the recorded cause | Priority by kind; the last cause wins | Racing causes must yield one testable response; a client that left receives nothing either way |
 | Event generator | Advanced and closed by the owner alone, one pull at a time; aborts repeat until any outstanding pull has finished | Close it from the cancelling task | An asynchronous generator cannot be closed while a pull is running, and the pull ends only when the abort reaches the engine |
-| Stopping inference | The route fixes the engine request ID through `X-Request-Id` and calls `abort` itself | Close the generator; cancel the call child | Core aborts on cancellation of its awaited call, which the owner never cancels (its decode runs on an executor thread outside the frontend's accounting); a request can still be submitted after a cancelled await; and a returned event generator is out of that call's reach |
+| Stopping inference | The route fixes the engine request ID through `X-Request-Id` and calls `abort` itself | Close the generator; cancel the call child | Core aborts on cancellation of its awaited call, which the owner never cancels while the engine lives (its decode runs on an executor thread outside the frontend's accounting); a request can still be submitted after a cancelled await; and a returned event generator is out of that call's reach |
 | Accounting on unsettled children | A registered cleanup continuation keeps the permit, file-owner slot and load count until they settle and releases each exactly once | Hand off to a bounded cleanup capacity; release in the handler's `finally` | Releasing accounting while work still runs would let new files overcommit slots, and a handler that has answered can no longer run a `finally` for work that settles later |
 | Final abort | One awaited abort after the call returned and any pull finished | Stop at the call's return | Core submits lazily, so earlier aborts can all precede submission |
 | Server-load counter | The owner increments when admitted; the owner or its cleanup continuation decrements exactly once after settlement and the send | Wrap `load_aware_call` | The core decorator misses cancellation and failed sends |
